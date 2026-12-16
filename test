@@ -1,4 +1,4 @@
--- v1.9.9.5 beta
+-- v1.9.9.6 beta
 local App = {
     Services = {},
     State = {
@@ -690,7 +690,7 @@ end
 App.State.isWarTycoon = false
 do
     local okInfo, info = pcall(function()
-        return game:GetService("MarketplaceService"):GetProductInfo(game.PlaceId)
+        return App.Services.MarketplaceService:GetProductInfo(game.PlaceId)
     end)
     local gameName = (okInfo and type(info) == "table" and info.Name) or game.Name or ""
     if string.find(string.lower(gameName), "war tycoon", 1, true) then
@@ -2280,7 +2280,7 @@ App.UI.addGlowAndBlink = function(btn, corner, autoBindClick, bgFunc, txtFunc)
         local myId = blinkId
         App.Services.TweenService:Create(btn, TweenInfo.new(0.1, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {BackgroundColor3 = App.UI.Theme.Accent, TextColor3 = Color3.fromRGB(0,0,0)}):Play()
         task.delay(0.1, function()
-            if blinkId ~= myId then return end
+            if blinkId ~= myId or not btn or not btn.Parent then return end
             local bg = bgFunc and bgFunc() or App.UI.Theme.OffColor
             local txt = txtFunc and txtFunc() or App.UI.Theme.TextMain
             local isOff = bg == App.UI.Theme.OffColor
@@ -2408,12 +2408,15 @@ if not skipAuth then
     App.Services.TweenService:Create(KeyWindow, TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Size = UDim2.new(0, 350, 0, 200)}):Play()
 
     LinkBtn.MouseButton1Click:Connect(function()
-        if setclipboard then setclipboard("https://discord.gg/aHqazXPGDz")
-        elseif toclipboard then toclipboard("https://discord.gg/aHqazXPGDz") end
+        pcall(function()
+            if setclipboard then setclipboard("https://discord.gg/aHqazXPGDz")
+            elseif toclipboard then toclipboard("https://discord.gg/aHqazXPGDz") end
+        end)
         LinkBtn.Text = "link was copied!"
         App.Services.TweenService:Create(LinkBtn, TweenInfo.new(0.1), {BackgroundColor3 = App.UI.Theme.Accent, TextColor3 = Color3.fromRGB(0,0,0)}):Play()
         App.Services.TweenService:Create(LinkStroke, TweenInfo.new(0.1), {Transparency = 1}):Play()
-        task.delay(1, function() 
+        task.delay(1, function()
+            if not LinkBtn or not LinkBtn.Parent then return end
             LinkBtn.Text = "Get discord link"
             App.Services.TweenService:Create(LinkBtn, TweenInfo.new(0.15), {BackgroundColor3 = App.UI.Theme.OffColor, TextColor3 = App.UI.Theme.TextMain}):Play()
             App.Services.TweenService:Create(LinkStroke, TweenInfo.new(0.15), {Transparency = 0}):Play()
@@ -2451,7 +2454,8 @@ if not skipAuth then
         end
     end)
 
-    while not keyVerified and not abortScript do task.wait(0.1) end
+    while not keyVerified and not abortScript and isCurrentGen() do task.wait(0.1) end
+    if not isCurrentGen() and not keyVerified then abortScript = true end
 
     if abortScript then
         App.Services.TweenService:Create(KeyModal, TweenInfo.new(0.3), {BackgroundTransparency = 1}):Play()
@@ -3195,7 +3199,10 @@ App.UI.Factories.createActionButton = function(name, parent, callback)
     App.UI.addGlowAndBlink(BtnBG, UDim.new(0, 4), true)
     
     BtnBG.MouseButton1Click:Connect(function()
-        callback()
+        if callback then
+            local okCb, errCb = pcall(callback)
+            if not okCb then warn("[actionButton] " .. tostring(errCb)) end
+        end
     end)
 end
 
@@ -3222,7 +3229,10 @@ App.UI.Factories.createDualActionButtons = function(name1, name2, parent, cb1, c
         local blink = App.UI.addGlowAndBlink(Btn, UDim.new(0, 4), false)
         Btn.MouseButton1Click:Connect(function()
             blink()
-            cb()
+            if cb then
+                local okCb, errCb = pcall(cb)
+                if not okCb then warn("[dualActionButton] " .. tostring(errCb)) end
+            end
         end)
     end
     createBtn(name1, 0, 12, cb1)
@@ -4638,14 +4648,16 @@ SearchBar.FocusLost:Connect(function(enterPressed)
         end)
         task.spawn(function()
             for i = 1, 5 do
+                if not App.State.isScriptActive or not isCurrentGen() or not bestPick or not bestPick.Parent then break end
                 App.Services.TweenService:Create(bestPick, TweenInfo.new(0.15), {Transparency = 0}):Play()
                 task.wait(0.15)
+                if not App.State.isScriptActive or not isCurrentGen() or not bestPick or not bestPick.Parent then break end
                 App.Services.TweenService:Create(bestPick, TweenInfo.new(0.15), {Transparency = 1}):Play()
                 task.wait(0.15)
             end
             task.wait(1)
             searchDebounce = false
-            SearchBar.Text = ""
+            if SearchBar and SearchBar.Parent then SearchBar.Text = "" end
         end)
         else
             searchDebounce = true
@@ -4861,7 +4873,13 @@ do
     local b1 = mkBtn("Rejoin", 0.5, 0, 0.48)
     b1.Position = UDim2.new(0.25, 0, 0.5, 0)
     b1.MouseButton1Click:Connect(function()
-        if #App.Services.Players:GetPlayers() <= 1 then App.Services.TeleportService:Teleport(game.PlaceId, App.State.LocalPlayer) else App.Services.TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, App.State.LocalPlayer) end
+        pcall(function()
+            if #App.Services.Players:GetPlayers() <= 1 then
+                App.Services.TeleportService:Teleport(game.PlaceId, App.State.LocalPlayer)
+            else
+                App.Services.TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, App.State.LocalPlayer)
+            end
+        end)
     end)
 
     local b2 = mkBtn("Server Hop", 0.5, 0, 0.48)
@@ -5552,7 +5570,7 @@ local tpRenameModal = App.UI.Factories.createRenameModal({
             App.State.shared.customTpFavorites[App.State.shared.targetRenameTp] = nil
         end
         App.State.shared.saveCustomTps()
-        modal.Visible = false
+        if tpRenameModal and tpRenameModal.Close then tpRenameModal.Close() else modal.Visible = false end
         if App.State.shared.refreshCustomTps then App.State.shared.refreshCustomTps() end
     end
 })
@@ -5877,15 +5895,25 @@ do
         end)
     end
 
+    local wlTeamConns = {}
     local function trackPlayer(plr)
         pcall(function()
             if not plr then return end
             App.UI.updatePlayerRow(plr.Name)
-            table.insert(App.State.scriptConnections, plr:GetPropertyChangedSignal("Team"):Connect(function()
+            if wlTeamConns[plr] then pcall(function() wlTeamConns[plr]:Disconnect() end) end
+            local conn = plr:GetPropertyChangedSignal("Team"):Connect(function()
                 pcall(function() App.UI.updatePlayerRow(plr.Name) end)
-            end))
+            end)
+            wlTeamConns[plr] = conn
+            table.insert(App.State.scriptConnections, conn)
         end)
     end
+    table.insert(App.State.scriptConnections, App.Services.Players.PlayerRemoving:Connect(function(plr)
+        if wlTeamConns[plr] then
+            pcall(function() wlTeamConns[plr]:Disconnect() end)
+            wlTeamConns[plr] = nil
+        end
+    end))
 
     task.spawn(function()
         while App.State.isScriptActive do
@@ -6107,6 +6135,7 @@ do
 
     local volDragging = false
     local function updateVol(input)
+        if VolBG.AbsoluteSize.X <= 0 then return end
         local rawPos = math.clamp((input.Position.X - VolBG.AbsolutePosition.X) / VolBG.AbsoluteSize.X, 0, 1)
         local val = math.floor((rawPos * 10) * 10) / 10
         App.State.settings.hitSoundVolume = val
@@ -6499,12 +6528,14 @@ do
         tpl.Parent = App.Services.SoundService
         hitSoundTemplates[id] = tpl
         task.spawn(function()
-            pcall(function() game:GetService("ContentProvider"):PreloadAsync({tpl}) end)
+            if not isCurrentGen() then return end
+            pcall(function() (App.Services.ContentProvider or game:GetService("ContentProvider")):PreloadAsync({tpl}) end)
         end)
     end
     task.spawn(function()
         local batch = {}
         for _, v in ipairs(hitSoundsList) do
+            if not isCurrentGen() then return end
             if v.id ~= "" and not hitSoundTemplates[v.id] then
                 local tpl = Instance.new("Sound")
                 tpl.Name = "CustomHitSoundTemplate"
@@ -6515,8 +6546,8 @@ do
                 table.insert(batch, tpl)
             end
         end
-        if #batch > 0 then
-            pcall(function() game:GetService("ContentProvider"):PreloadAsync(batch) end)
+        if #batch > 0 and isCurrentGen() then
+            pcall(function() (App.Services.ContentProvider or game:GetService("ContentProvider")):PreloadAsync(batch) end)
         end
     end)
     App.Modules.registerCleanup("hit_sound_templates", function()
@@ -6896,15 +6927,25 @@ App.UI.updateCratePlayerRow = function(playerName)
     end)
 end
 
+local cwlTeamConns = {}
 local function trackCratePlayer(plr)
     pcall(function()
         if not plr then return end
         App.UI.updateCratePlayerRow(plr.Name)
-        table.insert(App.State.scriptConnections, plr:GetPropertyChangedSignal("Team"):Connect(function()
+        if cwlTeamConns[plr] then pcall(function() cwlTeamConns[plr]:Disconnect() end) end
+        local conn = plr:GetPropertyChangedSignal("Team"):Connect(function()
             pcall(function() App.UI.updateCratePlayerRow(plr.Name) end)
-        end))
+        end)
+        cwlTeamConns[plr] = conn
+        table.insert(App.State.scriptConnections, conn)
     end)
 end
+table.insert(App.State.scriptConnections, App.Services.Players.PlayerRemoving:Connect(function(plr)
+    if cwlTeamConns[plr] then
+        pcall(function() cwlTeamConns[plr]:Disconnect() end)
+        cwlTeamConns[plr] = nil
+    end
+end))
 
 task.spawn(function()
     pcall(function()
@@ -6980,6 +7021,7 @@ do
     WSTitle.Font = Enum.Font.GothamBold
     WSTitle.TextSize = 13
     WSTitle.TextXAlignment = Enum.TextXAlignment.Left
+    WSTitle.TextTruncate = Enum.TextTruncate.AtEnd
     
     local WSCloseBtn = Instance.new("TextButton", App.UI.Windows.WeaponStealerWindow)
     WSCloseBtn.Size = UDim2.new(0, 20, 0, 20)
@@ -7110,7 +7152,10 @@ do
                     
                     Btn.MouseButton1Click:Connect(function()
                         App.Services.TweenService:Create(BtnStroke, TweenInfo.new(0.1), {Transparency = 0.2}):Play()
-                        task.delay(0.2, function() App.Services.TweenService:Create(BtnStroke, TweenInfo.new(0.2), {Transparency = 1}):Play() end)
+                        task.delay(0.2, function()
+                            if not BtnStroke or not BtnStroke.Parent then return end
+                            App.Services.TweenService:Create(BtnStroke, TweenInfo.new(0.2), {Transparency = 1}):Play()
+                        end)
                         
                         task.spawn(function()
                             local char = App.State.LocalPlayer.Character
@@ -7378,7 +7423,7 @@ do
                 currentConfigName = cleanNew
                 if ConfigTextBox then ConfigTextBox.Text = cleanNew end
             end
-            modal.Visible = false
+            if cfgRenameModal and cfgRenameModal.Close then cfgRenameModal.Close() else modal.Visible = false end
             if refreshConfigs then refreshConfigs(true) end
         end
     })
@@ -7778,8 +7823,8 @@ do
                     if not okRb then warn("[config:rollback:bind_" .. bk .. "] " .. tostring(errRb)) end
                 end
             end
-            for name in pairs(curWl) do pcall(function() App.UI.updatePlayerRow(name) end) end
-            for name in pairs(snapshot.whitelist or {}) do pcall(function() App.UI.updatePlayerRow(name) end) end
+            for name in pairs(curWl) do pcall(function() if App.UI.updatePlayerRow then App.UI.updatePlayerRow(name) end end) end
+            for name in pairs(snapshot.whitelist or {}) do pcall(function() if App.UI.updatePlayerRow then App.UI.updatePlayerRow(name) end end) end
             for name in pairs(curCWl) do pcall(function() if App.UI.updateCratePlayerRow then App.UI.updateCratePlayerRow(name) end end) end
             for name in pairs(snapshot.crateWhitelist or {}) do pcall(function() if App.UI.updateCratePlayerRow then App.UI.updateCratePlayerRow(name) end end) end
             for sk, sv in pairs(snapshot) do
@@ -10620,9 +10665,44 @@ do
     App.UI.Factories.createToggle("Anti AFK", g, "antiAfk")
 
     do
-        local AUTO_EXEC_CODE = 'loadstring(game:HttpGet("https://raw.githubusercontent.com/wihikk/wihikkwthubMAIN/refs/heads/main/main"))()'
+        local SCRIPT_CHANNEL = "MAIN" -- в TEST-версии поставьте "TEST" (или задавайте __PS_EXEC_URL в лоадере)
+        local AUTO_EXEC_URLS = {
+            MAIN = "https://raw.githubusercontent.com/wihikk/wihikkwthubMAIN/refs/heads/main/main",
+            TEST = "https://raw.githubusercontent.com/wihikk/wihikkwthubTEST/refs/heads/test/test",
+        }
         local autoExecFileName = "wihikkwthub_autoexec.lua"
         local queuedOnThisTeleport = false
+
+        local function resolveAutoExecUrl()
+            local env = (type(sharedEnv) == "table" and sharedEnv) or (getgenv and getgenv()) or _G
+            local envUrl = type(env) == "table" and env.__PS_EXEC_URL or nil
+            if type(envUrl) == "string" and string.find(envUrl, "^https?://") then
+                return envUrl
+            end
+            local envChan = type(env) == "table" and env.__PS_EXEC_CHANNEL or nil
+            if type(envChan) == "string" then
+                local up = string.upper(envChan)
+                if AUTO_EXEC_URLS[up] then return AUTO_EXEC_URLS[up] end
+            end
+            if debug and type(debug.info) == "function" then
+                local okSrc, src = pcall(debug.info, 1, "s")
+                if okSrc and type(src) == "string" then
+                    local upSrc = string.upper(src)
+                    if string.find(upSrc, "TEST", 1, true) then
+                        return AUTO_EXEC_URLS.TEST
+                    elseif string.find(upSrc, "MAIN", 1, true) then
+                        return AUTO_EXEC_URLS.MAIN
+                    end
+                end
+            end
+            local chan = string.upper(tostring(App.State.scriptChannel or SCRIPT_CHANNEL or "MAIN"))
+            return AUTO_EXEC_URLS[chan] or AUTO_EXEC_URLS.MAIN
+        end
+
+        local function getAutoExecCode()
+            local execUrl = resolveAutoExecUrl()
+            return string.format('loadstring(game:HttpGet(%q))()', execUrl)
+        end
 
         local function getQueueOnTeleport()
             if type(queue_on_teleport) == "function" then return queue_on_teleport end
@@ -10642,7 +10722,7 @@ do
                     local fpath = folder .. "/" .. autoExecFileName
                     if enabled then
                         if writefile then
-                            pcall(writefile, fpath, AUTO_EXEC_CODE)
+                            pcall(writefile, fpath, getAutoExecCode())
                         end
                     else
                         if isfile and delfile then
@@ -10661,7 +10741,7 @@ do
                 local qot = getQueueOnTeleport()
                 if qot and not queuedOnThisTeleport then
                     queuedOnThisTeleport = true
-                    pcall(qot, AUTO_EXEC_CODE)
+                    pcall(qot, getAutoExecCode())
                 end
             else
                 queuedOnThisTeleport = false
@@ -10675,7 +10755,7 @@ do
                     local qot = getQueueOnTeleport()
                     if qot and not queuedOnThisTeleport then
                         queuedOnThisTeleport = true
-                        pcall(qot, AUTO_EXEC_CODE)
+                        pcall(qot, getAutoExecCode())
                     end
                 end
             end))
@@ -10833,7 +10913,7 @@ do
         end)
 
         task.spawn(function()
-            while App.State.isScriptActive do
+            while App.State.isScriptActive and isCurrentGen() do
                 if App.State.settings.quietVehicleEngine then
                     syncVehicleEngineQuiet()
                 end
@@ -11038,14 +11118,17 @@ do
         local targetFovColor = Color3.fromRGB(255, 255, 255)
         local fovTargetTrans = 0
 
-        App.Drawing.FOVring.Position = mouseLoc
+        local fovRing = App.Drawing and App.Drawing.FOVring
         local showFovRing = App.State.settings.fovEnabled and (App.State.settings.aimbot or App.State.settings.rageSilentAim)
-        if showFovRing then
-            fovTargetTrans = 1
-            if not App.Drawing.FOVring.Visible then App.Drawing.FOVring.Visible = true end
-            App.Drawing.FOVring.Radius = App.State.settings.fov
-        else
-            fovTargetTrans = 0
+        if fovRing then
+            fovRing.Position = mouseLoc
+            if showFovRing then
+                fovTargetTrans = 1
+                if not fovRing.Visible then fovRing.Visible = true end
+                fovRing.Radius = App.State.settings.fov
+            else
+                fovTargetTrans = 0
+            end
         end
 
         local function getAimPart(cached, char)
@@ -11160,13 +11243,15 @@ do
         end
 
         local dt = math.min(renderDt, 0.1)
-        if fovTargetTrans == 1 then
-            App.Drawing.FOVring.Transparency = math.min(App.Drawing.FOVring.Transparency + (dt * 2.5), 1)
-        else
-            App.Drawing.FOVring.Transparency = math.max(App.Drawing.FOVring.Transparency - (dt * 5.5), 0)
-            if App.Drawing.FOVring.Transparency <= 0 then App.Drawing.FOVring.Visible = false end
+        if fovRing then
+            if fovTargetTrans == 1 then
+                fovRing.Transparency = math.min(fovRing.Transparency + (dt * 2.5), 1)
+            else
+                fovRing.Transparency = math.max(fovRing.Transparency - (dt * 5.5), 0)
+                if fovRing.Transparency <= 0 then fovRing.Visible = false end
+            end
+            fovRing.Color = fovRing.Color:Lerp(targetFovColor, dt * 5)
         end
-        App.Drawing.FOVring.Color = App.Drawing.FOVring.Color:Lerp(targetFovColor, dt * 5)
     end)
 end
 end)
@@ -11185,7 +11270,8 @@ App.Features.updateNoFallDmgState = function(state)
     if state then
         if not noFallDmgConn then
             noFallDmgConn = App.Services.RunService.Heartbeat:Connect(function()
-                local char = App.State.LocalPlayer.Character
+                if not App.State.isScriptActive or not isCurrentGen() then return end
+                local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
                 if char then
                     local preventEvent = char:FindFirstChild("PreventFallDamageBindableEvent")
                     if preventEvent and preventEvent:IsA("BindableEvent") then
@@ -11483,7 +11569,8 @@ App.Features.restoreWalkSpeed = function()
 end
 
 modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
-    if not App.State.LocalPlayer.Character then return end
+    if not App.State.isScriptActive or not isCurrentGen() then return end
+    if not App.State.LocalPlayer or not App.State.LocalPlayer.Character then return end
     local char = App.State.LocalPlayer.Character
     local hum = char:FindFirstChild("Humanoid")
     local hrp = char:FindFirstChild("HumanoidRootPart")
@@ -11595,6 +11682,9 @@ modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
                     lv.Parent = hrp
                 end
 
+                local cam = App.State.Camera or workspace.CurrentCamera
+                if not cam then return end
+
                 local ao = hrp:FindFirstChild("FlyAO")
                 if not ao then
                     ao = Instance.new("AlignOrientation")
@@ -11604,12 +11694,12 @@ modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
                     ao.MaxTorque = 9e9
                     ao.Responsiveness = 200
                     ao.RigidityEnabled = true
-                    ao.CFrame = App.State.Camera.CFrame
+                    ao.CFrame = cam.CFrame
                     ao.Parent = hrp
                 end
 
-                local look = App.State.Camera.CFrame.LookVector
-                local right = App.State.Camera.CFrame.RightVector
+                local look = cam.CFrame.LookVector
+                local right = cam.CFrame.RightVector
 
                 local moveDir = Vector3.zero
                 if App.Services.UserInputService:IsKeyDown(Enum.KeyCode.W) then moveDir = moveDir + look end
@@ -11655,7 +11745,7 @@ modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
                     end
                 end
                 
-                local camY = math.atan2(-App.State.Camera.CFrame.LookVector.X, -App.State.Camera.CFrame.LookVector.Z)
+                local camY = math.atan2(-cam.CFrame.LookVector.X, -cam.CFrame.LookVector.Z)
                 ao.CFrame = CFrame.new(hrp.Position) * CFrame.Angles(0, camY, 0)
 
             elseif App.State.wasFlying then
@@ -11849,17 +11939,17 @@ App.Features.getEntityData = function(model)
     if cachedData then
         local a, h = cachedData.anchor, cachedData.healthNode
         if h and not h:IsDescendantOf(model) then
-            deadEntityModels[model] = true
-            cachedData.dead = true
-            return cachedData
+            App.State.entityDataCache[model] = nil
+            cachedData = nil
+        else
+            local ttl = (cachedData.hasHealth and cachedData.visibleParts and #cachedData.visibleParts > 0) and 30 or 1
+            if (tick() - cachedData.t) < ttl and (not a or a:IsDescendantOf(model)) then
+                cachedData.owner = model:GetAttribute("Owner")
+                cachedData.team = model:GetAttribute("Team")
+                return cachedData
+            end
+            App.State.entityDataCache[model] = nil
         end
-        local ttl = (cachedData.hasHealth and cachedData.visibleParts and #cachedData.visibleParts > 0) and 30 or 1
-        if (tick() - cachedData.t) < ttl and (not a or a:IsDescendantOf(model)) then
-            cachedData.owner = model:GetAttribute("Owner")
-            cachedData.team = model:GetAttribute("Team")
-            return cachedData
-        end
-        App.State.entityDataCache[model] = nil
     end
     
     local data = { t = tick(), seats = {}, healthNode = nil, hasHealth = false, deadFlagNode = nil, owner = model:GetAttribute("Owner"), team = model:GetAttribute("Team"), anchor = nil, offset = CFrame.new(), size = Vector3.new(), visibleParts = {} }
@@ -11982,17 +12072,17 @@ App.Features.checkEntityHealth = function(model)
         return false, 0, true
     end
 
+    local visExisting, visOpaque = 0, 0
     if data.visibleParts and #data.visibleParts > 0 then
-        local totalChecked = math.min(#data.visibleParts, 24)
-        local visCount = 0
+        local totalChecked = math.min(#data.visibleParts, 32)
         for idx = 1, totalChecked do
             local p = data.visibleParts[idx]
-            if p and p.Parent and p.Transparency < 0.99 then
-                visCount = visCount + 1
+            if p and p.Parent then
+                visExisting = visExisting + 1
+                if p.Transparency < 0.99 then
+                    visOpaque = visOpaque + 1
+                end
             end
-        end
-        if visCount == 0 or (totalChecked >= 4 and (visCount / totalChecked) < 0.3) then
-            return false, 0, data.hasHealth
         end
     end
     
@@ -12031,6 +12121,11 @@ App.Features.checkEntityHealth = function(model)
     end
     if hasHealth and hpNum <= 0.05 then
         return false, 0, true
+    end
+    if not hasHealth and visExisting > 0 then
+        if visOpaque == 0 or (visExisting >= 4 and (visOpaque / visExisting) < 0.3) then
+            return false, 0, false
+        end
     end
     return hpNum > 0, hpNum, hasHealth
 end
@@ -13372,7 +13467,7 @@ modScope:trackTask(spawnSupervised("autofarm#1", function()
         originalBuildPos = nil
     end
 
-    while App.State.isScriptActive do
+    while App.State.isScriptActive and isCurrentGen() do
         task.wait(0.05)
         if App.State.settings.autoBuild then
             if not wasAutoBuild then
@@ -13934,7 +14029,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", function()
                             task.wait(0.1)
 
                             if isPlayerNearby(part.Position, 200, App.State.LocalPlayer, true, targetOil) then
-                                App.UI.sendBindNotification("Oil was skipped, other players was nearby")
+                                if App.UI.sendBindNotification then App.UI.sendBindNotification("Oil was skipped, other players was nearby") end
                                 if App.State.baseSpawnCFrame then
                                     hrp.CFrame = App.State.baseSpawnCFrame
                                 else
@@ -14698,7 +14793,6 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.96) end
 -- === MODULE: features/rage.lua ===
 App.Modules.run("features/rage", function(modScope)
 if App.State.isWarTycoon and not App.State.execState.isSimpleMode then
-do
     local rageConnections = {}
     local saTracersArr = {}
     local activeHookBox = nil
@@ -14743,6 +14837,7 @@ do
         end
         return conn
     end
+do
     App.State.settings.rageSilentAim = false
     App.State.settings.rageWallbang = true
     App.State.settings.rageWallCheck = false
@@ -14831,6 +14926,7 @@ do
     end))
 
     local function getSilentAimTarget()
+        if not App.State.Camera then return nil end
         local closestHead, minScreenDist = nil, math.huge
         local center = Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2)
         
@@ -14984,7 +15080,8 @@ do
                     saTarget = tgt
                     saTime = tick()
                     if tgt and tgt.Parent then
-                        local origin = tovec3(args[4]) or App.State.Camera.CFrame.Position
+                        local cam = App.State.Camera or workspace.CurrentCamera
+                        local origin = tovec3(args[4]) or (cam and cam.CFrame.Position) or Vector3.zero
                         local delta = tgt.Position - origin
                         local dir = delta.Magnitude > 0 and delta.Unit or Vector3.new(0, 0, 1)
                         if type(args[1]) == "table" then
@@ -15000,7 +15097,8 @@ do
                 elseif self == bullethitremote and saTarget and saTarget.Parent and tick() - saTime < 3 then
                     local head = saTarget
                     local hp = head.Position
-                    local origin = App.State.Camera.CFrame.Position
+                    local cam = App.State.Camera or workspace.CurrentCamera
+                    local origin = (cam and cam.CFrame.Position) or Vector3.zero
                     if type(args[4]) == "table" and args[4][1] and args[4][1][1] then
                         origin = tovec3(args[4][1][1]) or origin
                     end
@@ -15342,7 +15440,8 @@ end
         local char = App.State.LocalPlayer.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         local origin = hrp and (hrp.Position + Vector3.new(0, 2, 0)) or Vector3.new(0, 0, 0)
-        local direction = App.State.Camera.CFrame.LookVector
+        local cam = App.State.Camera or workspace.CurrentCamera
+        local direction = (cam and cam.CFrame.LookVector) or Vector3.new(0, 0, -1)
         
         local rocketmodel = tool.Name == "RPG" and rpgrocket or rocketsfolder:FindFirstChild(tool.Name .. " G-Rocket")
         if tool.Name ~= "RPG" and rocketmodel and rocketmodel:IsA("ObjectValue") then
@@ -15388,7 +15487,8 @@ end
         local char = App.State.LocalPlayer.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         local origin = hrp and (hrp.Position + Vector3.new(0, 2, 0)) or Vector3.new(0, 0, 0)
-        local direction = App.State.Camera.CFrame.LookVector
+        local cam = App.State.Camera or workspace.CurrentCamera
+        local direction = (cam and cam.CFrame.LookVector) or Vector3.new(0, 0, -1)
         local setts = getRocketSettings(tool)
         if not setts then return end
 
