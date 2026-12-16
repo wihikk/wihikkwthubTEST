@@ -1,5 +1,7 @@
--- v1.9.9.6 beta
+-- v2.0 beta
+local SCRIPT_VERSION = "v2.0 beta"
 local App = {
+    SCRIPT_VERSION = SCRIPT_VERSION,
     Services = {},
     State = {
         scriptConnections = {},
@@ -17,14 +19,6 @@ local App = {
 
 -- (fix) helpers that were referenced across modules but only existed as locals inside one module / were never defined
 local function safeRemoveDrawing(obj) return App.Drawing.safeRemove(obj) end
-local function findChildLower(parent, name)
-    if not parent then return nil end
-    local lowerName = string.lower(name)
-    for _, child in ipairs(parent:GetChildren()) do
-        if string.lower(child.Name) == lowerName then return child end
-    end
-    return nil
-end
 
 App.Features.farmRestore = {}
 local warnedOnce = {}
@@ -35,6 +29,13 @@ local function warnOnce(key, msg)
 end
 -- runs a background loop; if it raises an error the error is logged with the task name and the loop is restarted
 -- (max 5 crashes) instead of dying silently while the UI still shows the feature as enabled
+App.State.debugPerf = (sharedEnv and sharedEnv.__PS_DebugPerf == true) or App.State.debugPerf or false
+App.State.debugFov = App.State.debugFov or false
+local function perfMark(stage, t0)
+    if App.State and App.State.debugPerf then
+        print(string.format("[perf] stage=%s ms=%.2f", tostring(stage), (os.clock() - (t0 or os.clock())) * 1000))
+    end
+end
 App.Modules = { cleanups = {}, failed = {}, status = {} }
 function App.Modules.registerCleanup(name, fn)
     if type(fn) ~= "function" then return end
@@ -293,20 +294,25 @@ function App.Modules.notifyModuleFailure(name, errMsg)
         for _, pName in ipairs(pages) do
             local pg = App.UI.Pages[pName]
             if pg then
-                pcall(function()
-                    for _, desc in ipairs(pg:GetDescendants()) do
-                        if desc:IsA("TextButton") or desc:IsA("ImageButton") then
-                            desc.Active = false
-                            desc.AutoButtonColor = false
-                            if desc:IsA("TextButton") then desc.TextTransparency = 0.55 end
-                        elseif desc:IsA("TextBox") then
-                            desc.TextEditable = false
-                            desc.Active = false
-                            desc.TextTransparency = 0.55
-                        elseif desc:IsA("GuiObject") then
-                            desc.Active = false
+                task.spawn(function()
+                    pcall(function()
+                        for idx, desc in ipairs(pg:GetDescendants()) do
+                            if desc:IsA("TextButton") or desc:IsA("ImageButton") then
+                                desc.Active = false
+                                desc.AutoButtonColor = false
+                                if desc:IsA("TextButton") then desc.TextTransparency = 0.55 end
+                            elseif desc:IsA("TextBox") then
+                                desc.TextEditable = false
+                                desc.Active = false
+                                desc.TextTransparency = 0.55
+                            elseif desc:IsA("GuiObject") then
+                                desc.Active = false
+                            end
+                            if idx % 200 == 0 then task.wait() end
                         end
-                    end
+                    end)
+                end)
+                pcall(function()
                     local blocker = Instance.new("TextButton", pg)
                     blocker.Name = "ModuleFailedOverlay"
                     blocker.Text = ""
@@ -802,7 +808,6 @@ App.State.execState.isMove = function(input)
 end
 App.State.execState.tweenUnderground = function(hrp, targetCFrame, settingKey)
     if not hrp or not hrp.Parent then return false end
-    local ts = App.Services.TweenService
     local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
     local wasAnchored = hrp.Anchored
     local wasPlatformStand = hum and hum.PlatformStand or false
@@ -1029,9 +1034,13 @@ do
         or string.find(lower, "delta", 1, true) ~= nil
     )
     pcall(function()
-        if readfile and isfile and isfile(App.State.execState.choicePath) then
-            local c = string.lower((readfile(App.State.execState.choicePath) or ""):gsub("%s+", ""))
-            if c == "yes" or c == "no" then App.State.execState.savedChoice = c end
+        if type(readfile) == "function" and type(isfile) == "function" then
+            local okEx, ex = pcall(isfile, App.State.execState.choicePath)
+            if okEx and ex then
+                local okR, rawC = pcall(readfile, App.State.execState.choicePath)
+                local c = string.lower(((okR and rawC) or ""):gsub("%s+", ""))
+                if c == "yes" or c == "no" then App.State.execState.savedChoice = c end
+            end
         end
     end)
     App.State.execState.isSimpleMode = App.State.execState.isUltraWeak or (App.State.execState.isPromptWeak and App.State.execState.savedChoice == "yes")
@@ -1049,7 +1058,7 @@ App.State.settings = {
     vehicleEsp = false, vehicleEspTypes = { tank = true, plane = true, helicopter = true, boat = true, vehicle = true, hovercraft = true }, submarineEsp = App.State.isWarTycoon, uavEsp = App.State.isWarTycoon,
     ugvEsp = App.State.isWarTycoon, droneEsp = App.State.isWarTycoon, showTeamVehicles = false,
     teamCheck = true, noclip = false, fly = false, flySpeed = 250,
-    infiniteJump = false, customWalkspeed = false, walkspeedValue = 100, freeCam = false, freeCamSpeed = 100, customFovToggle = false, customFovValue = 70, disableGunZoom = false, disableVehicleZoom = false, hideScriptInterface = false,
+    infiniteJump = false, customWalkspeed = false, walkspeedValue = 100, freeCam = false, freeCamSpeed = 100, customFovToggle = false, customFovValue = 70, disableGunZoom = false, disableVehicleZoom = false, hideScriptInterface = false, collapseMenuOnLaunch = false, muteMusicUntilTeam = false,
     autoAirdrop = false, airdropTypes = { medal = true, research = true, money = true, oil = true }, autoCrates = false, autoOil = false, autoDrones = false, autoBuild = false,
     noExplosions = false, antiAfk = false, autoExecute = false, quietVehicleEngine = true,
     binds = { aimbot = nil, fly = nil, noclip = nil, clickTp = nil, customTp = nil, freeCam = nil, collectCash = nil },
@@ -1321,19 +1330,29 @@ task.spawn(function()
 
     if sharedEnv and type(sharedEnv.__PS_SavedBaseSpawn) == "table" then
         local savedSpawn = sharedEnv.__PS_SavedBaseSpawn
-        sharedEnv.__PS_SavedBaseSpawn = nil
         local curTeam = App.State.LocalPlayer and App.State.LocalPlayer.Team
         local curTeamName = curTeam and curTeam.Name or nil
-        if savedSpawn.cframe
-            and savedSpawn.placeId == game.PlaceId
-            and savedSpawn.jobId == game.JobId
-            and savedSpawn.teamName == curTeamName
-            and curTeamName ~= nil
-            and string.lower(curTeamName) ~= "loading" then
-            App.State.baseSpawnCFrame = savedSpawn.cframe
-            App.State.baseSpawnCapturedExact = true
-            App.State.baseSpawnCapturedFromResetOrTeleport = true
-            foundNotifSent = true
+        local waitStart = tick()
+        while App.State.isScriptActive and (curTeamName == nil or string.lower(curTeamName) == "loading") and (tick() - waitStart) < 15 do
+            task.wait(0.25)
+            curTeam = App.State.LocalPlayer and App.State.LocalPlayer.Team
+            curTeamName = curTeam and curTeam.Name or nil
+        end
+        if App.State.isScriptActive then
+            if savedSpawn.cframe
+                and savedSpawn.placeId == game.PlaceId
+                and savedSpawn.jobId == game.JobId
+                and savedSpawn.teamName == curTeamName
+                and curTeamName ~= nil
+                and string.lower(curTeamName) ~= "loading" then
+                App.State.baseSpawnCFrame = savedSpawn.cframe
+                App.State.baseSpawnCapturedExact = true
+                if savedSpawn.fromResetOrTeleport ~= false then
+                    App.State.baseSpawnCapturedFromResetOrTeleport = true
+                end
+                foundNotifSent = true
+            end
+            sharedEnv.__PS_SavedBaseSpawn = nil
         end
     end
 
@@ -1946,7 +1965,10 @@ end
             loadTwIn:Play()
         end
 
+        local lastPerfClock = os.clock()
         App.UI.setLoadingProgress = function(pct, yieldFrame, labelPrefix)
+            perfMark("load_" .. tostring(pct), lastPerfClock)
+            lastPerfClock = os.clock()
             if not activeCard or not activeCard.Parent then return end
             if labelPrefix then activeLabelPrefix = tostring(labelPrefix) end
             local clamped = math.clamp(tonumber(pct) or 0, 0, 1)
@@ -2187,7 +2209,7 @@ App.UI.sendSimpleModePrompt = function()
     end
 
     yesBtn.MouseButton1Click:Connect(function()
-        if rememberChecked and writefile then
+        if rememberChecked and type(writefile) == "function" then
             pcall(writefile, App.State.execState.choicePath, "yes")
         end
         if App.State.execState.activateSimple then App.State.execState.activateSimple() end
@@ -2195,7 +2217,7 @@ App.UI.sendSimpleModePrompt = function()
     end)
 
     noBtn.MouseButton1Click:Connect(function()
-        if rememberChecked and writefile then
+        if rememberChecked and type(writefile) == "function" then
             pcall(writefile, App.State.execState.choicePath, "no")
         end
         closePrompt()
@@ -2308,9 +2330,15 @@ local alwaysCheckPath = "PlayerCfg_AlwaysCheckKey.txt"
 local skipAuth = false
 
 pcall(function()
-    if readfile and isfile then
-        if isfile(authFilePath) and readfile(authFilePath) == AUTH_KEY then
-            if isfile(alwaysCheckPath) and readfile(alwaysCheckPath) == "true" then
+    if type(readfile) == "function" and type(isfile) == "function" then
+        local okAuthEx, authEx = pcall(isfile, authFilePath)
+        local okAuthRaw, authRaw = false, nil
+        if okAuthEx and authEx then okAuthRaw, authRaw = pcall(readfile, authFilePath) end
+        if okAuthRaw and authRaw == AUTH_KEY then
+            local okAlwaysEx, alwaysEx = pcall(isfile, alwaysCheckPath)
+            local okAlwaysRaw, alwaysRaw = false, nil
+            if okAlwaysEx and alwaysEx then okAlwaysRaw, alwaysRaw = pcall(readfile, alwaysCheckPath) end
+            if okAlwaysRaw and alwaysRaw == "true" then
                 skipAuth = false
             else
                 skipAuth = true
@@ -2409,8 +2437,8 @@ if not skipAuth then
 
     LinkBtn.MouseButton1Click:Connect(function()
         pcall(function()
-            if setclipboard then setclipboard("https://discord.gg/aHqazXPGDz")
-            elseif toclipboard then toclipboard("https://discord.gg/aHqazXPGDz") end
+            if type(setclipboard) == "function" then pcall(setclipboard, "https://discord.gg/aHqazXPGDz")
+            elseif type(toclipboard) == "function" then pcall(toclipboard, "https://discord.gg/aHqazXPGDz") end
         end)
         LinkBtn.Text = "link was copied!"
         App.Services.TweenService:Create(LinkBtn, TweenInfo.new(0.1), {BackgroundColor3 = App.UI.Theme.Accent, TextColor3 = Color3.fromRGB(0,0,0)}):Play()
@@ -2435,7 +2463,7 @@ if not skipAuth then
         App.Services.TweenService:Create(SubmitStroke, TweenInfo.new(0.1), {Transparency = 1}):Play()
         if KInput.Text == AUTH_KEY then
             task.delay(0.1, function() App.Services.TweenService:Create(SubmitBtn, TweenInfo.new(0.15), {BackgroundColor3 = App.UI.Theme.OffColor, TextColor3 = App.UI.Theme.TextMain}):Play() end)
-            pcall(function() if writefile then writefile(authFilePath, AUTH_KEY) end end)
+            if type(writefile) == "function" then pcall(writefile, authFilePath, AUTH_KEY) end
             
             App.Services.TweenService:Create(KeyModal, TweenInfo.new(0.3), {BackgroundTransparency = 1}):Play()
             local tw = App.Services.TweenService:Create(KeyWindow, TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.In), {Size = UDim2.new(0, 0, 0, 0)})
@@ -2737,8 +2765,8 @@ App.UI.tabCount = 0
 App.UI.Factories.createPage = function(name)
     local Page = Instance.new("Frame", App.UI.Frame)
     Page.Name = name
-    Page.Size = UDim2.new(1, 0, 1, -185)
-    Page.Position = UDim2.new(0, 0, 0, 85)
+    Page.Size = UDim2.new(1, 0, 1, -210)
+    Page.Position = UDim2.new(0, 0, 0, 115)
     Page.BackgroundTransparency = 1
     Page.ClipsDescendants = true
     Page.Visible = false
@@ -2904,24 +2932,24 @@ App.UI.Factories.createTabButton = function(name, pageObject, isDefault)
         App.UI.activePage = pageObject
         local tabSlideInfo = TweenInfo.new(0.24, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
         if oldPage then
-            local twOld = App.Services.TweenService:Create(oldPage, tabSlideInfo, {Position = UDim2.new(-dir, 0, 0, 85)})
+            local twOld = App.Services.TweenService:Create(oldPage, tabSlideInfo, {Position = UDim2.new(-dir, 0, 0, 115)})
             twOld:Play()
             twOld.Completed:Connect(function(state)
                 if state == Enum.PlaybackState.Completed and App.UI.activePage ~= oldPage then oldPage.Visible = false end
             end)
         end
         if not pageObject.Visible then
-            pageObject.Position = UDim2.new(dir, 0, 0, 85)
+            pageObject.Position = UDim2.new(dir, 0, 0, 115)
             pageObject.Visible = true
         end
-        App.Services.TweenService:Create(pageObject, tabSlideInfo, {Position = UDim2.new(0, 0, 0, 85)}):Play()
+        App.Services.TweenService:Create(pageObject, tabSlideInfo, {Position = UDim2.new(0, 0, 0, 115)}):Play()
     end
 
     Btn.MouseButton1Click:Connect(switchFunc)
     table.insert(App.UI.tabs, {btn = Btn, page = pageObject, switch = switchFunc})
     if isDefault then 
         App.UI.activePage = pageObject
-        pageObject.Position = UDim2.new(0, 0, 0, 85)
+        pageObject.Position = UDim2.new(0, 0, 0, 115)
         pageObject.Visible = true 
         App.State.isMiscPageOpen = (name == "Misc")
         App.UI.ActiveIndicator.Position = UDim2.new(0, idx * (65 + 12), 0, 0)
@@ -4442,6 +4470,9 @@ App.UI.ToggleMenu = function(forceState)
         end
     end
 end
+if App.State.settings.collapseMenuOnLaunch == true and App.UI.ToggleMenu then
+    App.UI.ToggleMenu(false)
+end
 if App.UI.setInterfaceHidden then
     App.UI.setInterfaceHidden(App.State.settings.hideScriptInterface == true)
 end
@@ -4458,8 +4489,29 @@ HeaderTitle.BackgroundTransparency = 1
 HeaderTitle.Text = "MENU"
 HeaderTitle.TextColor3 = App.UI.Theme.Accent
 HeaderTitle.Font = Enum.Font.GothamBlack
-HeaderTitle.TextSize = 20
+HeaderTitle.TextSize = 24
 HeaderTitle.TextXAlignment = Enum.TextXAlignment.Left
+
+local HeaderVersion = Instance.new("TextLabel", App.UI.Frame)
+HeaderVersion.Name = "HeaderVersion"
+HeaderVersion.Size = UDim2.new(0, 80, 0, 12)
+HeaderVersion.Position = UDim2.new(0, 96, 0, 16)
+HeaderVersion.BackgroundTransparency = 1
+HeaderVersion.Text = App.SCRIPT_VERSION or "v2.0 beta"
+HeaderVersion.TextColor3 = App.UI.Theme.TextSub
+HeaderVersion.TextTransparency = 0.35
+HeaderVersion.Font = Enum.Font.GothamMedium
+HeaderVersion.TextSize = 9
+HeaderVersion.TextXAlignment = Enum.TextXAlignment.Left
+HeaderVersion.TextYAlignment = Enum.TextYAlignment.Bottom
+local function syncHeaderVersionPos()
+    local w = HeaderTitle.TextBounds.X
+    if w > 0 then
+        HeaderVersion.Position = UDim2.new(0, 20 + w + 6, 0, 16)
+    end
+end
+task.defer(syncHeaderVersionPos)
+table.insert(App.State.scriptConnections, HeaderTitle:GetPropertyChangedSignal("TextBounds"):Connect(syncHeaderVersionPos))
 
 local HeaderSub = Instance.new("TextLabel", App.UI.Frame)
 HeaderSub.Size = UDim2.new(0.25, -20, 0, 40)
@@ -4472,9 +4524,9 @@ HeaderSub.TextSize = 12
 HeaderSub.TextXAlignment = Enum.TextXAlignment.Right
 
 local SearchBar = Instance.new("TextBox", App.UI.Frame)
-SearchBar.Size = UDim2.new(0, 180, 0, 26)
-SearchBar.AnchorPoint = Vector2.new(0.5, 0)
-SearchBar.Position = UDim2.new(0.5, 0, 0, 7)
+SearchBar.Size = UDim2.new(1, -40, 0, 26)
+SearchBar.AnchorPoint = Vector2.new(0, 0)
+SearchBar.Position = UDim2.new(0, 20, 0, 42)
 SearchBar.BackgroundColor3 = App.UI.Theme.OffColor
 SearchBar.PlaceholderText = "Search function..."
 SearchBar.Text = ""
@@ -4490,7 +4542,7 @@ SearchStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
 local TabContainer = Instance.new("Frame", App.UI.Frame)
 App.UI.TabContainer = TabContainer
 TabContainer.Size = UDim2.new(1, -40, 0, 30)
-TabContainer.Position = UDim2.new(0, 20, 0, 40)
+TabContainer.Position = UDim2.new(0, 20, 0, 72)
 TabContainer.BackgroundTransparency = 1
 local TabList = Instance.new("UIListLayout", TabContainer)
 TabList.FillDirection = Enum.FillDirection.Horizontal
@@ -4499,7 +4551,7 @@ TabList.Padding = UDim.new(0, 12)
 
 local IndicatorContainer = Instance.new("Frame", App.UI.Frame)
 IndicatorContainer.Size = UDim2.new(1, -40, 0, 2)
-IndicatorContainer.Position = UDim2.new(0, 20, 0, 70)
+IndicatorContainer.Position = UDim2.new(0, 20, 0, 102)
 IndicatorContainer.BackgroundTransparency = 1
 
 App.UI.ActiveIndicator = Instance.new("Frame", IndicatorContainer)
@@ -4509,7 +4561,7 @@ App.UI.ActiveIndicator.BorderSizePixel = 0
 
 local Divider = Instance.new("Frame", App.UI.Frame)
 Divider.Size = UDim2.new(1, -40, 0, 1)
-Divider.Position = UDim2.new(0, 20, 0, 75)
+Divider.Position = UDim2.new(0, 20, 0, 107)
 Divider.BackgroundColor3 = App.UI.Theme.Border
 Divider.BorderSizePixel = 0
 
@@ -4571,9 +4623,15 @@ SearchBar.FocusLost:Connect(function(enterPressed)
         return false
     end
 
+    local scannedCount = 0
     for _, tabInfo in ipairs(App.UI.tabs) do
         if tabInfo.btn and not tabInfo.btn.Visible then continue end
         for _, desc in ipairs(tabInfo.page:GetDescendants()) do
+            scannedCount = scannedCount + 1
+            if scannedCount % 200 == 0 then
+                task.wait()
+                if not App.State.isScriptActive then return end
+            end
             if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and desc.Text ~= "" and desc.Text ~= "i" and desc.Text ~= "X" and desc.Text ~= "..." then
                 local lowerText = string.lower(desc.Text)
                 if fuzzyMatch(lowerText, q) or (rawQ == "fov" and string.find(lowerText, "fov", 1, true)) then
@@ -4669,8 +4727,8 @@ SearchBar.FocusLost:Connect(function(enterPressed)
 end)
 
 App.UI.BottomPanel = Instance.new("Frame", App.UI.Frame)
-App.UI.BottomPanel.Size = UDim2.new(1, -40, 0, 50)
-App.UI.BottomPanel.Position = UDim2.new(0, 20, 1, -100)
+App.UI.BottomPanel.Size = UDim2.new(1, -40, 0, 38)
+App.UI.BottomPanel.Position = UDim2.new(0, 20, 1, -85)
 App.UI.BottomPanel.BackgroundTransparency = 1
 local BottomLayout = Instance.new("UIListLayout", App.UI.BottomPanel)
 BottomLayout.SortOrder = Enum.SortOrder.LayoutOrder
@@ -5408,13 +5466,32 @@ do
 
     local isAlwaysCheckKey = false
     pcall(function()
-        if readfile and isfile and isfile("PlayerCfg_AlwaysCheckKey.txt") then
-            isAlwaysCheckKey = (readfile("PlayerCfg_AlwaysCheckKey.txt") == "true")
+        if type(readfile) == "function" and type(isfile) == "function" then
+            local okEx, ex = pcall(isfile, "PlayerCfg_AlwaysCheckKey.txt")
+            if okEx and ex then
+                local okR, raw = pcall(readfile, "PlayerCfg_AlwaysCheckKey.txt")
+                if okR then isAlwaysCheckKey = (raw == "true") end
+            end
         end
     end)
     createDevToggle("Always Check Key", isAlwaysCheckKey, function(state)
         isAlwaysCheckKey = state
-        pcall(function() if writefile then writefile("PlayerCfg_AlwaysCheckKey.txt", tostring(state)) end end)
+        if type(writefile) == "function" then pcall(writefile, "PlayerCfg_AlwaysCheckKey.txt", tostring(state)) end
+    end)
+
+    createDevToggle("FOV Debug ([fov-dbg])", App.State.debugFov == true, function(state)
+        App.State.debugFov = state
+        if state and App.UI.sendBindNotification then
+            App.UI.sendBindNotification("FOV Debug ON (check console [fov-dbg])")
+        end
+    end)
+
+    createDevToggle("Perf Debug ([perf])", App.State.debugPerf == true, function(state)
+        App.State.debugPerf = state
+        if sharedEnv then sharedEnv.__PS_DebugPerf = state end
+        if state and App.UI.sendBindNotification then
+            App.UI.sendBindNotification("Perf Debug ON: relaunch script to log startup [perf]")
+        end
     end)
 
     App.UI.Windows.DPInput:GetPropertyChangedSignal("Text"):Connect(function()
@@ -5541,17 +5618,28 @@ App.State.shared.customTps = {}
 App.State.shared.customTpFavorites = {}
 App.State.shared.targetRenameTp = ""
 pcall(function()
-    if readfile and isfile then
-        if isfile("Player_CustomTPs.json") then App.State.shared.customTps = App.Services.HttpService:JSONDecode(readfile("Player_CustomTPs.json")) or {} end
-        if isfile("Player_CustomTPFavs.json") then App.State.shared.customTpFavorites = App.Services.HttpService:JSONDecode(readfile("Player_CustomTPFavs.json")) or {} end
+    if type(readfile) == "function" and type(isfile) == "function" then
+        local okTpEx, tpEx = pcall(isfile, "Player_CustomTPs.json")
+        if okTpEx and tpEx then
+            local okTpR, tpRaw = pcall(readfile, "Player_CustomTPs.json")
+            if okTpR and tpRaw then App.State.shared.customTps = App.Services.HttpService:JSONDecode(tpRaw) or {} end
+        end
+        local okFavEx, favEx = pcall(isfile, "Player_CustomTPFavs.json")
+        if okFavEx and favEx then
+            local okFavR, favRaw = pcall(readfile, "Player_CustomTPFavs.json")
+            if okFavR and favRaw then App.State.shared.customTpFavorites = App.Services.HttpService:JSONDecode(favRaw) or {} end
+        end
     end
 end)
 App.State.shared.saveCustomTps = function()
-    pcall(function() writefile("Player_CustomTPs.json", App.Services.HttpService:JSONEncode(App.State.shared.customTps)) end)
-    pcall(function() writefile("Player_CustomTPFavs.json", App.Services.HttpService:JSONEncode(App.State.shared.customTpFavorites)) end)
+    if type(writefile) == "function" then
+        pcall(writefile, "Player_CustomTPs.json", App.Services.HttpService:JSONEncode(App.State.shared.customTps))
+        pcall(writefile, "Player_CustomTPFavs.json", App.Services.HttpService:JSONEncode(App.State.shared.customTpFavorites))
+    end
 end
 
-local tpRenameModal = App.UI.Factories.createRenameModal({
+local tpRenameModal
+tpRenameModal = App.UI.Factories.createRenameModal({
     parent = App.UI.ScreenGui,
     title = "Rename Custom TP",
     useMobileScale = true,
@@ -6518,7 +6606,10 @@ do
     local function preloadHitSound(name)
         local id
         for _, v in ipairs(hitSoundsList) do
-            if v.name == name then id = v.id break end
+            if v.name == name then
+                id = v.id
+                break
+            end
         end
         if not id or id == "" or hitSoundTemplates[id] then return end
         local tpl = Instance.new("Sound")
@@ -6578,23 +6669,23 @@ do
         Btn.Font = Enum.Font.GothamMedium
         Btn.TextSize = 12
 
-        local pick = Instance.new("Frame", Item)
-        pick.Name = "pickImage"
-        pick.Size = UDim2.new(1, 6, 1, 6)
-        pick.Position = UDim2.new(0, -3, 0, -3)
-        pick.BackgroundTransparency = 1
-        pick.ZIndex = 1
-        Instance.new("UICorner", pick).CornerRadius = UDim.new(0, 4)
-        local pickStroke = Instance.new("UIStroke", pick)
-        pickStroke.Color = App.UI.Theme.Accent
-        pickStroke.Thickness = 2
-        pickStroke.Transparency = 1
+        local itemPick = Instance.new("Frame", Item)
+        itemPick.Name = "pickImage"
+        itemPick.Size = UDim2.new(1, 6, 1, 6)
+        itemPick.Position = UDim2.new(0, -3, 0, -3)
+        itemPick.BackgroundTransparency = 1
+        itemPick.ZIndex = 1
+        Instance.new("UICorner", itemPick).CornerRadius = UDim.new(0, 4)
+        local itemPickStroke = Instance.new("UIStroke", itemPick)
+        itemPickStroke.Color = App.UI.Theme.Accent
+        itemPickStroke.Thickness = 2
+        itemPickStroke.Transparency = 1
 
         Item.MouseEnter:Connect(function()
-            App.Services.TweenService:Create(pickStroke, TweenInfo.new(0.2, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Transparency = 0.3}):Play()
+            App.Services.TweenService:Create(itemPickStroke, TweenInfo.new(0.2, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Transparency = 0.3}):Play()
         end)
         Item.MouseLeave:Connect(function()
-            App.Services.TweenService:Create(pickStroke, TweenInfo.new(0.2, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Transparency = 1}):Play()
+            App.Services.TweenService:Create(itemPickStroke, TweenInfo.new(0.2, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Transparency = 1}):Play()
         end)
 
         hsBtns[soundData.name] = ItemStroke
@@ -7165,11 +7256,30 @@ do
                             local originalCFrame = hrp.CFrame
                             
                             local function getGunPrompt()
-                                for _, obj in ipairs(workspace:GetDescendants()) do
-                                    if obj:IsA("ProximityPrompt") then
-                                        local m = obj:FindFirstAncestorWhichIsA("Model")
-                                        if m and (m.Name == gun.Name or string.find(string.lower(m.Name), string.lower(gun.Name), 1, true)) then
-                                            return obj
+                                local targetLower = string.lower(gun.Name or "")
+                                if targetLower == "" then return nil end
+                                local roots = {}
+                                local tycoon = workspace:FindFirstChild("Tycoon")
+                                if tycoon then table.insert(roots, tycoon) end
+                                local gs = workspace:FindFirstChild("Game Systems")
+                                if gs then table.insert(roots, gs) end
+                                if #roots == 0 then table.insert(roots, workspace) end
+
+                                local deadline = os.clock() + 1.5
+                                local scanned = 0
+                                for _, root in ipairs(roots) do
+                                    for _, obj in ipairs(root:GetDescendants()) do
+                                        scanned = scanned + 1
+                                        if scanned % 300 == 0 then
+                                            if os.clock() >= deadline then return nil end
+                                            task.wait()
+                                            if not App.State.isScriptActive then return nil end
+                                        end
+                                        if obj:IsA("ProximityPrompt") then
+                                            local m = obj:FindFirstAncestorWhichIsA("Model")
+                                            if m and (m.Name == gun.Name or string.find(string.lower(m.Name), targetLower, 1, true)) then
+                                                return obj
+                                            end
                                         end
                                     end
                                 end
@@ -7195,7 +7305,7 @@ do
                                         local targetCF = pParent and (pParent:IsA("BasePart") and pParent.CFrame or (pParent:IsA("Attachment") and pParent.WorldCFrame) or (pParent:IsA("Model") and pParent:GetPivot()))
                                         if targetCF then hrp.CFrame = targetCF + Vector3.new(0, 2, 0) end
                                         hrp.AssemblyLinearVelocity = Vector3.zero
-                                        if fireproximityprompt then
+                                        if type(fireproximityprompt) == "function" then
                                             pcall(fireproximityprompt, foundPrompt)
                                         else
                                             App.State.execState.triggerPrompt(foundPrompt)
@@ -7282,19 +7392,23 @@ do
 
     do
         local okFav, errFav = pcall(function()
-            if readfile and isfile and isfile("Player_Favorites.json") then
-                local decodedFav = App.Services.HttpService:JSONDecode(readfile("Player_Favorites.json"))
-                if type(decodedFav) == "table" then
-                    App.State.favorites = decodedFav
-                else
-                    warn("[config] Player_Favorites.json has an unexpected structure, ignoring it")
+            if type(readfile) == "function" and type(isfile) == "function" then
+                local okFavEx, favEx = pcall(isfile, "Player_Favorites.json")
+                if okFavEx and favEx then
+                    local okFavR, favRaw = pcall(readfile, "Player_Favorites.json")
+                    local decodedFav = (okFavR and favRaw) and App.Services.HttpService:JSONDecode(favRaw) or nil
+                    if type(decodedFav) == "table" then
+                        App.State.favorites = decodedFav
+                    else
+                        warn("[config] Player_Favorites.json has an unexpected structure, ignoring it")
+                    end
                 end
             end
         end)
         if not okFav then warn("[config] cannot read Player_Favorites.json: " .. tostring(errFav)) end
     end
     local function saveFavorites()
-        pcall(function() writefile("Player_Favorites.json", App.Services.HttpService:JSONEncode(App.State.favorites)) end)
+        if type(writefile) == "function" then pcall(writefile, "Player_Favorites.json", App.Services.HttpService:JSONEncode(App.State.favorites)) end
     end
 
     local ConfigTextBox
@@ -7311,7 +7425,8 @@ do
 
     local targetRenameCfg = ""
     local refreshConfigs
-    local cfgRenameModal = App.UI.Factories.createRenameModal({
+    local cfgRenameModal
+    cfgRenameModal = App.UI.Factories.createRenameModal({
         parent = App.UI.Frame,
         title = "Rename Config",
         useMobileScale = false,
@@ -7449,7 +7564,7 @@ do
         walkspeedValue = { type = "number", min = 16, max = 1000 }, freeCam = "boolean",
         freeCamSpeed = { type = "number", min = 5, max = 1000 }, customFovToggle = "boolean",
         customFovValue = { type = "number", min = 5, max = 120 }, disableGunZoom = "boolean", disableVehicleZoom = "boolean", noFallDmg = "boolean",
-        shootWhileSprinting = "boolean", noExplosions = "boolean", antiAfk = "boolean", autoExecute = "boolean", quietVehicleEngine = "boolean", hideScriptInterface = "boolean",
+        shootWhileSprinting = "boolean", noExplosions = "boolean", antiAfk = "boolean", autoExecute = "boolean", quietVehicleEngine = "boolean", hideScriptInterface = "boolean", collapseMenuOnLaunch = "boolean", muteMusicUntilTeam = "boolean",
         esp = "boolean", espBoxes = "boolean", espNames = "boolean", espDist = "boolean",
         espHealth = "boolean", espTeams = "boolean", espTeamsWhite = "boolean", weapon = "boolean",
         aimbotTarget = { type = "string", allowed = { Head = true, Body = true } },
@@ -8248,7 +8363,7 @@ do
                     FavBtn.MouseButton1Click:Connect(function()
                         if string.find(cfgName, "%[BROKEN%]") then return end
                         App.State.favorites[realName] = not App.State.favorites[realName]
-                        pcall(function() writefile("Player_Favorites.json", App.Services.HttpService:JSONEncode(App.State.favorites)) end)
+                        if type(writefile) == "function" then pcall(writefile, "Player_Favorites.json", App.Services.HttpService:JSONEncode(App.State.favorites)) end
                         refreshConfigs(true)
                     end)
 
@@ -8309,6 +8424,19 @@ do
                 refreshConfigs(true)
             end
         end)
+    end
+
+    do
+        local InterfaceGroup = App.UI.Factories.createGroup(App.UI.Pages.MiscRight)
+        App.UI.Factories.createToggle("Hide Script Interface", InterfaceGroup, "hideScriptInterface", function(state)
+            if App.UI.setInterfaceHidden then App.UI.setInterfaceHidden(state) end
+        end)
+        local InterfaceDivider = Instance.new("Frame", InterfaceGroup)
+        InterfaceDivider.Size = UDim2.new(1, -24, 0, 1)
+        InterfaceDivider.BackgroundColor3 = App.UI.Theme.Border
+        InterfaceDivider.BackgroundTransparency = 0.45
+        InterfaceDivider.BorderSizePixel = 0
+        App.UI.Factories.createToggle("Hide Menu On Launch", InterfaceGroup, "collapseMenuOnLaunch")
     end
 
     do
@@ -8528,7 +8656,7 @@ do
     task.spawn(function()
         task.wait(0.5)
         if not isCurrentGen() then return end
-        if listfiles and readfile then
+        if type(listfiles) == "function" and type(readfile) == "function" then
             pcall(function()
                 local files = listfiles("")
                 local cfgNames = {}
@@ -8576,6 +8704,9 @@ do
         task.wait(0.35)
         if App.State.isScriptActive and isCurrentGen() then
             doLoadConfig()
+            if App.State.settings.collapseMenuOnLaunch == true and App.UI.ToggleMenu then
+                App.UI.ToggleMenu(false)
+            end
         end
         if App.State.shared.refreshConfigs then App.State.shared.refreshConfigs(true) end
         
@@ -9433,12 +9564,75 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
     local currentFovAllowZoom = false
     local fovCamPropConn = nil
     local fovCamRef = nil
+    local BOMBER_NAMES = {
+        ["b-29 superfortress"] = true,
+        ["f-14 tomcat"] = true,
+        ["f-14d super tomcat"] = true,
+        ["nighthawk"] = true,
+        ["b-1b lancer"] = true,
+        ["b-1r regional"] = true,
+        ["b-2 spirit"] = true,
+        ["b-21 raider"] = true,
+    }
+    local bomberSightActive = false
+    local bomberShiftWindowUntil = 0
+    local preSightLookY = nil
+    local preSightCamType = nil
+    local preSightCamSubj = nil
+    local preSightGameFov = 70
+    local lastGameNativeFov = 70
+    local lastBomberLookY = nil
+    local bomberSightEnteredAt = 0
+    local lastFovDbgTime = 0
+    local function fovDbg(branch, cam, targetFov, seatPart)
+        if not (App.State and App.State.debugFov) then return end
+        local nowDbg = tick()
+        if (nowDbg - lastFovDbgTime) < 1.0 then return end
+        lastFovDbgTime = nowDbg
+        local curFov = cam and cam.FieldOfView or -1
+        local lookY = cam and cam.CFrame.LookVector.Y or 0
+        print(string.format(
+            "[fov-dbg] branch=%s cur=%.2f target=%s wasNative=%s bomberSight=%s disableVehZoom=%s seat=%s lookY=%.3f",
+            tostring(branch),
+            curFov,
+            tostring(targetFov),
+            tostring(wasNativeFovControl),
+            tostring(bomberSightActive),
+            tostring(App.State.settings.disableVehicleZoom),
+            seatPart and seatPart:GetFullName() or "nil",
+            lookY
+        ))
+    end
+    local function isBomberSeat(seatPart)
+        if not seatPart then return false end
+        local gs = workspace:FindFirstChild("Game Systems")
+        local planeWs = gs and gs:FindFirstChild("Plane Workspace")
+        if not planeWs or not seatPart:IsDescendantOf(planeWs) then return false end
+        local cur = seatPart
+        local topModel = nil
+        while cur and cur ~= planeWs do
+            if cur:IsA("Model") then topModel = cur end
+            cur = cur.Parent
+        end
+        if not topModel then return false end
+        local cleanName = string.lower((topModel.Name:gsub("^%s+", ""):gsub("%s+$", "")))
+        return BOMBER_NAMES[cleanName] == true
+    end
     local function setCameraFovSafe(cam, val)
         if not isCameraAlive(cam) then return end
         settingFovInternally = true
         pcall(function() cam.FieldOfView = val end)
         settingFovInternally = false
     end
+    table.insert(App.State.scriptConnections, {
+        Disconnect = function()
+            if fovCamPropConn then
+                pcall(function() fovCamPropConn:Disconnect() end)
+                fovCamPropConn = nil
+            end
+            fovCamRef = nil
+        end
+    })
     local function bindCameraFovWatcher(cam)
         if fovCamRef == cam and fovCamPropConn then return end
         if fovCamPropConn then
@@ -9449,41 +9643,52 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
         if not isCameraAlive(cam) then return end
         fovCamPropConn = cam:GetPropertyChangedSignal("FieldOfView"):Connect(function()
             if settingFovInternally then return end
+            lastGameNativeFov = cam.FieldOfView
             if not App.State.isScriptActive or not App.State.settings.customFovToggle then return end
-            if wasNativeFovControl then return end
+            if wasNativeFovControl or bomberSightActive then return end
             local target = lastScriptFov or math.clamp(tonumber(App.State.settings.customFovValue) or 70, 5, 120)
             local cur = cam.FieldOfView
-            local nowProp = tick()
             if (not currentFovAllowZoom or cur >= 69.5) and math.abs(cur - target) > 0.25 then
                 setCameraFovSafe(cam, target)
             end
         end)
-        table.insert(App.State.scriptConnections, fovCamPropConn)
     end
     local fovUIS = game:GetService("UserInputService")
-    local lastZoomInputTime = 0
     local nativeZoomLatchUntil = 0
     local forceExitUntil = 0
     table.insert(App.State.scriptConnections, fovUIS.InputChanged:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseWheel then
             local t = tick()
-            lastZoomInputTime = t
-            if wasNativeFovControl then
+            if wasNativeFovControl and not bomberSightActive then
                 nativeZoomLatchUntil = t + 2.5
             end
         end
     end))
     table.insert(App.State.scriptConnections, fovUIS.InputBegan:Connect(function(input, gpe)
         if input.KeyCode == Enum.KeyCode.LeftShift or input.KeyCode == Enum.KeyCode.RightShift then
-            -- Second Shift press while the game owns zoom = leaving the scope: take FOV back immediately and animate to custom.
-            if wasNativeFovControl and not fovUIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
-                forceExitUntil = tick() + 0.7
+            local nowShift = tick()
+            local cam = workspace.CurrentCamera
+            local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local seatPart = hum and hum.SeatPart or nil
+            if App.State.settings.customFovToggle and not App.State.settings.disableVehicleZoom and isBomberSeat(seatPart) and isCameraAlive(cam) then
+                if not bomberSightActive then
+                    bomberShiftWindowUntil = nowShift + 0.65
+                    preSightLookY = cam.CFrame.LookVector.Y
+                    preSightCamType = cam.CameraType
+                    preSightCamSubj = cam.CameraSubject
+                    preSightGameFov = lastGameNativeFov or 70
+                elseif (nowShift - bomberSightEnteredAt) > 0.15 then
+                    bomberShiftWindowUntil = nowShift + 0.65
+                end
+            elseif wasNativeFovControl and not bomberSightActive and not fovUIS:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+                -- Second Shift press while the game owns zoom = leaving the scope.
+                forceExitUntil = nowShift + 0.7
                 nativeZoomLatchUntil = 0
             end
-            lastZoomInputTime = tick()
         end
     end))
-    local lastSeatPart = nil -- nil на старте: если уже сидим в транспорте, сработает тот же путь, что и при посадке
+    local lastSeatPart = nil
     local seatTransitionUntil = 0
     local wasCharacterUnavailable = false
     -- Independent zoom blockers: these remain active even when Custom FOV is disabled.
@@ -9492,26 +9697,41 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
     local zoomBlockerBaseFov = nil
     local lastStableCamera = nil
     local lastStableFov = nil
-    local function bindWeaponContainer(container)
+    local backpackConns = {}
+    local charWeaponConns = {}
+    local function clearWeaponConns(list)
+        for _, c in ipairs(list) do
+            pcall(function() c:Disconnect() end)
+        end
+        table.clear(list)
+    end
+    table.insert(App.State.scriptConnections, {
+        Disconnect = function()
+            clearWeaponConns(backpackConns)
+            clearWeaponConns(charWeaponConns)
+        end
+    })
+    local function bindWeaponContainer(container, targetList)
+        clearWeaponConns(targetList)
         if not container then return end
-        table.insert(App.State.scriptConnections, container.ChildAdded:Connect(function(child)
+        table.insert(targetList, container.ChildAdded:Connect(function(child)
             if child:IsA("Tool") then App.Features.refreshWeaponTools() end
         end))
-        table.insert(App.State.scriptConnections, container.ChildRemoved:Connect(function(child)
+        table.insert(targetList, container.ChildRemoved:Connect(function(child)
             if child:IsA("Tool") then App.Features.refreshWeaponTools() end
         end))
     end
     local function bindWeaponCharacter(character)
-        bindWeaponContainer(character)
+        bindWeaponContainer(character, charWeaponConns)
         App.Features.refreshWeaponTools()
     end
     local currentBackpack = App.State.LocalPlayer and App.State.LocalPlayer:FindFirstChildOfClass("Backpack")
-    bindWeaponContainer(currentBackpack)
+    bindWeaponContainer(currentBackpack, backpackConns)
     if App.State.LocalPlayer then
         bindWeaponCharacter(App.State.LocalPlayer.Character)
         table.insert(App.State.scriptConnections, App.State.LocalPlayer.CharacterAdded:Connect(bindWeaponCharacter))
         table.insert(App.State.scriptConnections, App.State.LocalPlayer.ChildAdded:Connect(function(child)
-            if child:IsA("Backpack") then bindWeaponContainer(child); App.Features.refreshWeaponTools() end
+            if child:IsA("Backpack") then bindWeaponContainer(child, backpackConns); App.Features.refreshWeaponTools() end
         end))
     end
     App.Features.refreshWeaponTools()
@@ -9544,6 +9764,8 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
             nativeZoomLatchUntil = 0
             forceExitUntil = 0
             wasNativeFovControl = false
+            bomberSightActive = false
+            bomberShiftWindowUntil = 0
             previousFovContext = "normal"
             lastScriptFov = nil
             zoomBlockerCamera = nil
@@ -9559,6 +9781,8 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
             -- Resume cleanly after respawn; do not interpret death-camera FOV as zoom.
             wasCharacterUnavailable = false
             wasNativeFovControl = false
+            bomberSightActive = false
+            bomberShiftWindowUntil = 0
             previousFovContext = "normal"
             lastScriptFov = nil
             lastSeatPart = hum.SeatPart
@@ -9645,41 +9869,59 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
 
         if App.State.settings.customFovToggle then
             if not isCameraAlive(cam) then return end
-            if not fr.fovWasCustom then
-                fr.camera = cam
-                fr.baseFov = cam.FieldOfView
-                fr.restored = false
-                fr.fovWasCustom = true
-                wasNativeFovControl = false
-                previousFovContext = "normal"
-                lastScriptFov = nil
-                beginFovAnimation(cam.FieldOfView, 0.42)
-            elseif fr.camera ~= cam then
-                fr.camera = cam
-                fr.baseFov = cam.FieldOfView
-                fr.restored = false
-                wasNativeFovControl = false
-                previousFovContext = "normal"
-                lastScriptFov = nil
-                beginFovAnimation(cam.FieldOfView, 0.42)
-            end
-
             local seatPart = hum and hum.SeatPart or nil
             local inVehicle = seatPart ~= nil
             local holdingWeapon = App.Features.isWeaponEquipped()
             local targetFov = math.clamp(tonumber(App.State.settings.customFovValue) or 70, 5, 120)
             local curFov = cam.FieldOfView
             local now = tick()
+            local startupInVehicle = false
+
+            if not fr.fovWasCustom then
+                fr.camera = cam
+                fr.baseFov = curFov
+                fr.restored = false
+                fr.fovWasCustom = true
+                wasNativeFovControl = false
+                bomberSightActive = false
+                previousFovContext = "normal"
+                lastScriptFov = nil
+                if inVehicle then
+                    startupInVehicle = true
+                    lastSeatPart = seatPart
+                    seatTransitionUntil = 0
+                    nativeZoomLatchUntil = 0
+                    forceExitUntil = 0
+                    fovAnimFrom = nil
+                    fovAnimStart = 0
+                    fovAnimEnd = 0
+                    setCameraFovSafe(cam, targetFov)
+                    lastScriptFov = targetFov
+                    fovDbg("startup_in_vehicle_force", cam, targetFov, seatPart)
+                else
+                    beginFovAnimation(curFov, 0.42)
+                end
+            elseif fr.camera ~= cam then
+                fr.camera = cam
+                fr.baseFov = curFov
+                fr.restored = false
+                wasNativeFovControl = false
+                bomberSightActive = false
+                previousFovContext = "normal"
+                lastScriptFov = nil
+                beginFovAnimation(curFov, 0.42)
+            end
 
             -- Vehicle enter/exit often forces the camera to 70. Treat the seat change
             -- as a camera-mode transition, not as player aiming/zooming.
-            if seatPart ~= lastSeatPart then
+            if not startupInVehicle and seatPart ~= lastSeatPart then
                 lastSeatPart = seatPart
                 seatTransitionUntil = now + 0.85
                 wasNativeFovControl = false
+                bomberSightActive = false
+                bomberShiftWindowUntil = 0
                 previousFovContext = "normal"
                 lastScriptFov = nil
-                lastZoomInputTime = 0
                 nativeZoomLatchUntil = 0
                 forceExitUntil = 0
                 fovAnimFrom = nil
@@ -9691,6 +9933,76 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
             local canVehicleZoom = inVehicle and not App.State.settings.disableVehicleZoom
             local canGunZoom = holdingWeapon and not App.State.settings.disableGunZoom
             currentFovAllowZoom = (canVehicleZoom or canGunZoom)
+
+            -- Bomber sight detection (only when Custom FOV ON & Disable Vehicle Zoom OFF)
+            local inBomber = canVehicleZoom and isBomberSeat(seatPart)
+            if inBomber then
+                local lookY = cam.CFrame.LookVector.Y
+                if not bomberSightActive then
+                    if preSightLookY == nil then preSightLookY = lookY end
+                    local steepDown = lookY < -0.78
+                    local instantSnapDown = (preSightLookY - lookY) > 0.35 and lookY < -0.75
+                    if steepDown or instantSnapDown then
+                        bomberSightActive = true
+                        bomberSightEnteredAt = now
+                        lastBomberLookY = lookY
+                        fovAnimFrom = nil
+                        fovAnimStart = 0
+                        fovAnimEnd = 0
+                        wasNativeFovControl = true
+                        setCameraFovSafe(cam, 50)
+                        lastScriptFov = 50
+                        fovDbg("bomber_sight_enter_50", cam, 50, seatPart)
+                    else
+                        preSightLookY = lookY
+                    end
+                else
+                    local exitedByPitch = lookY > -0.60 and (now - bomberSightEnteredAt) > 0.12
+                    if exitedByPitch then
+                        bomberSightActive = false
+                        bomberShiftWindowUntil = 0
+                        wasNativeFovControl = false
+                        previousFovContext = "normal"
+                        preSightLookY = lookY
+                        fovAnimFrom = nil
+                        fovAnimStart = 0
+                        fovAnimEnd = 0
+                        setCameraFovSafe(cam, targetFov)
+                        lastScriptFov = targetFov
+                        fovDbg("bomber_sight_exit_instant", cam, targetFov, seatPart)
+                        return
+                    end
+                    lastBomberLookY = lookY
+                end
+            else
+                preSightLookY = nil
+                preSightCamType = nil
+                preSightCamSubj = nil
+                if bomberSightActive then
+                    bomberSightActive = false
+                    bomberShiftWindowUntil = 0
+                    wasNativeFovControl = false
+                    previousFovContext = "normal"
+                    fovAnimFrom = nil
+                    fovAnimStart = 0
+                    fovAnimEnd = 0
+                    setCameraFovSafe(cam, targetFov)
+                    lastScriptFov = targetFov
+                    fovDbg("bomber_sight_exit_seat", cam, targetFov, seatPart)
+                    return
+                end
+            end
+
+            if bomberSightActive then
+                wasNativeFovControl = true
+                if math.abs(curFov - 50) > 0.25 then
+                    setCameraFovSafe(cam, 50)
+                end
+                lastScriptFov = 50
+                fovDbg("bomber_sight_hold_50", cam, 50, seatPart)
+                return
+            end
+
             -- 70 is the game's neutral/reset FOV. Only values clearly below both
             -- neutral FOV and the configured FOV can represent a genuine zoom-in.
             local zoomThreshold = math.min(targetFov, 70) - 1.5
@@ -9706,13 +10018,21 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
             local nativeControl = nativeVehicleZoom or nativeGunZoom
             local context = nativeVehicleZoom and "vehicle_zoom" or (nativeGunZoom and "weapon_zoom" or "normal")
 
-            -- Let the game own FOV only during an actual zoom-in, not merely because
-            -- the player is seated or holding a tool. Vehicle enter/exit resets to 70.
+            -- Let the game own FOV only during an actual zoom-in.
             if context ~= previousFovContext then
                 if wasNativeFovControl and not nativeControl then
-                    -- The game has just returned camera control. Start recovery from its current FOV.
-                    beginFovAnimation(cam.FieldOfView, 0.32)
-                    lastScriptFov = cam.FieldOfView
+                    if previousFovContext == "vehicle_zoom" or inVehicle then
+                        -- Instant restore on vehicle sight exit (no smooth animation)
+                        fovAnimFrom = nil
+                        fovAnimStart = 0
+                        fovAnimEnd = 0
+                        setCameraFovSafe(cam, targetFov)
+                        lastScriptFov = targetFov
+                        fovDbg("vehicle_sight_exit_instant", cam, targetFov, seatPart)
+                    else
+                        beginFovAnimation(cam.FieldOfView, 0.32)
+                        lastScriptFov = cam.FieldOfView
+                    end
                 elseif nativeControl then
                     fovAnimFrom = nil
                     fovAnimStart = 0
@@ -9725,27 +10045,26 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
             if nativeControl then
                 wasNativeFovControl = true
                 lastScriptFov = nil
+                fovDbg("native_" .. context, cam, targetFov, seatPart)
                 return
             end
 
             wasNativeFovControl = false
 
-            -- While zoom is disabled or no real zoom is active, force the configured value every frame. This prevents
-            -- the game's temporary zoom FOV from feeding unstable projections into ESP.
-            -- Animation is reserved for intentional setting/context changes, not zoom attempts.
             local shouldAnimate = not inSeatTransition and fovAnimFrom ~= nil and now < fovAnimEnd
             if shouldAnimate then
                 local duration = math.max(fovAnimEnd - fovAnimStart, 0.01)
                 local progress = math.clamp((now - fovAnimStart) / duration, 0, 1)
-                -- Smoothstep easing: starts and ends gently instead of snapping on the last frame.
                 local eased = progress * progress * (3 - 2 * progress)
                 local nextFov = fovAnimFrom + (targetFov - fovAnimFrom) * eased
                 setCameraFovSafe(cam, nextFov)
                 lastScriptFov = nextFov
+                fovDbg("animate", cam, nextFov, seatPart)
             else
                 fovAnimFrom = nil
                 setCameraFovSafe(cam, targetFov)
                 lastScriptFov = targetFov
+                fovDbg("apply_custom", cam, targetFov, seatPart)
             end
         elseif fr.fovWasCustom then
             wasNativeFovControl = false
@@ -9776,34 +10095,11 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
         end
     end)
 
-    table.insert(App.State.scriptConnections, App.Services.RunService.RenderStepped:Connect(function()
-        if not App.State.isScriptActive or not App.State.settings.customFovToggle then return end
-        if wasNativeFovControl then return end
-        local cam = workspace.CurrentCamera
-        if not isCameraAlive(cam) then return end
-        local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
-        local hum = char and char:FindFirstChildOfClass("Humanoid")
-        if not hum or hum.Health <= 0 then return end
-        local nowRs = tick()
-        local target = lastScriptFov
-        if target == nil then
-            target = math.clamp(tonumber(App.State.settings.customFovValue) or 70, 5, 120)
-        end
-        if currentFovAllowZoom then
-            if cam.FieldOfView < 68.5 or (cam.FieldOfView < 69.5 and nowRs < nativeZoomLatchUntil) then
-                return
-            end
-        end
-        if math.abs(cam.FieldOfView - target) > 0.25 then
-            setCameraFovSafe(cam, target)
-        end
-    end))
-
     -- Failsafe: в транспорте жёстко возвращаем FOV из конфига, если игра держит его на 70.
-    -- Не вмешивается, пока игрок зумит (ПКМ/Shift/колесо) или прицел уменьшает FOV.
+    -- Не вмешивается, пока игрок зумит (ПКМ/Shift/колесо), открыт прицел бомбера или прицел уменьшает FOV.
     local function vehicleFovEnforce()
         if not App.State.isScriptActive or not App.State.settings.customFovToggle then return end
-        if wasNativeFovControl then return end
+        if wasNativeFovControl or bomberSightActive then return end
         local cam = workspace.CurrentCamera
         if not isCameraAlive(cam) then return end
         local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
@@ -10716,18 +11012,19 @@ do
             local folders = { "../autoexec", "autoexec" }
             for _, folder in ipairs(folders) do
                 local okDir, existsDir = pcall(function()
-                    return isfolder and isfolder(folder)
+                    return type(isfolder) == "function" and isfolder(folder)
                 end)
                 if okDir and existsDir then
                     local fpath = folder .. "/" .. autoExecFileName
                     if enabled then
-                        if writefile then
+                        if type(writefile) == "function" then
                             pcall(writefile, fpath, getAutoExecCode())
                         end
                     else
-                        if isfile and delfile then
+                        if type(isfile) == "function" and type(delfile) == "function" then
                             pcall(function()
-                                if isfile(fpath) then delfile(fpath) end
+                                local okEx, ex = pcall(isfile, fpath)
+                                if okEx and ex then delfile(fpath) end
                             end)
                         end
                     end
@@ -10894,11 +11191,18 @@ do
                 local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
                 if not hum or not App.State.isScriptActive then return end
                 seatHumConn = hum:GetPropertyChangedSignal("SeatPart"):Connect(syncVehicleEngineQuiet)
-                table.insert(App.State.scriptConnections, seatHumConn)
                 syncVehicleEngineQuiet()
             end)
         end
 
+        table.insert(App.State.scriptConnections, {
+            Disconnect = function()
+                if seatHumConn then
+                    pcall(function() seatHumConn:Disconnect() end)
+                    seatHumConn = nil
+                end
+            end
+        })
         if App.State.LocalPlayer then
             if App.State.LocalPlayer.Character then
                 bindCharacterSeat(App.State.LocalPlayer.Character)
@@ -10923,17 +11227,144 @@ do
         end)
     end
 
-    App.UI.Factories.createToggle("Hide Script Interface", g, "hideScriptInterface", function(state)
-        if App.UI.setInterfaceHidden then App.UI.setInterfaceHidden(state) end
-    end)
 
+    do
+        local savedMusicVols = setmetatable({}, { __mode = "k" })
+        local volPropConns = setmetatable({}, { __mode = "k" })
+        local musicConns = {}
+        local settingVolInternally = false
+        local savedMasterVol = nil
+        local function getUserGameSettings()
+            local ok, ugs = pcall(function() return UserSettings():GetService("UserGameSettings") end)
+            return ok and ugs or nil
+        end
+        local function isTeamLoadingOrNil()
+            local lp = App.State.LocalPlayer
+            local tm = lp and lp.Team
+            return tm == nil or string.lower(tm.Name or "") == "loading"
+        end
+        local function muteSingleSound(snd)
+            if not snd or (not snd:IsA("Sound") and not snd:IsA("SoundGroup")) then return end
+            if snd.Name == "CustomHitSoundTemplate" then return end
+            if savedMusicVols[snd] == nil then
+                savedMusicVols[snd] = snd.Volume
+            end
+            if not volPropConns[snd] then
+                volPropConns[snd] = snd:GetPropertyChangedSignal("Volume"):Connect(function()
+                    if settingVolInternally then return end
+                    if App.State.isScriptActive and App.State.settings.muteMusicUntilTeam and isTeamLoadingOrNil() then
+                        if snd.Volume ~= 0 then
+                            savedMusicVols[snd] = snd.Volume
+                            settingVolInternally = true
+                            pcall(function() snd.Volume = 0 end)
+                            settingVolInternally = false
+                        end
+                    end
+                end)
+            end
+            if snd.Volume ~= 0 then
+                settingVolInternally = true
+                pcall(function() snd.Volume = 0 end)
+                settingVolInternally = false
+            end
+        end
+        local function restoreMusicVolumes()
+            if savedMasterVol ~= nil then
+                local ugs = getUserGameSettings()
+                if ugs then pcall(function() ugs.MasterVolume = savedMasterVol end) end
+                savedMasterVol = nil
+            end
+            for snd, c in pairs(volPropConns) do
+                pcall(function() c:Disconnect() end)
+                volPropConns[snd] = nil
+            end
+            settingVolInternally = true
+            for snd, vol in pairs(savedMusicVols) do
+                if snd and snd.Parent then
+                    pcall(function() snd.Volume = vol end)
+                end
+                savedMusicVols[snd] = nil
+            end
+            settingVolInternally = false
+        end
+        local function scanRootOnce(root)
+            if not root then return end
+            task.spawn(function()
+                for idx, desc in ipairs(root:GetDescendants()) do
+                    if not App.State.isScriptActive or not App.State.settings.muteMusicUntilTeam or not isTeamLoadingOrNil() then
+                        return
+                    end
+                    if desc:IsA("Sound") or desc:IsA("SoundGroup") then
+                        muteSingleSound(desc)
+                    end
+                    if idx % 200 == 0 then task.wait() end
+                end
+            end)
+        end
+        local function syncMuteMusic()
+            if not App.State.isScriptActive or not App.State.settings.muteMusicUntilTeam or not isTeamLoadingOrNil() then
+                restoreMusicVolumes()
+                return
+            end
+            local ugs = getUserGameSettings()
+            if ugs then
+                if savedMasterVol == nil then savedMasterVol = ugs.MasterVolume end
+                if ugs.MasterVolume ~= 0 then pcall(function() ugs.MasterVolume = 0 end) end
+            end
+            scanRootOnce(App.Services.SoundService)
+            local lp = App.State.LocalPlayer
+            local pg = lp and lp:FindFirstChild("PlayerGui")
+            if pg then scanRootOnce(pg) end
+            scanRootOnce(game:GetService("ReplicatedStorage"))
+            scanRootOnce(workspace)
+        end
+        table.insert(App.State.scriptConnections, {
+            Disconnect = function()
+                for _, c in ipairs(musicConns) do pcall(function() c:Disconnect() end) end
+                table.clear(musicConns)
+                restoreMusicVolumes()
+            end
+        })
+        if App.State.LocalPlayer then
+            table.insert(musicConns, App.State.LocalPlayer:GetPropertyChangedSignal("Team"):Connect(syncMuteMusic))
+        end
+        local function hookSoundRoot(root)
+            if not root then return end
+            table.insert(musicConns, root.DescendantAdded:Connect(function(desc)
+                if (desc:IsA("Sound") or desc:IsA("SoundGroup")) and App.State.settings.muteMusicUntilTeam and isTeamLoadingOrNil() then
+                    muteSingleSound(desc)
+                end
+            end))
+        end
+        hookSoundRoot(App.Services.SoundService)
+        hookSoundRoot(workspace)
+        pcall(function() hookSoundRoot(game:GetService("ReplicatedStorage")) end)
+        task.spawn(function()
+            local lp = App.State.LocalPlayer
+            local pg = lp and (lp:FindFirstChild("PlayerGui") or lp:WaitForChild("PlayerGui", 5))
+            if pg and App.State.isScriptActive and isCurrentGen() then
+                hookSoundRoot(pg)
+                if App.State.settings.muteMusicUntilTeam and isTeamLoadingOrNil() then
+                    syncMuteMusic()
+                end
+            end
+        end)
+        App.UI.Factories.createToggle("Mute sound in wt menu", g, "muteMusicUntilTeam", function()
+            syncMuteMusic()
+        end)
+        if App.State.settings.muteMusicUntilTeam and isTeamLoadingOrNil() then
+            syncMuteMusic()
+        end
+    end
+
+    local FreeCamGroup = App.UI.Factories.createGroup(App.UI.Pages.MiscLeft)
     local function isSeatedInVehicleForFreecam()
         local ch = App.State.LocalPlayer and App.State.LocalPlayer.Character
         local hm = ch and ch:FindFirstChildOfClass("Humanoid")
         return hm ~= nil and hm.SeatPart ~= nil
     end
     local revertingFreeCam = false
-    App.UI.FreeCamContainer = App.UI.Factories.createToggle("Free Cam", g, "freeCam", function(state)
+    App.UI.FreeCamContainer = App.UI.Factories.createToggle("Free Cam", FreeCamGroup, "freeCam", function(state)
         if state and not revertingFreeCam and isSeatedInVehicleForFreecam() then
             revertingFreeCam = true
             App.State.settings.freeCam = false
@@ -10948,7 +11379,7 @@ do
             end
         end
     end)
-    App.UI.Factories.createSlider("Free Cam Speed", g, 5, 1000, App.State.settings.freeCamSpeed, 5, "freeCamSpeed")
+    App.UI.Factories.createSlider("Free Cam Speed", FreeCamGroup, 5, 1000, App.State.settings.freeCamSpeed, 5, "freeCamSpeed")
 end
 
 App.UI.Factories.createInfoModal({
@@ -11111,7 +11542,6 @@ do
         if not App.State.isScriptActive then return end
         App.State.Camera = workspace.CurrentCamera
         if not App.State.Camera then return end
-        local targetLocked = false
         local mouseLoc = App.State.execState.isMobile and Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2) or App.Services.UserInputService:GetMouseLocation()
         local trackDist = App.State.settings.aimbot and App.State.settings.fov or 120
         local closestForDamage = nil
@@ -11213,7 +11643,6 @@ do
                 local tCache = App.State.execState.r6Cache[App.State.activeTarget]
                 local tAimPart = getAimPart(tCache, App.State.activeTarget.Character)
                 if tCache and tAimPart and tAimPart.Parent then
-                    targetLocked = true
                     targetFovColor = Color3.fromRGB(255, 50, 50)
                     local aimPos = tAimPart.Position
                     local tHrp = (tCache.hrp and tCache.hrp.Parent) and tCache.hrp or (App.State.activeTarget.Character and App.State.activeTarget.Character:FindFirstChild("HumanoidRootPart"))
@@ -11498,7 +11927,20 @@ App.Features.restoreFly = function()
     if animScript then animScript.Disabled = sameChar and saved.animateDisabled or false end
 end
 
+local freecamDiedConn = nil
+local freecamCharAddedConn = nil
+local function disconnectFreecamLifeConns()
+    if freecamDiedConn then
+        pcall(function() freecamDiedConn:Disconnect() end)
+        freecamDiedConn = nil
+    end
+    if freecamCharAddedConn then
+        pcall(function() freecamCharAddedConn:Disconnect() end)
+        freecamCharAddedConn = nil
+    end
+end
 App.Features.stopFreecam = function()
+    disconnectFreecamLifeConns()
     local wasActive = App.State.freecamActive
     App.State.freecamActive = false
     local saved = App.State.freecamSaved
@@ -11803,6 +12245,31 @@ do
         end
         if App.State.settings.freeCam and not App.State.freecamActive then
             App.State.freecamActive = true
+            disconnectFreecamLifeConns()
+            local function exitFreecamOnDeathOrRespawn()
+                if not App.State.isScriptActive then return end
+                App.State.settings.freeCam = false
+                if App.Features.stopFreecam then App.Features.stopFreecam() end
+                if App.State.uiUpdaters and App.State.uiUpdaters.freeCam then
+                    task.defer(function()
+                        if App.State.uiUpdaters and App.State.uiUpdaters.freeCam then
+                            App.State.uiUpdaters.freeCam(false)
+                        end
+                    end)
+                end
+            end
+            local fcCharNow = App.State.LocalPlayer and App.State.LocalPlayer.Character
+            local fcHumNow = fcCharNow and fcCharNow:FindFirstChildOfClass("Humanoid")
+            if fcHumNow then
+                freecamDiedConn = fcHumNow.Died:Connect(exitFreecamOnDeathOrRespawn)
+                modScope:trackConn(freecamDiedConn)
+            end
+            if App.State.LocalPlayer then
+                freecamCharAddedConn = App.State.LocalPlayer.CharacterAdded:Connect(function()
+                    exitFreecamOnDeathOrRespawn()
+                end)
+                modScope:trackConn(freecamCharAddedConn)
+            end
             App.State.freecamSaved = {
                 anchored = {},
                 cameraType = App.State.Camera.CameraType,
@@ -12232,7 +12699,7 @@ App.Features.get2DBoundingBox = function(cf, size, boxScale)
     local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
     local allInFront = true
     for _, corner in ipairs(corners) do
-        local pos, onScreen = App.State.Camera:WorldToViewportPoint(corner)
+        local pos = App.State.Camera:WorldToViewportPoint(corner)
         if pos.Z <= 0 then allInFront = false; break end
         if pos.X < minX then minX = pos.X end
         if pos.Y < minY then minY = pos.Y end
@@ -12834,7 +13301,6 @@ modScope:trackRenderStep(espBindId)
         end
     end
 
-    local nowTime = tick()
     if App.State.isWarTycoon then
 
 
@@ -13174,21 +13640,6 @@ local function isPlayerNearby(pos, maxDist, ignorePlayer, checkLOS, targetModel)
         end
     end
     return false
-end
-
-local function triggerPromptBurst(prompt, settingKey, count, interval)
-    if not prompt or not prompt.Parent then return end
-    count = count or 5
-    interval = interval or 0.12
-    for i = 1, count do
-        if not App.State.isScriptActive then break end
-        if settingKey and not App.State.settings[settingKey] then break end
-        if not prompt.Parent or not prompt.Enabled then break end
-        App.State.execState.triggerPrompt(prompt, 1.0)
-        if i < count then
-            task.wait(interval)
-        end
-    end
 end
 
 local function isCarryingCollectible(char)
@@ -13590,7 +14041,6 @@ end))
 
 modScope:trackTask(spawnSupervised("autofarm#2", function()
     local wasAutoCrates = false
-    local firstCrateTurnIn = true
     local originalPos = nil
     local cratesCarryUntil = 0
     local cratePickedFromOutside = true
@@ -13658,7 +14108,6 @@ modScope:trackTask(spawnSupervised("autofarm#2", function()
 
             setFarmNoFall("autoCrates", true)
             if not wasAutoCrates then
-                firstCrateTurnIn = true
                 wasAutoCrates = true
                 if hrp then originalPos = hrp.CFrame end
             end
@@ -13853,7 +14302,6 @@ modScope:trackTask(spawnSupervised("autofarm#2", function()
                 finishCarriedCollectibleAndReturn(originalPos)
             end
             wasAutoCrates = false
-            firstCrateTurnIn = true
             originalPos = nil
         end
         App.Features.Arbiter.done("autoCrates")
@@ -13863,7 +14311,6 @@ end))
 
 modScope:trackTask(spawnSupervised("autofarm#3", function()
     local wasAutoOil = false
-    local firstOilTurnIn = true
     local originalPos = nil
     local oilCarryUntil = 0
     local oilPickedFromOutside = true
@@ -13931,7 +14378,6 @@ modScope:trackTask(spawnSupervised("autofarm#3", function()
 
             setFarmNoFall("autoOil", true)
             if not wasAutoOil then
-                firstOilTurnIn = true
                 wasAutoOil = true
                 if hrp then originalPos = hrp.CFrame end
             end
@@ -14091,7 +14537,6 @@ modScope:trackTask(spawnSupervised("autofarm#3", function()
                 finishCarriedOilAndReturn(originalPos)
             end
             wasAutoOil = false
-            firstOilTurnIn = true
             originalPos = nil
         end
         App.Features.Arbiter.done("autoOil")
@@ -14120,7 +14565,67 @@ end))
     end
     local ignoredAirdrops = setmetatable({}, {__mode = "k"})
     local airdropFails = setmetatable({}, {__mode = "k"})
+    local closedMedalNotified = setmetatable({}, {__mode = "k"})
     local lastAirdrop = nil
+    local cachedCollectiblesFolder = nil
+    local airdropCandidates = {}
+    local airdropCacheConns = {}
+    local lastAirdropRescan = 0
+    local function isAirdropCandidateObj(obj, collectibles)
+        if not obj or not obj.Parent then return false end
+        local validContainer = obj:IsA("Model") or (obj:IsA("BasePart") and (obj.Parent == collectibles or not obj.Parent:IsA("Model")))
+        if not validContainer then return false end
+        local lowerObjName = string.lower(obj.Name or "")
+        return string.find(lowerObjName, "airdrop_", 1, true) ~= nil
+            or lowerObjName == "medalbox"
+            or string.find(lowerObjName, "medalbox", 1, true) ~= nil
+            or string.find(lowerObjName, "research", 1, true) ~= nil
+            or ((string.find(lowerObjName, "money", 1, true) ~= nil or string.find(lowerObjName, "cash", 1, true) ~= nil) and not string.find(lowerObjName, "crate", 1, true))
+    end
+    local function clearAirdropCacheConns()
+        for _, c in ipairs(airdropCacheConns) do pcall(function() c:Disconnect() end) end
+        table.clear(airdropCacheConns)
+    end
+    modScope:addCleanup(clearAirdropCacheConns)
+    local function ensureAirdropCache(collectibles)
+        if not collectibles then
+            cachedCollectiblesFolder = nil
+            table.clear(airdropCandidates)
+            clearAirdropCacheConns()
+            return
+        end
+        local now = tick()
+        if cachedCollectiblesFolder ~= collectibles then
+            clearAirdropCacheConns()
+            cachedCollectiblesFolder = collectibles
+            table.clear(airdropCandidates)
+            for _, obj in ipairs(collectibles:GetDescendants()) do
+                if isAirdropCandidateObj(obj, collectibles) then
+                    airdropCandidates[obj] = true
+                end
+            end
+            lastAirdropRescan = now
+            local cAdd = collectibles.DescendantAdded:Connect(function(obj)
+                if isAirdropCandidateObj(obj, collectibles) then
+                    airdropCandidates[obj] = true
+                end
+            end)
+            local cRem = collectibles.DescendantRemoving:Connect(function(obj)
+                airdropCandidates[obj] = nil
+            end)
+            table.insert(airdropCacheConns, cAdd)
+            table.insert(airdropCacheConns, cRem)
+            modScope:trackConn(cAdd)
+            modScope:trackConn(cRem)
+        elseif (now - lastAirdropRescan) >= 1.5 then
+            lastAirdropRescan = now
+            for obj in pairs(airdropCandidates) do
+                if not obj.Parent or not obj:IsDescendantOf(collectibles) then
+                    airdropCandidates[obj] = nil
+                end
+            end
+        end
+    end
 
     modScope:trackTask(spawnSupervised("autofarm#4", function()
         local function isAirdropTypeAllowed(objName)
@@ -14172,12 +14677,7 @@ end))
                         App.State.activeCollectibleOwner = nil
                         if App.State.autofarmOwner == "autoAirdrop" then App.State.autofarmOwner = nil end
                     end
-                    local ownedByOther = (App.State.activeCollectibleOwner == "autoCrates" or App.State.activeCollectibleOwner == "autoOil")
-                        or App.Features.Arbiter.blocked("autoAirdrop")
-                    if ownedByOther then
-                        task.wait(0.1)
-                        continue
-                    end
+
                     if carrying then
                         App.Features.Arbiter.take("autoAirdrop") 
                         hasMovedForAirdrop = true
@@ -14213,17 +14713,11 @@ end))
                         local collectibles = gs and gs:FindFirstChild("Collectibles Workspace")
                         
                         local skippedNearbyAirdrop = false
+                        ensureAirdropCache(collectibles)
                         if collectibles then
                             local bestDist = math.huge
-                            for _, obj in ipairs(collectibles:GetDescendants()) do
-                                local lowerObjName = string.lower(obj.Name)
-                                local isAirdropTarget = string.find(lowerObjName, "airdrop_", 1, true) ~= nil
-                                    or lowerObjName == "medalbox"
-                                    or string.find(lowerObjName, "medalbox", 1, true) ~= nil
-                                    or string.find(lowerObjName, "research", 1, true) ~= nil
-                                    or ((string.find(lowerObjName, "money", 1, true) ~= nil or string.find(lowerObjName, "cash", 1, true) ~= nil) and not string.find(lowerObjName, "crate", 1, true))
-                                local validContainer = obj:IsA("Model") or (obj:IsA("BasePart") and (obj.Parent == collectibles or not obj.Parent:IsA("Model")))
-                                if validContainer and isAirdropTarget and isAirdropTypeAllowed(obj.Name) then
+                            for obj in pairs(airdropCandidates) do
+                                if obj.Parent and isAirdropTypeAllowed(obj.Name) then
                                     if ignoredAirdrops[obj] and (tick() - ignoredAirdrops[obj] < 300) then
                                         continue
                                     end
@@ -14239,6 +14733,18 @@ end))
                                                 targetObj = obj
                                                 mainPartForTarget = mPart
                                             end
+                                        end
+                                    elseif string.find(string.lower(obj.Name or ""), "medal", 1, true) ~= nil then
+                                        -- TODO: auto medal box — implement opening closed boxes (how to open is unknown yet; check ProximityPrompt state / game remote / required interaction)
+                                        ignoredAirdrops[obj] = tick()
+                                        if not closedMedalNotified[obj] then
+                                            closedMedalNotified[obj] = true
+                                            if App.UI.sendBindNotification then
+                                                App.UI.sendBindNotification("Unfortunately, the auto medal box function can't open it right now. The feature is still in development.")
+                                            end
+                                            local reason = not prompt and "skip: closed / prompt missing" or (not prompt.Enabled and "skip: closed / prompt disabled" or "skip: closed")
+                                            local promptInfo = prompt and string.format("enabled=%s action=%s object=%s hold=%s dist=%s", tostring(prompt.Enabled), tostring(prompt.ActionText), tostring(prompt.ObjectText), tostring(prompt.HoldDuration), tostring(prompt.MaxActivationDistance)) or "none"
+                                            print(string.format("[medal-dbg] %s | name=%s class=%s path=%s prompt=[%s]", reason, tostring(obj.Name), tostring(obj.ClassName), obj:GetFullName(), promptInfo))
                                         end
                                     end
                                 end
@@ -14562,6 +15068,21 @@ end))
         end
 
         while isCurrentGen() do
+            if wasAutoDrones and not App.State.settings.autoDrones then
+                if App.State.isScriptActive and isCurrentGen() and droneCarryUntil > tick() then
+                    showDroneCountdown()
+                end
+                local charOff = App.State.LocalPlayer and App.State.LocalPlayer.Character
+                local hrpOff = charOff and charOff:FindFirstChild("HumanoidRootPart")
+                if hrpOff and originalDronePos then
+                    hrpOff.CFrame = originalDronePos
+                    hrpOff.AssemblyLinearVelocity = Vector3.zero
+                end
+                wasAutoDrones = false
+                originalDronePos = nil
+                hasMovedForDrone = false
+                lastDrone = nil
+            end
             if App.State.isFinishingCollectible
                 or App.State.activeCollectibleOwner ~= nil
                 or App.Features.Arbiter.blocked("autoDrones") then
@@ -15797,13 +16318,14 @@ do
         App.State.isUnloading = true
         if sharedEnv then
             local closingForRelaunch = (lc and lc.latestSeq ~= mySeq)
-            if closingForRelaunch and App.State.baseSpawnCapturedFromResetOrTeleport and App.State.baseSpawnCFrame then
+            if closingForRelaunch and (App.State.baseSpawnCapturedFromResetOrTeleport or App.State.baseSpawnCapturedExact) and App.State.baseSpawnCFrame then
                 local curTeam = App.State.LocalPlayer and App.State.LocalPlayer.Team
                 sharedEnv.__PS_SavedBaseSpawn = {
                     placeId = game.PlaceId,
                     jobId = game.JobId,
                     teamName = curTeam and curTeam.Name or nil,
-                    cframe = App.State.baseSpawnCFrame
+                    cframe = App.State.baseSpawnCFrame,
+                    fromResetOrTeleport = (App.State.baseSpawnCapturedFromResetOrTeleport == true)
                 }
             else
                 sharedEnv.__PS_SavedBaseSpawn = nil
@@ -15821,6 +16343,9 @@ do
         end
         -- Phase 1: Stop workers & autofarm immediately
         for _, key in ipairs({ "autoBuild", "autoCrates", "autoOil", "autoAirdrop", "autoDrones" }) do App.State.settings[key] = false end
+        if App.Services and App.Services.VirtualInputManager then
+            pcall(function() App.Services.VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game) end)
+        end
         App.State.isScriptActive = false
 
         local isCurrentVersion = checkOwnsGeneration()
@@ -15835,7 +16360,9 @@ do
             local collapseInfo = TweenInfo.new(fadeTime, Enum.EasingStyle.Sine, Enum.EasingDirection.In)
             local function fadeOut(parent)
                 if not parent then return end
-                for _, obj in ipairs(parent:GetDescendants()) do
+                task.spawn(function()
+                for idx, obj in ipairs(parent:GetDescendants()) do
+                    if idx % 200 == 0 then task.wait() end
                     if obj:IsA("Frame") or obj:IsA("TextButton") or obj:IsA("TextBox") or obj:IsA("ScrollingFrame") or obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
                         ts:Create(obj, fadeInfo, {BackgroundTransparency = 1}):Play()
                     end
@@ -15852,6 +16379,7 @@ do
                         ts:Create(obj, fadeInfo, {Transparency = 1}):Play()
                     end
                 end
+                end)
             end
             if isCurrentVersion then
                 if App.UI.Frame and App.UI.Frame.Visible then
