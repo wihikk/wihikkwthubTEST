@@ -29,8 +29,15 @@ local function warnOnce(key, msg)
 end
 -- runs a background loop; if it raises an error the error is logged with the task name and the loop is restarted
 -- (max 5 crashes) instead of dying silently while the UI still shows the feature as enabled
-App.State.debugPerf = (sharedEnv and sharedEnv.__PS_DebugPerf == true) or App.State.debugPerf or false
+App.State.debugPerf = App.State.debugPerf or false
 App.State.debugFov = App.State.debugFov or false
+local scriptSourceFile = nil
+if debug and type(debug.info) == "function" then
+    local okSrc, srcPath = pcall(debug.info, 1, "s")
+    if okSrc and type(srcPath) == "string" then
+        scriptSourceFile = srcPath
+    end
+end
 local function perfMark(stage, t0)
     if App.State and App.State.debugPerf then
         print(string.format("[perf] stage=%s ms=%.2f", tostring(stage), (os.clock() - (t0 or os.clock())) * 1000))
@@ -74,6 +81,21 @@ local function getSharedEnvOnce()
 end
 
 local sharedEnv, sharedEnvErr = getSharedEnvOnce()
+if sharedEnv and sharedEnv.__PS_DebugPerf ~= nil then
+    App.State.debugPerf = (sharedEnv.__PS_DebugPerf == true)
+elseif type(isfile) == "function" and type(readfile) == "function" then
+    local okEx, ex = pcall(isfile, "PlayerCfg_DebugPerf.txt")
+    if okEx and ex then
+        local okR, raw = pcall(readfile, "PlayerCfg_DebugPerf.txt")
+        if okR then
+            App.State.debugPerf = (raw == "true")
+            if sharedEnv then sharedEnv.__PS_DebugPerf = App.State.debugPerf end
+        end
+    end
+end
+if sharedEnv and sharedEnv.__PS_DebugFov ~= nil then
+    App.State.debugFov = (sharedEnv.__PS_DebugFov == true)
+end
 local myVersion = 0
 local myGenToken = nil
 local mySeq = 0
@@ -1966,6 +1988,13 @@ end
         end
 
         local lastPerfClock = os.clock()
+        local lastLoadYieldClock = os.clock()
+        local prevShowLoadingProgress = App.UI.showLoadingProgress
+        App.UI.showLoadingProgress = function(labelPrefix, initialPct)
+            lastPerfClock = os.clock()
+            lastLoadYieldClock = lastPerfClock
+            return prevShowLoadingProgress(labelPrefix, initialPct)
+        end
         App.UI.setLoadingProgress = function(pct, yieldFrame, labelPrefix)
             perfMark("load_" .. tostring(pct), lastPerfClock)
             lastPerfClock = os.clock()
@@ -1976,16 +2005,17 @@ end
                 activeLbl.Text = string.format("%s %d%%", activeLabelPrefix, math.floor(clamped * 100 + 0.5))
             end
             if activeFill then
-                local barTw = App.Services.TweenService:Create(activeFill, TweenInfo.new(0.16, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {
+                local barTw = App.Services.TweenService:Create(activeFill, TweenInfo.new(0.12, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {
                     Size = UDim2.new(clamped, 0, 1, 0)
                 })
                 barTw:Play()
             end
             if clamped >= 1 then
                 local curGen = loadGen
-                task.delay(0.25, function() closeLoadCard(curGen) end)
-            elseif yieldFrame ~= false and App.Services and App.Services.RunService then
+                task.delay(0.20, function() closeLoadCard(curGen) end)
+            elseif yieldFrame ~= false and (os.clock() - lastLoadYieldClock) >= 0.012 and App.Services and App.Services.RunService then
                 pcall(function() App.Services.RunService.Heartbeat:Wait() end)
+                lastLoadYieldClock = os.clock()
             end
         end
 
@@ -5481,6 +5511,7 @@ do
 
     createDevToggle("FOV Debug ([fov-dbg])", App.State.debugFov == true, function(state)
         App.State.debugFov = state
+        if sharedEnv then sharedEnv.__PS_DebugFov = state end
         if state and App.UI.sendBindNotification then
             App.UI.sendBindNotification("FOV Debug ON (check console [fov-dbg])")
         end
@@ -5489,8 +5520,45 @@ do
     createDevToggle("Perf Debug ([perf])", App.State.debugPerf == true, function(state)
         App.State.debugPerf = state
         if sharedEnv then sharedEnv.__PS_DebugPerf = state end
-        if state and App.UI.sendBindNotification then
-            App.UI.sendBindNotification("Perf Debug ON: relaunch script to log startup [perf]")
+        if type(writefile) == "function" then
+            pcall(writefile, "PlayerCfg_DebugPerf.txt", tostring(state))
+        end
+        if state then
+            local canLocalFile = type(scriptSourceFile) == "string"
+                and type(isfile) == "function" and type(readfile) == "function"
+                and type(loadstring) == "function"
+                and (function()
+                    local okF, ex = pcall(isfile, scriptSourceFile)
+                    return okF and ex == true
+                end)()
+            local envExecUrl = sharedEnv and type(sharedEnv.__PS_EXEC_URL) == "string" and string.find(sharedEnv.__PS_EXEC_URL, "^https?://") and sharedEnv.__PS_EXEC_URL or nil
+            if canLocalFile and type(loadstring) == "function" then
+                if App.UI.sendBindNotification then
+                    App.UI.sendBindNotification("Perf Debug ON: restarting script...")
+                end
+                task.spawn(function()
+                    task.wait(0.15)
+                    local okR, code = pcall(readfile, scriptSourceFile)
+                    if okR and type(code) == "string" and #code > 0 then
+                        local fn = loadstring(code)
+                        if type(fn) == "function" then fn() end
+                    end
+                end)
+            elseif envExecUrl and type(loadstring) == "function" then
+                if App.UI.sendBindNotification then
+                    App.UI.sendBindNotification("Perf Debug ON: restarting script...")
+                end
+                task.spawn(function()
+                    task.wait(0.15)
+                    local okG, code = pcall(function() return game:HttpGet(envExecUrl) end)
+                    if okG and type(code) == "string" and #code > 0 then
+                        local fn = loadstring(code)
+                        if type(fn) == "function" then fn() end
+                    end
+                end)
+            elseif App.UI.sendBindNotification then
+                App.UI.sendBindNotification("Perf Debug ON (saved): re-run script in executor to log [perf]")
+            end
         end
     end)
 
@@ -7830,7 +7898,14 @@ do
         end
 
         if App.UI.showLoadingProgress then App.UI.showLoadingProgress("Loading config...", 0.15) end
-        if App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.25) end
+        if App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.25, false) end
+        local cfgYieldClock = os.clock()
+        local function maybeCfgYield()
+            if (os.clock() - cfgYieldClock) >= 0.012 and App.Services and App.Services.RunService then
+                pcall(function() App.Services.RunService.Heartbeat:Wait() end)
+                cfgYieldClock = os.clock()
+            end
+        end
 
         -- Phase 2: Snapshot & Transactional Apply with Full UI Rollback
         local snapshot = deepCopySimple(settings)
@@ -7845,7 +7920,8 @@ do
                 elseif App.State.uiUpdaters.accentR then
                     App.State.uiUpdaters.accentR(settings.accentR)
                 end
-                if App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.35) end
+                if App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.35, false) end
+                maybeCfgYield()
             end
 
             local applyKeys = {}
@@ -7864,9 +7940,7 @@ do
                         end
                         if App.State.uiUpdaters["bind_" .. bindK] then App.State.uiUpdaters["bind_" .. bindK]() end
                         bIdx = bIdx + 1
-                        if bIdx % 4 == 0 and App.Services and App.Services.RunService then
-                            pcall(function() App.Services.RunService.Heartbeat:Wait() end)
-                        end
+                        if bIdx % 16 == 0 then maybeCfgYield() end
                     end
                 elseif k == "whitelist" then
                     local oldWl = settings.whitelist or {}
@@ -7875,17 +7949,13 @@ do
                     for name, _ in pairs(oldWl) do
                         pcall(function() App.UI.updatePlayerRow(name) end)
                         wIdx = wIdx + 1
-                        if wIdx % 8 == 0 and App.Services and App.Services.RunService then
-                            pcall(function() App.Services.RunService.Heartbeat:Wait() end)
-                        end
+                        if wIdx % 24 == 0 then maybeCfgYield() end
                     end
                     for name, isWl in pairs(v) do
                         if isWl then
                             pcall(function() App.UI.updatePlayerRow(name) end)
                             wIdx = wIdx + 1
-                            if wIdx % 8 == 0 and App.Services and App.Services.RunService then
-                                pcall(function() App.Services.RunService.Heartbeat:Wait() end)
-                            end
+                            if wIdx % 24 == 0 then maybeCfgYield() end
                         end
                     end
                 elseif k == "crateWhitelist" then
@@ -7895,17 +7965,13 @@ do
                     for name, _ in pairs(oldCWl) do
                         pcall(function() if App.UI.updateCratePlayerRow then App.UI.updateCratePlayerRow(name) end end)
                         cwIdx = cwIdx + 1
-                        if cwIdx % 8 == 0 and App.Services and App.Services.RunService then
-                            pcall(function() App.Services.RunService.Heartbeat:Wait() end)
-                        end
+                        if cwIdx % 24 == 0 then maybeCfgYield() end
                     end
                     for name, isWl in pairs(v) do
                         if isWl then
                             pcall(function() if App.UI.updateCratePlayerRow then App.UI.updateCratePlayerRow(name) end end)
                             cwIdx = cwIdx + 1
-                            if cwIdx % 8 == 0 and App.Services and App.Services.RunService then
-                                pcall(function() App.Services.RunService.Heartbeat:Wait() end)
-                            end
+                            if cwIdx % 24 == 0 then maybeCfgYield() end
                         end
                     end
                 elseif k == "accentR" or k == "accentG" or k == "accentB" then
@@ -7914,15 +7980,12 @@ do
                     settings[k] = v
                     if App.State.uiUpdaters[k] then App.State.uiUpdaters[k](v) end
                 end
-                if idx % 2 == 0 then
+                if idx % 10 == 0 or idx == totalKeys then
                     if App.UI.setLoadingProgress then
-                        App.UI.setLoadingProgress(0.35 + 0.60 * (idx / totalKeys))
-                    elseif App.Services and App.Services.RunService then
-                        pcall(function() App.Services.RunService.Heartbeat:Wait() end)
+                        App.UI.setLoadingProgress(0.35 + 0.60 * (idx / totalKeys), false)
                     end
-                elseif App.State.uiUpdaters[k] and App.Services and App.Services.RunService then
-                    pcall(function() App.Services.RunService.Heartbeat:Wait() end)
                 end
+                maybeCfgYield()
             end
         end)
         if not okTx then
@@ -9574,6 +9637,7 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
         ["b-2 spirit"] = true,
         ["b-21 raider"] = true,
     }
+    local BOMBER_SIGHT_FOV = 30
     local bomberSightActive = false
     local bomberShiftWindowUntil = 0
     local preSightLookY = nil
@@ -9583,40 +9647,198 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
     local lastGameNativeFov = 70
     local lastBomberLookY = nil
     local bomberSightEnteredAt = 0
+    local bomberSightEnteredWithVig = false
+    local bomberSightSeenVig = false
+    local bomberSightEnteredByDist = false
+    local bomberSightMinDist = nil
+    local prevBomberCamDist = nil
+    local bomberSightCooldownUntil = 0
+    local requireVigReset = false
+    local normalBomberCamDist = nil
+    local lastBomberSeatSeen = nil
+    local bomberBaselineFullImgs = {}
+    local bomberBaselineReadyAt = 0
+    local cachedVignetteObj = nil
+    local lastVignetteScanAt = 0
+    local lastVignetteState = false
+    local vignetteWatchList = {}
+    local vignetteWatchSet = {}
+    local vignetteScanStarted = false
+    local vignettePgConn = nil
+    local vignettePgRemConn = nil
     local lastFovDbgTime = 0
-    local function fovDbg(branch, cam, targetFov, seatPart)
+    table.insert(App.State.scriptConnections, {
+        Disconnect = function()
+            if vignettePgConn then pcall(function() vignettePgConn:Disconnect() end); vignettePgConn = nil end
+            if vignettePgRemConn then pcall(function() vignettePgRemConn:Disconnect() end); vignettePgRemConn = nil end
+            table.clear(vignetteWatchList)
+            table.clear(vignetteWatchSet)
+        end
+    })
+    local function maybeTrackVignetteDesc(desc)
+        if vignetteWatchSet[desc] then return end
+        local cls = desc.ClassName
+        if cls ~= "ImageLabel" and cls ~= "ImageButton" and cls ~= "Frame" then return end
+        local low = string.lower(desc.Name)
+        if cls == "Frame" then
+            if not (string.find(low, "vignette", 1, true) or string.find(low, "bombsight", 1, true)) then
+                return
+            end
+        else
+            local bigScale = desc.Size.X.Scale >= 0.85 and desc.Size.Y.Scale >= 0.85
+            if not (bigScale or string.find(low, "vignette", 1, true) or string.find(low, "bombsight", 1, true)) then
+                return
+            end
+        end
+        local sg = desc:FindFirstAncestorOfClass("ScreenGui")
+        if not sg then return end
+        local sgLow = string.lower(sg.Name)
+        if sgLow == "menu" or string.find(sgLow, "loading", 1, true) or string.find(sgLow, "damage", 1, true) or string.find(sgLow, "blood", 1, true) then
+            return
+        end
+        vignetteWatchSet[desc] = true
+        table.insert(vignetteWatchList, { obj = desc, sg = sg, sgLow = sgLow, low = low })
+    end
+    local function ensureVignetteWatcher(pg)
+        if vignetteScanStarted or not pg then return end
+        vignetteScanStarted = true
+        vignettePgConn = pg.DescendantAdded:Connect(maybeTrackVignetteDesc)
+        vignettePgRemConn = pg.DescendantRemoving:Connect(function(desc)
+            vignetteWatchSet[desc] = nil
+            if cachedVignetteObj == desc then cachedVignetteObj = nil end
+        end)
+        task.spawn(function()
+            local okList, list = pcall(function() return pg:GetDescendants() end)
+            if not okList or type(list) ~= "table" then return end
+            for i = 1, #list do
+                if not App.State.isScriptActive then return end
+                maybeTrackVignetteDesc(list[i])
+                if i % 200 == 0 then
+                    task.wait()
+                end
+            end
+        end)
+    end
+    local function isGuiChainVisible(obj)
+        if typeof(obj) ~= "Instance" or not obj.Parent then return false end
+        local ok, vis = pcall(function()
+            if obj:IsA("GuiObject") and not obj.Visible then return false end
+            if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
+                if obj.Image == "" or obj.ImageTransparency >= 0.98 then return false end
+            elseif obj:IsA("Frame") then
+                if obj.BackgroundTransparency >= 0.95 then return false end
+            end
+            local cur = obj.Parent
+            while cur and cur.ClassName ~= "PlayerGui" do
+                if cur:IsA("GuiObject") and not cur.Visible then return false end
+                if cur:IsA("LayerCollector") and not cur.Enabled then return false end
+                cur = cur.Parent
+            end
+            return cur ~= nil and cur.ClassName == "PlayerGui"
+        end)
+        return ok and vis == true
+    end
+    local function checkBomberSightVignette(cam, now)
+        local lp = App.State.LocalPlayer
+        local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
+        if not pg then return false end
+        ensureVignetteWatcher(pg)
+        if cachedVignetteObj then
+            if isGuiChainVisible(cachedVignetteObj) then
+                lastVignetteState = true
+                return true
+            end
+            cachedVignetteObj = nil
+        end
+        if (now - lastVignetteScanAt) < 0.08 then
+            return lastVignetteState
+        end
+        lastVignetteScanAt = now
+        local vp = (cam and cam.ViewportSize) or Vector2.new(1920, 1080)
+        local found = nil
+        for i = #vignetteWatchList, 1, -1 do
+            local entry = vignetteWatchList[i]
+            local obj = entry.obj
+            if not obj or not obj.Parent or not vignetteWatchSet[obj] then
+                table.remove(vignetteWatchList, i)
+            elseif entry.sg.Enabled and obj.Visible then
+                if isGuiChainVisible(obj) then
+                    local abs = obj.AbsoluteSize
+                    if abs.X >= vp.X * 0.45 and abs.Y >= vp.Y * 0.45 then
+                        if string.find(entry.low, "vignette", 1, true) or string.find(entry.sgLow, "vignette", 1, true)
+                            or string.find(entry.low, "bombsight", 1, true) or string.find(entry.sgLow, "bombsight", 1, true) then
+                            found = obj
+                            break
+                        elseif (obj:IsA("ImageLabel") or obj:IsA("ImageButton")) and abs.X >= vp.X * 0.85 and abs.Y >= vp.Y * 0.85 then
+                            if now < bomberBaselineReadyAt then
+                                bomberBaselineFullImgs[obj] = true
+                            elseif not bomberBaselineFullImgs[obj] then
+                                found = obj
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        cachedVignetteObj = found
+        lastVignetteState = (found ~= nil)
+        return lastVignetteState
+    end
+    local function fovDbg(branch, cam, targetFov, seatPart, camDist)
         if not (App.State and App.State.debugFov) then return end
         local nowDbg = tick()
         if (nowDbg - lastFovDbgTime) < 1.0 then return end
         lastFovDbgTime = nowDbg
         local curFov = cam and cam.FieldOfView or -1
         local lookY = cam and cam.CFrame.LookVector.Y or 0
+        local distVal = camDist
+        if distVal == nil and cam and seatPart then
+            local okD, d = pcall(function() return (cam.CFrame.Position - seatPart.Position).Magnitude end)
+            if okD then distVal = d end
+        end
         print(string.format(
-            "[fov-dbg] branch=%s cur=%.2f target=%s wasNative=%s bomberSight=%s disableVehZoom=%s seat=%s lookY=%.3f",
+            "[fov-dbg] branch=%s cur=%.2f target=%s wasNative=%s bomberSight=%s dist=%.1f normDist=%s vig=%s seat=%s lookY=%.3f",
             tostring(branch),
             curFov,
             tostring(targetFov),
             tostring(wasNativeFovControl),
             tostring(bomberSightActive),
-            tostring(App.State.settings.disableVehicleZoom),
+            tonumber(distVal) or -1,
+            normalBomberCamDist and string.format("%.1f", normalBomberCamDist) or "nil",
+            tostring(lastVignetteState),
             seatPart and seatPart:GetFullName() or "nil",
             lookY
         ))
     end
+    local cachedBomberSeatRef = nil
+    local cachedBomberSeatRes = false
     local function isBomberSeat(seatPart)
-        if not seatPart then return false end
+        if not seatPart then
+            cachedBomberSeatRef = nil
+            cachedBomberSeatRes = false
+            return false
+        end
+        if seatPart == cachedBomberSeatRef then
+            return cachedBomberSeatRes
+        end
         local gs = workspace:FindFirstChild("Game Systems")
         local planeWs = gs and gs:FindFirstChild("Plane Workspace")
-        if not planeWs or not seatPart:IsDescendantOf(planeWs) then return false end
-        local cur = seatPart
-        local topModel = nil
-        while cur and cur ~= planeWs do
-            if cur:IsA("Model") then topModel = cur end
-            cur = cur.Parent
+        local res = false
+        if planeWs and seatPart:IsDescendantOf(planeWs) then
+            local cur = seatPart
+            local topModel = nil
+            while cur and cur ~= planeWs do
+                if cur:IsA("Model") then topModel = cur end
+                cur = cur.Parent
+            end
+            if topModel then
+                local cleanName = string.lower((topModel.Name:gsub("^%s+", ""):gsub("%s+$", "")))
+                res = (BOMBER_NAMES[cleanName] == true)
+            end
         end
-        if not topModel then return false end
-        local cleanName = string.lower((topModel.Name:gsub("^%s+", ""):gsub("%s+$", "")))
-        return BOMBER_NAMES[cleanName] == true
+        cachedBomberSeatRef = seatPart
+        cachedBomberSeatRes = res
+        return res
     end
     local function setCameraFovSafe(cam, val)
         if not isCameraAlive(cam) then return end
@@ -9766,6 +9988,15 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
             wasNativeFovControl = false
             bomberSightActive = false
             bomberShiftWindowUntil = 0
+            bomberSightEnteredWithVig = false
+            bomberSightSeenVig = false
+            bomberSightEnteredByDist = false
+            bomberSightMinDist = nil
+            normalBomberCamDist = nil
+            lastBomberSeatSeen = nil
+            cachedVignetteObj = nil
+            lastVignetteState = false
+            table.clear(bomberBaselineFullImgs)
             previousFovContext = "normal"
             lastScriptFov = nil
             zoomBlockerCamera = nil
@@ -9783,6 +10014,15 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
             wasNativeFovControl = false
             bomberSightActive = false
             bomberShiftWindowUntil = 0
+            bomberSightEnteredWithVig = false
+            bomberSightSeenVig = false
+            bomberSightEnteredByDist = false
+            bomberSightMinDist = nil
+            normalBomberCamDist = nil
+            lastBomberSeatSeen = nil
+            cachedVignetteObj = nil
+            lastVignetteState = false
+            table.clear(bomberBaselineFullImgs)
             previousFovContext = "normal"
             lastScriptFov = nil
             lastSeatPart = hum.SeatPart
@@ -9920,6 +10160,15 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
                 wasNativeFovControl = false
                 bomberSightActive = false
                 bomberShiftWindowUntil = 0
+                bomberSightEnteredWithVig = false
+                bomberSightSeenVig = false
+                bomberSightEnteredByDist = false
+                bomberSightMinDist = nil
+                normalBomberCamDist = nil
+                lastBomberSeatSeen = nil
+                cachedVignetteObj = nil
+                lastVignetteState = false
+                table.clear(bomberBaselineFullImgs)
                 previousFovContext = "normal"
                 lastScriptFov = nil
                 nativeZoomLatchUntil = 0
@@ -9936,51 +10185,119 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
 
             -- Bomber sight detection (only when Custom FOV ON & Disable Vehicle Zoom OFF)
             local inBomber = canVehicleZoom and isBomberSeat(seatPart)
+            local bomberCamDist = nil
             if inBomber then
+                if lastBomberSeatSeen ~= seatPart then
+                    lastBomberSeatSeen = seatPart
+                    normalBomberCamDist = nil
+                    cachedVignetteObj = nil
+                    lastVignetteState = false
+                    table.clear(bomberBaselineFullImgs)
+                    bomberBaselineReadyAt = now + 0.30
+                end
                 local lookY = cam.CFrame.LookVector.Y
+                local okDist, dVal = pcall(function() return (cam.CFrame.Position - seatPart.Position).Magnitude end)
+                bomberCamDist = okDist and dVal or nil
+                local vigActive = checkBomberSightVignette(cam, now)
+
+                if not vigActive then
+                    requireVigReset = false
+                end
                 if not bomberSightActive then
                     if preSightLookY == nil then preSightLookY = lookY end
-                    local steepDown = lookY < -0.78
-                    local instantSnapDown = (preSightLookY - lookY) > 0.35 and lookY < -0.75
-                    if steepDown or instantSnapDown then
+                    if not inSeatTransition and bomberCamDist then
+                        if normalBomberCamDist == nil or (bomberCamDist > normalBomberCamDist * 0.75 and math.abs(bomberCamDist - normalBomberCamDist) < 20) then
+                            normalBomberCamDist = normalBomberCamDist and (normalBomberCamDist * 0.9 + bomberCamDist * 0.1) or bomberCamDist
+                        end
+                    end
+                    local canReenter = (now >= bomberSightCooldownUntil)
+                    local camIsClose = (normalBomberCamDist == nil or bomberCamDist == nil or normalBomberCamDist <= 25 or bomberCamDist < normalBomberCamDist * 0.82)
+                    local vigForEntry = vigActive and (not requireVigReset) and camIsClose
+                    local distSnap = (not inSeatTransition) and bomberCamDist ~= nil and normalBomberCamDist ~= nil
+                        and (normalBomberCamDist - bomberCamDist) > 10
+                        and bomberCamDist < normalBomberCamDist * 0.65
+                        and bomberCamDist < 35
+                        and lookY < 0.25
+                    local suddenCloseSnap = (not inSeatTransition) and bomberCamDist ~= nil and prevBomberCamDist ~= nil
+                        and (prevBomberCamDist - bomberCamDist) > 10
+                        and bomberCamDist < 32
+                    local steepDown = (not inSeatTransition) and lookY < -0.84 and camIsClose
+                    if canReenter and (vigForEntry or distSnap or suddenCloseSnap or steepDown) then
                         bomberSightActive = true
                         bomberSightEnteredAt = now
+                        bomberSightEnteredWithVig = vigForEntry
+                        bomberSightSeenVig = vigForEntry
+                        bomberSightEnteredByDist = (distSnap or suddenCloseSnap)
+                        bomberSightMinDist = bomberCamDist
                         lastBomberLookY = lookY
+                        prevBomberCamDist = bomberCamDist
                         fovAnimFrom = nil
                         fovAnimStart = 0
                         fovAnimEnd = 0
                         wasNativeFovControl = true
-                        setCameraFovSafe(cam, 50)
-                        lastScriptFov = 50
-                        fovDbg("bomber_sight_enter_50", cam, 50, seatPart)
+                        setCameraFovSafe(cam, BOMBER_SIGHT_FOV)
+                        lastScriptFov = BOMBER_SIGHT_FOV
+                        fovDbg(vigForEntry and "bomber_sight_enter_vig" or ((distSnap or suddenCloseSnap) and "bomber_sight_enter_dist" or "bomber_sight_enter_pitch"), cam, BOMBER_SIGHT_FOV, seatPart, bomberCamDist)
                     else
                         preSightLookY = lookY
+                        prevBomberCamDist = bomberCamDist
                     end
                 else
-                    local exitedByPitch = lookY > -0.60 and (now - bomberSightEnteredAt) > 0.12
-                    if exitedByPitch then
+                    if vigActive then
+                        bomberSightSeenVig = true
+                    end
+                    if bomberCamDist then
+                        bomberSightMinDist = math.min(bomberSightMinDist or bomberCamDist, bomberCamDist)
+                    end
+                    local elapsedSight = now - bomberSightEnteredAt
+                    local jumpedAwayFrame = bomberCamDist ~= nil and prevBomberCamDist ~= nil and (bomberCamDist - prevBomberCamDist) > 16
+                    local farFromMin = bomberCamDist ~= nil and bomberSightMinDist ~= nil and bomberCamDist > (bomberSightMinDist + 18)
+                    local backToNormalDist = normalBomberCamDist ~= nil and bomberCamDist ~= nil and bomberCamDist > normalBomberCamDist * (vigActive and 0.85 or 0.75)
+                    local exitedByDist = jumpedAwayFrame or (farFromMin and backToNormalDist)
+                    local exitedByVig = bomberSightSeenVig and (not vigActive) and elapsedSight > 0.08
+                    local exitedByPitch = (not bomberSightSeenVig) and (not bomberSightEnteredByDist) and lookY > -0.60 and elapsedSight > 0.12
+                    if exitedByDist or exitedByVig or exitedByPitch then
                         bomberSightActive = false
                         bomberShiftWindowUntil = 0
+                        bomberSightEnteredWithVig = false
+                        bomberSightSeenVig = false
+                        bomberSightEnteredByDist = false
+                        bomberSightMinDist = nil
+                        bomberSightCooldownUntil = now + 0.35
+                        if vigActive then requireVigReset = true end
                         wasNativeFovControl = false
                         previousFovContext = "normal"
                         preSightLookY = lookY
+                        prevBomberCamDist = bomberCamDist
                         fovAnimFrom = nil
                         fovAnimStart = 0
                         fovAnimEnd = 0
                         setCameraFovSafe(cam, targetFov)
                         lastScriptFov = targetFov
-                        fovDbg("bomber_sight_exit_instant", cam, targetFov, seatPart)
+                        fovDbg(exitedByDist and "bomber_sight_exit_dist" or (exitedByVig and "bomber_sight_exit_vig" or "bomber_sight_exit_pitch"), cam, targetFov, seatPart, bomberCamDist)
                         return
                     end
                     lastBomberLookY = lookY
+                    prevBomberCamDist = bomberCamDist
                 end
             else
                 preSightLookY = nil
                 preSightCamType = nil
                 preSightCamSubj = nil
+                lastBomberSeatSeen = nil
+                normalBomberCamDist = nil
+                prevBomberCamDist = nil
+                bomberSightCooldownUntil = 0
+                requireVigReset = false
+                cachedVignetteObj = nil
+                lastVignetteState = false
                 if bomberSightActive then
                     bomberSightActive = false
                     bomberShiftWindowUntil = 0
+                    bomberSightEnteredWithVig = false
+                    bomberSightSeenVig = false
+                    bomberSightEnteredByDist = false
+                    bomberSightMinDist = nil
                     wasNativeFovControl = false
                     previousFovContext = "normal"
                     fovAnimFrom = nil
@@ -9995,11 +10312,11 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
 
             if bomberSightActive then
                 wasNativeFovControl = true
-                if math.abs(curFov - 50) > 0.25 then
-                    setCameraFovSafe(cam, 50)
+                if math.abs(curFov - BOMBER_SIGHT_FOV) > 0.25 then
+                    setCameraFovSafe(cam, BOMBER_SIGHT_FOV)
                 end
-                lastScriptFov = 50
-                fovDbg("bomber_sight_hold_50", cam, 50, seatPart)
+                lastScriptFov = BOMBER_SIGHT_FOV
+                fovDbg("bomber_sight_hold_30", cam, BOMBER_SIGHT_FOV, seatPart, bomberCamDist)
                 return
             end
 
@@ -10969,35 +11286,50 @@ do
         local autoExecFileName = "wihikkwthub_autoexec.lua"
         local queuedOnThisTeleport = false
 
-        local function resolveAutoExecUrl()
+        local function resolveAutoExecTarget()
             local env = (type(sharedEnv) == "table" and sharedEnv) or (getgenv and getgenv()) or _G
             local envUrl = type(env) == "table" and env.__PS_EXEC_URL or nil
             if type(envUrl) == "string" and string.find(envUrl, "^https?://") then
-                return envUrl
+                return "url", envUrl
             end
             local envChan = type(env) == "table" and env.__PS_EXEC_CHANNEL or nil
             if type(envChan) == "string" then
                 local up = string.upper(envChan)
-                if AUTO_EXEC_URLS[up] then return AUTO_EXEC_URLS[up] end
+                if AUTO_EXEC_URLS[up] then return "url", AUTO_EXEC_URLS[up] end
             end
-            if debug and type(debug.info) == "function" then
-                local okSrc, src = pcall(debug.info, 1, "s")
-                if okSrc and type(src) == "string" then
-                    local upSrc = string.upper(src)
-                    if string.find(upSrc, "TEST", 1, true) then
-                        return AUTO_EXEC_URLS.TEST
-                    elseif string.find(upSrc, "MAIN", 1, true) then
-                        return AUTO_EXEC_URLS.MAIN
+            local srcName = scriptSourceFile
+            if type(srcName) ~= "string" and debug and type(debug.info) == "function" then
+                local okSrc, s = pcall(debug.info, 1, "s")
+                if okSrc and type(s) == "string" then srcName = s end
+            end
+            if type(srcName) == "string" then
+                if string.find(srcName, "^https?://") then
+                    return "url", srcName
+                end
+                if type(isfile) == "function" then
+                    local okEx, ex = pcall(isfile, srcName)
+                    if okEx and ex == true then
+                        return "file", srcName
                     end
                 end
+                local upSrc = string.upper(srcName)
+                if string.find(upSrc, "TEST", 1, true) then
+                    return "url", AUTO_EXEC_URLS.TEST
+                elseif string.find(upSrc, "MAIN", 1, true) then
+                    return "url", AUTO_EXEC_URLS.MAIN
+                end
             end
-            local chan = string.upper(tostring(App.State.scriptChannel or SCRIPT_CHANNEL or "MAIN"))
-            return AUTO_EXEC_URLS[chan] or AUTO_EXEC_URLS.MAIN
+            return nil, nil
         end
 
         local function getAutoExecCode()
-            local execUrl = resolveAutoExecUrl()
-            return string.format('loadstring(game:HttpGet(%q))()', execUrl)
+            local kind, target = resolveAutoExecTarget()
+            if kind == "url" and type(target) == "string" then
+                return string.format('loadstring(game:HttpGet(%q))()', target)
+            elseif kind == "file" and type(target) == "string" then
+                return string.format('if type(isfile)=="function" and type(readfile)=="function" and isfile(%q) then local fn=loadstring(readfile(%q)); if type(fn)=="function" then fn() end end', target, target)
+            end
+            return nil
         end
 
         local function getQueueOnTeleport()
@@ -11008,17 +11340,18 @@ do
             return nil
         end
 
-        local function syncAutoExecFile(enabled)
+        local function syncAutoExecFile(enabled, code)
             local folders = { "../autoexec", "autoexec" }
+            local shouldWrite = (enabled and type(code) == "string" and #code > 0)
             for _, folder in ipairs(folders) do
                 local okDir, existsDir = pcall(function()
                     return type(isfolder) == "function" and isfolder(folder)
                 end)
                 if okDir and existsDir then
                     local fpath = folder .. "/" .. autoExecFileName
-                    if enabled then
+                    if shouldWrite then
                         if type(writefile) == "function" then
-                            pcall(writefile, fpath, getAutoExecCode())
+                            pcall(writefile, fpath, code)
                         end
                     else
                         if type(isfile) == "function" and type(delfile) == "function" then
@@ -11033,15 +11366,19 @@ do
         end
 
         App.Features.syncAutoExecute = function(state)
-            syncAutoExecFile(state == true)
-            if state == true then
+            local code = (state == true) and getAutoExecCode() or nil
+            syncAutoExecFile(state == true, code)
+            if state == true and type(code) == "string" and #code > 0 then
                 local qot = getQueueOnTeleport()
                 if qot and not queuedOnThisTeleport then
                     queuedOnThisTeleport = true
-                    pcall(qot, getAutoExecCode())
+                    pcall(qot, code)
                 end
             else
                 queuedOnThisTeleport = false
+                if state == true and App.UI and App.UI.sendBindNotification then
+                    App.UI.sendBindNotification("Auto Execute: raw code cannot be saved (nothing queued)")
+                end
             end
         end
 
@@ -11049,10 +11386,13 @@ do
             table.insert(App.State.scriptConnections, App.State.LocalPlayer.OnTeleport:Connect(function(teleportState)
                 if not App.State.isScriptActive or not App.State.settings.autoExecute then return end
                 if teleportState == Enum.TeleportState.Started then
-                    local qot = getQueueOnTeleport()
-                    if qot and not queuedOnThisTeleport then
-                        queuedOnThisTeleport = true
-                        pcall(qot, getAutoExecCode())
+                    local code = getAutoExecCode()
+                    if type(code) == "string" and #code > 0 then
+                        local qot = getQueueOnTeleport()
+                        if qot and not queuedOnThisTeleport then
+                            queuedOnThisTeleport = true
+                            pcall(qot, code)
+                        end
                     end
                 end
             end))
