@@ -1285,7 +1285,7 @@ App.State.settings = {
     ugvEsp = App.State.isWarTycoon, droneEsp = App.State.isWarTycoon, explosivesEsp = true, showTeamVehicles = false,
     teamCheck = true, noclip = false, fly = false, flySpeed = 250,
     infiniteJump = false, customWalkspeed = false, walkspeedValue = 100, freeCam = false, freeCamSpeed = 100, customFovToggle = false, customFovValue = 70, disableGunZoom = false, disableVehicleZoom = false, hideScriptInterface = false, collapseMenuOnLaunch = false, muteMusicUntilTeam = false,
-    autoAirdrop = false, airdropTypes = { medal = true, research = true, money = true, oil = true }, autoCrates = false, autoOil = false, autoDrones = false, autoBuild = false,
+    autoAirdrop = false, airdropTypes = { medal = true, research = true, money = true, oil = true }, autoCrates = false, autoOil = false, autoDrones = false, autoBuild = false, ignoreFriendsNearby = false,
     noExplosions = false, antiAfk = false, autoExecute = false, quietVehicleEngine = true,
     binds = { aimbot = nil, fly = nil, noclip = nil, clickTp = nil, customTp = nil, freeCam = nil, tpBase = nil, collectCash = nil, menuKey = Enum.KeyCode.K },
     whitelist = {},
@@ -2304,12 +2304,46 @@ end
         App.UI.showLoadingProgress("Loading...", 0.05)
     end
 
+App.Features.queueNearbyFriendLookup = function(player, forceRetry)
+    if not player or player == App.State.LocalPlayer then return false end
+    local settings = App.State.settings
+    if not settings or settings.ignoreFriendsNearby ~= true then return false end
+
+    local es = App.State.execState
+    local uid = player.UserId
+    if not uid or uid <= 0 or type(es.isFriend) ~= "function" then return false end
+
+    local cached = es.friendCache and es.friendCache[uid]
+    if cached ~= nil then return cached == true end
+
+    es.friendInFlight = es.friendInFlight or {}
+    if es.friendInFlight[uid] then return true end
+    if forceRetry == true and es.friendRetryAt then
+        es.friendRetryAt[uid] = nil
+    end
+    es.isFriend(player)
+    -- While the async friendship query is running, temporarily keep this player
+    -- out of nearby checks. The resolved result restores non-friends immediately.
+    return es.friendInFlight[uid] == true
+end
+
+App.Features.refreshNearbyFriendCache = function()
+    if not App.State.settings or App.State.settings.ignoreFriendsNearby ~= true then return end
+    for _, player in ipairs(App.Services.Players:GetPlayers()) do
+        if player ~= App.State.LocalPlayer then
+            App.Features.queueNearbyFriendLookup(player, true)
+        end
+    end
+end
+
 App.Features.isPlayerNearby = function(pos, maxDist, ignorePlayer, checkLOS, targetModel)
     if typeof(pos) ~= "Vector3" then return false end
     local localChar = App.State.LocalPlayer and App.State.LocalPlayer.Character
     local destPos = pos + Vector3.new(0, 3, 0)
     for _, player in ipairs(App.Services.Players:GetPlayers()) do
-        if player ~= ignorePlayer and player ~= App.State.LocalPlayer and player.Character then
+        local ignoredFriend = App.State.settings.ignoreFriendsNearby == true
+            and App.Features.queueNearbyFriendLookup(player, false)
+        if player ~= ignorePlayer and player ~= App.State.LocalPlayer and not ignoredFriend and player.Character then
             local character = player.Character
             local root = character:FindFirstChild("HumanoidRootPart")
             local humanoid = character:FindFirstChildOfClass("Humanoid")
@@ -8294,7 +8328,7 @@ do
         tracers = "boolean", espMaxDist = { type = "number", min = 100, max = 5000 },
         vehicleEsp = "boolean", vehicleEspTypes = "table", submarineEsp = "boolean", uavEsp = "boolean",
         ugvEsp = "boolean", droneEsp = "boolean", explosivesEsp = "boolean", showTeamVehicles = "boolean",
-        autoBuild = "boolean", autoCrates = "boolean", autoOil = "boolean", autoAirdrop = "boolean", autoDrones = "boolean",
+        autoBuild = "boolean", autoCrates = "boolean", autoOil = "boolean", autoAirdrop = "boolean", autoDrones = "boolean", ignoreFriendsNearby = "boolean",
         airdropTypes = "table",
         hitSound = { type = "string", allowed = ALLOWED_HIT_SOUNDS },
         hitSoundVolume = { type = "number", min = 0, max = 10 },
@@ -12206,6 +12240,28 @@ App.UI.Factories.createInfoModal({
     height = 140
 })
 App.UI.Factories.createToggle("Auto Drones", AutoFarmGroup, "autoDrones")
+
+-- Keep friend-based nearby exclusions in their own group at the bottom of AutoLeft.
+local NearbyFriendGroup = App.UI.Factories.createGroup(App.UI.Pages.AutoLeft)
+NearbyFriendGroup.LayoutOrder = 10000
+App.UI.Factories.createToggle("dont care if friend will see u", NearbyFriendGroup, "ignoreFriendsNearby", function(state)
+    if state and App.Features.refreshNearbyFriendCache then
+        App.Features.refreshNearbyFriendCache()
+    end
+end)
+
+table.insert(App.State.scriptConnections, App.Services.Players.PlayerAdded:Connect(function(player)
+    if App.State.isScriptActive and isCurrentGen()
+        and App.State.settings.ignoreFriendsNearby == true
+        and App.Features.queueNearbyFriendLookup then
+        task.defer(function()
+            if App.State.isScriptActive and isCurrentGen()
+                and player and player.Parent == App.Services.Players then
+                App.Features.queueNearbyFriendLookup(player, true)
+            end
+        end)
+    end
+end))
 
 local function collectCash()
     -- Button and keybind use the same callback. Ignore repeat presses while a
