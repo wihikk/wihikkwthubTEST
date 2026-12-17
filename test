@@ -1,5 +1,5 @@
--- v2.0 beta 2.3
-local SCRIPT_VERSION = "v2.0 beta 2.3"
+-- v2.0 beta 2.4
+local SCRIPT_VERSION = "v2.0 beta 2.4"
 local App = {
     SCRIPT_VERSION = SCRIPT_VERSION,
     Services = {},
@@ -15191,41 +15191,44 @@ App.Features.isFriendlyVehicle = function(model)
     return false
 end
 
-App.Features.get2DBoundingBox = function(cf, size, boxScale)
-    local centerPos, centerOnScreen = App.State.Camera:WorldToViewportPoint(cf.Position)
+App.Features.get2DBoundingBox = function(cf, size, boxScale, cachedCenterPos, cachedCenterOnScreen, result)
+    local cam = App.State.Camera
+    local centerPos, centerOnScreen = cachedCenterPos, cachedCenterOnScreen
+    if not centerPos then
+        centerPos, centerOnScreen = cam:WorldToViewportPoint(cf.Position)
+    end
     if centerPos.Z <= 0 then return nil end
-    
+
     local sx, sy, sz = (size.X / 2) * boxScale, (size.Y / 2) * boxScale, (size.Z / 2) * boxScale
     local rv, uv, lv = cf.RightVector, cf.UpVector, cf.LookVector
-    
-    local corners = {
-        cf.Position + rv * sx + uv * sy + lv * sz,
-        cf.Position - rv * sx + uv * sy + lv * sz,
-        cf.Position + rv * sx - uv * sy + lv * sz,
-        cf.Position + rv * sx + uv * sy - lv * sz,
-        cf.Position - rv * sx - uv * sy + lv * sz,
-        cf.Position + rv * sx - uv * sy - lv * sz,
-        cf.Position - rv * sx + uv * sy - lv * sz,
-        cf.Position - rv * sx - uv * sy - lv * sz
-    }
-
+    local base = cf.Position
     local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
     local allInFront = true
-    for _, corner in ipairs(corners) do
-        local pos = App.State.Camera:WorldToViewportPoint(corner)
-        if pos.Z <= 0 then allInFront = false; break end
+
+    -- Project corners without allocating a temporary table for every entity on every frame.
+    for i = 0, 7 do
+        local xSign = (i % 2 == 0) and 1 or -1
+        local ySign = (math.floor(i / 2) % 2 == 0) and 1 or -1
+        local zSign = (math.floor(i / 4) % 2 == 0) and 1 or -1
+        local corner = base + rv * (sx * xSign) + uv * (sy * ySign) + lv * (sz * zSign)
+        local pos = cam:WorldToViewportPoint(corner)
+        if pos.Z <= 0 then
+            allInFront = false
+            break
+        end
         if pos.X < minX then minX = pos.X end
         if pos.Y < minY then minY = pos.Y end
         if pos.X > maxX then maxX = pos.X end
         if pos.Y > maxY then maxY = pos.Y end
     end
-    
-    return {
-        allInFront = allInFront,
-        minX = minX, minY = minY, maxX = maxX, maxY = maxY,
-        centerPos = centerPos,
-        centerOnScreen = centerOnScreen
-    }
+
+    result = result or {}
+    result.allInFront = allInFront
+    result.minX, result.minY = minX, minY
+    result.maxX, result.maxY = maxX, maxY
+    result.centerPos = centerPos
+    result.centerOnScreen = centerOnScreen
+    return result
 end
 
 
@@ -15357,19 +15360,76 @@ local function clearEntityEspGroup(drawingsList)
 end
 
 local lastSysCheck = 0
-local function updateEntityEspGroup(cam, cacheList, drawingsList, color, boxScale, checkTeam, allowedNames)
-    local currentModels = {}
-    for _, obj in ipairs(cacheList) do
-        if obj and obj.Parent and obj:IsA("Model") and (not allowedNames or allowedNames[obj.Name]) then
-            table.insert(currentModels, obj)
-        end
+
+-- Visual ESP does not need to rescan health values and seat ownership every render frame.
+-- Short weak-key caches reduce repeated descendant/seat checks without changing Auto logic.
+local espEntityHealthCache = setmetatable({}, { __mode = "k" })
+local espFriendlyVehicleCache = setmetatable({}, { __mode = "k" })
+local vehicleEspTextWidthCache = {}
+local vehicleEspTextWidthCacheCount = 0
+
+local function getCachedEspEntityHealth(model)
+    if not model or not model.Parent then return false, 0, true end
+    local now = os.clock()
+    local cached = espEntityHealthCache[model]
+    if cached and (now - cached.at) < 0.2 then
+        return cached.alive, cached.health, cached.hasHealth
     end
-    local seen = {}
-    for _, model in ipairs(currentModels) do
+    local alive, health, hasHealth = App.Features.checkEntityHealth(model)
+    espEntityHealthCache[model] = {
+        at = now,
+        alive = alive == true,
+        health = tonumber(health) or 0,
+        hasHealth = hasHealth == true,
+    }
+    return alive, health, hasHealth
+end
+
+local function isFriendlyVehicleForEsp(model)
+    if not model or not model.Parent then return false end
+    local now = os.clock()
+    local cached = espFriendlyVehicleCache[model]
+    if cached and (now - cached.at) < 0.3 then return cached.value end
+    local value = App.Features.isFriendlyVehicle(model) == true
+    espFriendlyVehicleCache[model] = { at = now, value = value }
+    return value
+end
+
+local function getVehicleEspTextWidth(value, textSize)
+    value = tostring(value or "")
+    textSize = tonumber(textSize) or 13
+    local key = tostring(textSize) .. ":" .. value
+    local cached = vehicleEspTextWidthCache[key]
+    if cached then return cached end
+    local width = #value * 7
+    local ok, textBounds = pcall(function()
+        return App.Services.TextService:GetTextSize(value, textSize, Enum.Font.GothamMedium, Vector2.new(1000, 30))
+    end)
+    if ok and textBounds then width = textBounds.X end
+    if vehicleEspTextWidthCacheCount >= 256 then
+        table.clear(vehicleEspTextWidthCache)
+        vehicleEspTextWidthCacheCount = 0
+    end
+    vehicleEspTextWidthCache[key] = width
+    vehicleEspTextWidthCacheCount = vehicleEspTextWidthCacheCount + 1
+    return width
+end
+
+local entityEspSeenScratch = setmetatable({}, { __mode = "k" })
+local function updateEntityEspGroup(cam, camPos, cacheList, drawingsList, color, boxScale, checkTeam, allowedNames, bboxScratch)
+    local seen = entityEspSeenScratch[drawingsList]
+    if not seen then
+        seen = {}
+        entityEspSeenScratch[drawingsList] = seen
+    else
+        table.clear(seen)
+    end
+    for _, model in ipairs(cacheList) do
+        if not (model and model.Parent and model:IsA("Model") and (not allowedNames or allowedNames[model.Name])) then continue end
         seen[model] = true
         local entry = drawingsList[model]
         if not entry then
-            local isAliveCheck = App.Features.checkEntityHealth(model)
+            local isAliveCheck = getCachedEspEntityHealth(model)
             if not isAliveCheck then continue end
             local cham = App.Drawing.createCham(color)
             entry = {
@@ -15387,13 +15447,13 @@ local function updateEntityEspGroup(cam, cacheList, drawingsList, color, boxScal
                 drawingsList[model] = nil
                 return
             end
-            local isAlive, currentHp, hasHealth = App.Features.checkEntityHealth(model)
+            local isAlive, currentHp, hasHealth = getCachedEspEntityHealth(model)
             if not isAlive then
                 queueEspFadeOut({ entry.box, entry.text, entry.healthText, entry.tracer }, entry.chams)
                 drawingsList[model] = nil
                 return
             end
-            if checkTeam and not App.State.settings.showTeamVehicles and App.Features.isFriendlyVehicle(model) then
+            if checkTeam and not App.State.settings.showTeamVehicles and isFriendlyVehicleForEsp(model) then
                 entry.box.Visible = false
                 entry.text.Visible = false
                 entry.healthText.Visible = false
@@ -15431,7 +15491,7 @@ local function updateEntityEspGroup(cam, cacheList, drawingsList, color, boxScal
                 entry.tracer.Visible = false
             end
 
-            local bbox = App.Features.get2DBoundingBox(cf, size, boxScale)
+            local bbox = App.Features.get2DBoundingBox(cf, size, boxScale, c2d, onC, bboxScratch)
             if bbox then
                 if showChams then
                     entry.chams.Adornee = model
@@ -15440,7 +15500,7 @@ local function updateEntityEspGroup(cam, cacheList, drawingsList, color, boxScal
                     entry.chams.Adornee = nil
                     entry.chams.Enabled = false
                 end
-                local dist = math.floor((App.State.Camera.CFrame.Position - cf.Position).Magnitude)
+                local dist = math.floor((camPos - cf.Position).Magnitude)
                 local labelStr = model.Name
                 if showDist then
                     labelStr = model.Name .. "  |  " .. dist .. "m"
@@ -15505,6 +15565,7 @@ local function updateEntityEspGroup(cam, cacheList, drawingsList, color, boxScal
             drawingsList[m] = nil
         end
     end
+    table.clear(seen)
 end
 
 -- Passive War Tycoon staff detection.
@@ -15801,6 +15862,10 @@ end))
 
 
 local playerEspWasActive = false
+local espBBoxScratch = {}
+local chamCandidatesScratch = {}
+local vehicleEspSeenScratch = {}
+local explosiveEspSeenScratch = {}
 local espBindId = "ESP_MainLoop_" .. App.Services.HttpService:GenerateGUID(false)
 local espMainConn = {}
 function espMainConn:Disconnect()
@@ -15814,8 +15879,13 @@ end
 modScope:trackConn(espMainConn)
 modScope:trackRenderStep(espBindId)
     local lastEspAnimClock = os.clock()
-    App.Services.RunService:BindToRenderStep(espBindId, Enum.RenderPriority.Last.Value + 5001, function()
+    local lastEspHeavyUpdate = 0
+    local smoothedEspFrameDt = 1 / 60
+    App.Services.RunService:BindToRenderStep(espBindId, Enum.RenderPriority.Last.Value + 5001, function(renderDt)
     local nowEspClock = os.clock()
+    local measuredDt = tonumber(renderDt) or (nowEspClock - lastEspAnimClock)
+    measuredDt = math.clamp(measuredDt, 1 / 240, 0.5)
+    smoothedEspFrameDt = smoothedEspFrameDt + (measuredDt - smoothedEspFrameDt) * 0.25
     local espDt = math.clamp(nowEspClock - lastEspAnimClock, 0, 0.1)
     lastEspAnimClock = nowEspClock
     if not App.State.isScriptActive then return end
@@ -15845,9 +15915,21 @@ modScope:trackRenderStep(espBindId)
             end
         end
     end
+    local nowEsp = nowEspClock
+    local minEspUpdateInterval = 0
+    local estimatedEspFps = 1 / math.max(smoothedEspFrameDt, 1 / 240)
+    if estimatedEspFps <= 15 then
+        -- At 15 FPS or lower, update expensive ESP geometry about 8 times/sec.
+        -- Fade animations above still run every rendered frame.
+        minEspUpdateInterval = 0.12
+    elseif App.State.execState.isMobile then
+        minEspUpdateInterval = 0.033
+    end
+    if minEspUpdateInterval > 0 and (nowEsp - lastEspHeavyUpdate) < minEspUpdateInterval then
+        return
+    end
+    lastEspHeavyUpdate = nowEsp
     if App.State.execState.isMobile then
-        local nowEsp = os.clock()
-        if nowEsp - App.State.execState.lastMobileEsp < 0.033 then return end
         App.State.execState.lastMobileEsp = nowEsp
     end
 
@@ -15855,7 +15937,8 @@ modScope:trackRenderStep(espBindId)
     local vpSize = App.State.Camera.ViewportSize
     if App.State.settings.esp or App.State.settings.tracers or App.State.settings.chams then
         playerEspWasActive = true
-        local chamCandidates = {}
+        local chamCandidates = chamCandidatesScratch
+        table.clear(chamCandidates)
         local localChar = App.State.LocalPlayer.Character
         local localHrp = localChar and localChar:FindFirstChild("HumanoidRootPart")
         local charRefPos = localHrp and localHrp.Position or camPos
@@ -15910,19 +15993,24 @@ modScope:trackRenderStep(espBindId)
             end
 
             local rPart = char and char:FindFirstChild("HumanoidRootPart")
+            local head = char and char:FindFirstChild("Head")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
             local rPos = rPart and rPart.Position
-            local pDist = rPos and (App.State.Camera.CFrame.Position - rPos).Magnitude or math.huge
+            local pDist = rPos and (camPos - rPos).Magnitude or math.huge
             local withinMaxDist = App.State.isWarTycoon or (pDist <= (App.State.settings.espMaxDist or 1500))
             local inHiddenEspZone = rPos ~= nil
                 and rPos.X >= -2855 and rPos.X <= -2820
                 and rPos.Z >= 16 and rPos.Z <= 52
                 and rPos.Y >= -300 and rPos.Y <= -230
 
-            if withinMaxDist and not inHiddenEspZone and rPart and char:FindFirstChild("Head") and char:FindFirstChild("Humanoid") and char.Humanoid.Health > 0.05 and (not App.State.settings.teamCheck or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team) and (player.Team == nil or string.lower(player.Team.Name) ~= "loading") then
+            if withinMaxDist and not inHiddenEspZone and rPart and head and hum and hum.Health > 0.05 and (not App.State.settings.teamCheck or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team) and (player.Team == nil or string.lower(player.Team.Name) ~= "loading") then
                 local tColor = player.Team and player.Team.TeamColor.Color or Color3.fromRGB(255, 60, 60)
                 local tName = player.Team and player.Team.Name or "No Team"
 
-                local r2d, onR = App.State.Camera:WorldToViewportPoint(rPos)
+                local r2d, onR = nil, false
+                if App.State.settings.tracers or (App.State.settings.chams and App.State.settings.chamsPriority == "Center") then
+                    r2d, onR = App.State.Camera:WorldToViewportPoint(rPos)
+                end
 
                 if App.State.settings.tracers and onR and r2d.Z > 0 then
                     tracer.From = Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y)
@@ -15964,7 +16052,7 @@ modScope:trackRenderStep(espBindId)
 
                     if App.State.settings.esp then
                         local b2d, onB = App.State.Camera:WorldToViewportPoint(rPos - Vector3.new(0, 3, 0))
-                        local t2d, onT = App.State.Camera:WorldToViewportPoint(char.Head.Position + Vector3.new(0, 0.5, 0))
+                        local t2d, onT = App.State.Camera:WorldToViewportPoint(head.Position + Vector3.new(0, 0.5, 0))
 
                         if onB and onT and b2d.Z > 0 and t2d.Z > 0 and b2d.X > -5000 and b2d.X < 10000 and b2d.Y > -5000 and b2d.Y < 10000 then
                             local h = math.clamp(math.abs(b2d.Y - t2d.Y), 0, 2000)
@@ -15974,7 +16062,7 @@ modScope:trackRenderStep(espBindId)
                             esp.box.Position = Vector2.new(t2d.X - w/2, t2d.Y)
                             esp.box.Color = tColor; esp.box.Visible = App.State.settings.espBoxes
                             
-                            esp.health.Text = math.floor(char.Humanoid.Health).." HP"
+                            esp.health.Text = math.floor(hum.Health).." HP"
                             esp.health.Position = Vector2.new(t2d.X - w/2 - 25, t2d.Y + (h/2) - 6)
                             esp.health.Visible = App.State.settings.espHealth
                             
@@ -16119,7 +16207,8 @@ modScope:trackRenderStep(espBindId)
 
 
         if App.State.settings.vehicleEsp then
-            local vseen = {}
+            local vseen = vehicleEspSeenScratch
+            table.clear(vseen)
             for _, seat in ipairs(App.State.vehicles) do
                 if seat and seat.Parent then
                     vseen[seat] = true
@@ -16161,7 +16250,7 @@ modScope:trackRenderStep(espBindId)
                             App.State.vehicleDrawings[seat] = nil
                             return
                         end
-                        local isAlive, currentHp, hasHealth = App.Features.checkEntityHealth(model)
+                        local isAlive, currentHp, hasHealth = getCachedEspEntityHealth(model)
                         if not isAlive then
                             queueEspFadeOut({ vd.box, vd.text, vd.healthText, vd.occText, vd.occTeam, vd.tracer }, vd.chams)
                             App.State.vehicleDrawings[seat] = nil
@@ -16182,7 +16271,7 @@ modScope:trackRenderStep(espBindId)
                             return
                         end
 
-                        if not App.State.settings.showTeamVehicles and App.Features.isFriendlyVehicle(model) then
+                        if not App.State.settings.showTeamVehicles and isFriendlyVehicleForEsp(model) then
                             vd.box.Visible = false
                             vd.text.Visible = false
                             vd.healthText.Visible = false
@@ -16240,7 +16329,7 @@ modScope:trackRenderStep(espBindId)
                             vd.tracer.Visible = false
                         end
 
-                        local bbox = App.Features.get2DBoundingBox(cf, size, 0.65)
+                        local bbox = App.Features.get2DBoundingBox(cf, size, 0.65, c2d, onC, espBBoxScratch)
                         if bbox then
                             if showChams then
                                 vd.chams.Adornee = model
@@ -16250,7 +16339,7 @@ modScope:trackRenderStep(espBindId)
                                 vd.chams.Enabled = false
                             end
 
-                            local dist = math.floor((App.State.Camera.CFrame.Position - cf.Position).Magnitude)
+                            local dist = math.floor((camPos - cf.Position).Magnitude)
                             local labelStr = showDist and (name .. "  |  " .. dist .. "m") or name
                             local tLum = 0.299 * occTeamColor.R + 0.587 * occTeamColor.G + 0.114 * occTeamColor.B
                             local occTeamOutline = (not teamsWhite and occupantTeam ~= "" and tLum < 0.22) and Color3.new(1, 1, 1) or Color3.new(0, 0, 0)
@@ -16281,10 +16370,8 @@ modScope:trackRenderStep(espBindId)
                                 local occBaseY = bbox.maxY + (labelStr and 19 or 5)
                                 if occupantName ~= "" and occupantTeam ~= "" and vd.occTeam then
                                     local namePart = occupantName .. "  |  "
-                                    local okW1, sz1 = pcall(function() return App.Services.TextService:GetTextSize(namePart, 13, Enum.Font.GothamMedium, Vector2.new(1000, 30)) end)
-                                    local okW2, sz2 = pcall(function() return App.Services.TextService:GetTextSize(occupantTeam, 13, Enum.Font.GothamMedium, Vector2.new(1000, 30)) end)
-                                    local w1 = (okW1 and sz1) and sz1.X or (#namePart * 7)
-                                    local w2 = (okW2 and sz2) and sz2.X or (#occupantTeam * 7)
+                                    local w1 = getVehicleEspTextWidth(namePart, 13)
+                                    local w2 = getVehicleEspTextWidth(occupantTeam, 13)
                                     local startX = occCenterX - (w1 + w2) / 2
                                     vd.occText.Text = namePart
                                     vd.occText.Color = occColor
@@ -16339,10 +16426,8 @@ modScope:trackRenderStep(espBindId)
                                     local occBaseY = bbox.centerPos.Y + 2
                                     if occupantName ~= "" and occupantTeam ~= "" and vd.occTeam then
                                         local namePart = occupantName .. "  |  "
-                                        local okW1, sz1 = pcall(function() return App.Services.TextService:GetTextSize(namePart, 13, Enum.Font.GothamMedium, Vector2.new(1000, 30)) end)
-                                        local okW2, sz2 = pcall(function() return App.Services.TextService:GetTextSize(occupantTeam, 13, Enum.Font.GothamMedium, Vector2.new(1000, 30)) end)
-                                        local w1 = (okW1 and sz1) and sz1.X or (#namePart * 7)
-                                        local w2 = (okW2 and sz2) and sz2.X or (#occupantTeam * 7)
+                                        local w1 = getVehicleEspTextWidth(namePart, 13)
+                                        local w2 = getVehicleEspTextWidth(occupantTeam, 13)
                                         local startX = occCenterX - (w1 + w2) / 2
                                         vd.occText.Text = namePart
                                         vd.occText.Color = occColor
@@ -16442,22 +16527,22 @@ modScope:trackRenderStep(espBindId)
         end
 
         if App.State.settings.submarineEsp then
-            updateEntityEspGroup(App.State.Camera, App.State.sysCache.subs, App.State.subDrawings, Color3.fromRGB(0, 255, 255), 0.65, true, nil)
+            updateEntityEspGroup(App.State.Camera, camPos, App.State.sysCache.subs, App.State.subDrawings, Color3.fromRGB(0, 255, 255), 0.65, true, nil, espBBoxScratch)
         elseif next(App.State.subDrawings) ~= nil then
             clearEntityEspGroup(App.State.subDrawings)
         end
         if App.State.settings.uavEsp then
-            updateEntityEspGroup(App.State.Camera, App.State.sysCache.uavs, App.State.uavDrawings, Color3.fromRGB(255, 140, 0), 0.5, true, { ["S-70 Okhotnik"] = true, ["MQ-1 Predator"] = true, ["TB2 Bayraktar"] = true, ["MQ-9 Reaper"] = true })
+            updateEntityEspGroup(App.State.Camera, camPos, App.State.sysCache.uavs, App.State.uavDrawings, Color3.fromRGB(255, 140, 0), 0.5, true, { ["S-70 Okhotnik"] = true, ["MQ-1 Predator"] = true, ["TB2 Bayraktar"] = true, ["MQ-9 Reaper"] = true }, espBBoxScratch)
         elseif next(App.State.uavDrawings) ~= nil then
             clearEntityEspGroup(App.State.uavDrawings)
         end
         if App.State.settings.ugvEsp then
-            updateEntityEspGroup(App.State.Camera, App.State.sysCache.ugvs, App.State.ugvDrawings, Color3.fromRGB(120, 255, 120), 0.65, true, { ["Ripsaw M5"] = true, ["Aselsan Gurz"] = true })
+            updateEntityEspGroup(App.State.Camera, camPos, App.State.sysCache.ugvs, App.State.ugvDrawings, Color3.fromRGB(120, 255, 120), 0.65, true, { ["Ripsaw M5"] = true, ["Aselsan Gurz"] = true }, espBBoxScratch)
         elseif next(App.State.ugvDrawings) ~= nil then
             clearEntityEspGroup(App.State.ugvDrawings)
         end
         if App.State.settings.droneEsp then
-            updateEntityEspGroup(App.State.Camera, App.State.sysCache.drones, App.State.droneDrawings, Color3.fromRGB(200, 150, 255), 0.65, false, nil)
+            updateEntityEspGroup(App.State.Camera, camPos, App.State.sysCache.drones, App.State.droneDrawings, Color3.fromRGB(200, 150, 255), 0.65, false, nil, espBBoxScratch)
         elseif next(App.State.droneDrawings) ~= nil then
             clearEntityEspGroup(App.State.droneDrawings)
         end
@@ -16493,7 +16578,8 @@ modScope:trackRenderStep(espBindId)
                 App.State.sysCache.explosives = expList
             end
 
-            local expSeen = {}
+            local expSeen = explosiveEspSeenScratch
+            table.clear(expSeen)
             local expColor = Color3.fromRGB(255, 75, 75)
             local localChar = App.State.LocalPlayer and App.State.LocalPlayer.Character
             local localHrp = localChar and localChar:FindFirstChild("HumanoidRootPart")
@@ -16540,7 +16626,7 @@ modScope:trackRenderStep(espBindId)
 
                         -- Use the core body part CFrame/Size (ignores Claymore lasers and guarantees tight box on C4/Mine)
                         local boxSize = Vector3.new(math.max(part.Size.X, 1.2), math.max(part.Size.Y, 1.0), math.max(part.Size.Z, 1.2))
-                        local bbox = App.Features.get2DBoundingBox(part.CFrame, boxSize, 1.0)
+                        local bbox = App.Features.get2DBoundingBox(part.CFrame, boxSize, 1.0, c2d, onC, espBBoxScratch)
                         if bbox then
                             if showChams then
                                 local chamsTarget = item._chamsTarget
