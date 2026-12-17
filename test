@@ -1,5 +1,5 @@
--- v2.0 beta 2.9
-local SCRIPT_VERSION = "v2.0 beta 2.9"
+-- v2.0 beta 3
+local SCRIPT_VERSION = "v2.0 beta 2.13"
 local App = {
     SCRIPT_VERSION = SCRIPT_VERSION,
     Services = {},
@@ -1326,7 +1326,7 @@ App.State.settings = {
     tracers = false, chams = false, chamsPriority = "Character", espMaxDist = 1500, clickTp = false,
     vehicleEsp = false, vehicleEspTypes = { tank = true, plane = true, helicopter = true, boat = true, vehicle = true, hovercraft = true }, submarineEsp = App.State.isWarTycoon, uavEsp = App.State.isWarTycoon,
     ugvEsp = App.State.isWarTycoon, droneEsp = App.State.isWarTycoon, explosivesEsp = true, showTeamVehicles = false,
-    teamCheck = true, noclip = false, fly = false, flySpeed = 250,
+    teamCheck = true, noclip = false, fly = false, vehicleFly = false, flySpeed = 250,
     infiniteJump = false, customWalkspeed = false, walkspeedValue = 100, freeCam = false, freeCamSpeed = 100, customFovToggle = false, customFovValue = 70, disableGunZoom = false, disableVehicleZoom = false, hideScriptInterface = false, collapseMenuOnLaunch = false, muteMusicUntilTeam = false,
     autoAirdrop = false, airdropTypes = { medal = true, research = true, money = true, oil = true }, autoCrates = false, autoOil = false, autoDrones = false, autoBuild = false, ignoreFriendsNearby = false,
     noExplosions = false, antiAfk = false, autoExecute = false, quietVehicleEngine = true,
@@ -4849,6 +4849,7 @@ function App.UI.Factories.createPlayerRow(opts)
         TeamLbl = TeamLbl,
         FriendLbl = FriendLbl,
         StatusLbl = StatusLbl,
+        DefaultStatusText = opts.rightText or "",
     }
 end
 end
@@ -4864,11 +4865,21 @@ function App.UI.Factories.updatePlayerRowFriendStatus(row, isOnline, plr, onReso
         end
     end
     row.IsFriend = isFriend
-    -- Keep FriendLbl as an internal-compatible field, but don't duplicate the right-side marker.
+    -- Confirmed admins take priority in the right-side status slot. The default
+    -- status (for example, "Teleport") is restored when a player is not an admin.
+    local isAdmin = plr ~= nil and App.State.adminPlayers ~= nil
+        and App.State.adminPlayers[plr.UserId] == true
+    row.IsAdmin = isAdmin == true
     if row.FriendLbl then row.FriendLbl.Visible = false end
     local status = row.StatusLbl
     if status and status.Parent then
-        if isFriend then
+        if isAdmin then
+            status.Text = "ADMIN"
+            status.TextColor3 = Color3.fromRGB(255, 75, 75)
+        elseif row.DefaultStatusText and row.DefaultStatusText ~= "" then
+            status.Text = row.DefaultStatusText
+            status.TextColor3 = Color3.fromRGB(255, 255, 255)
+        elseif isFriend then
             status.Text = "Friend"
             status.TextColor3 = Color3.fromRGB(100, 255, 100)
         elseif not isOnline then
@@ -4880,6 +4891,26 @@ function App.UI.Factories.updatePlayerRowFriendStatus(row, isOnline, plr, onReso
         end
     end
     return isFriend
+end
+
+-- Admin-only status refresh for rows whose right slot normally contains an action
+-- label (for example, "Teleport"). This intentionally leaves the Friend label intact.
+function App.UI.Factories.updatePlayerRowAdminStatus(row, plr)
+    if not row then return false end
+    local isAdmin = plr ~= nil and App.State.adminPlayers ~= nil
+        and App.State.adminPlayers[plr.UserId] == true
+    row.IsAdmin = isAdmin == true
+    local status = row.StatusLbl
+    if status and status.Parent then
+        if isAdmin then
+            status.Text = "ADMIN"
+            status.TextColor3 = Color3.fromRGB(255, 75, 75)
+        else
+            status.Text = row.DefaultStatusText or ""
+            status.TextColor3 = Color3.fromRGB(255, 255, 255)
+        end
+    end
+    return isAdmin == true
 end
 
 local okUIInit, errUIInit = xpcall(function()
@@ -6271,13 +6302,21 @@ table.insert(App.State.scriptConnections, App.UI.Frame:GetPropertyChangedSignal(
 end))
 
 local tpRows = {}
+local tpDepartingPlayers = {}
+local function removeTpToPlayerRow(playerName)
+    local row = tpRows[playerName]
+    if row then
+        tpRows[playerName] = nil
+        if row.Item then pcall(function() row.Item:Destroy() end) end
+        App.UI.Factories.sortPlayerRows(tpRows)
+    end
+end
 App.UI.refreshTpToPlayerRow = function(playerName)
     pcall(function()
         if not playerName or playerName == App.State.LocalPlayer.Name then return end
         local plr = App.Services.Players:FindFirstChild(playerName)
-        if not plr then
-            if tpRows[playerName] then tpRows[playerName].Item:Destroy(); tpRows[playerName] = nil end
-            App.UI.Factories.sortPlayerRows(tpRows)
+        if not plr or tpDepartingPlayers[playerName] then
+            removeTpToPlayerRow(playerName)
             return
         end
         if not tpRows[playerName] then
@@ -6334,12 +6373,20 @@ App.UI.refreshTpToPlayerRow = function(playerName)
             els.TeamLbl.Text = "[No Team]"
             els.TeamLbl.TextColor3 = App.UI.Theme.TextSub
         end
+        App.UI.Factories.updatePlayerRowAdminStatus(els, plr)
         App.UI.Factories.sortPlayerRows(tpRows)
     end)
 end
 
-table.insert(App.State.scriptConnections, App.Services.Players.PlayerAdded:Connect(App.UI.refreshTpToPlayerRow))
-table.insert(App.State.scriptConnections, App.Services.Players.PlayerRemoving:Connect(App.UI.refreshTpToPlayerRow))
+table.insert(App.State.scriptConnections, App.Services.Players.PlayerAdded:Connect(function(plr)
+    if plr then tpDepartingPlayers[plr.Name] = nil; App.UI.refreshTpToPlayerRow(plr.Name) end
+end))
+table.insert(App.State.scriptConnections, App.Services.Players.PlayerRemoving:Connect(function(plr)
+    if plr then
+        tpDepartingPlayers[plr.Name] = true
+        removeTpToPlayerRow(plr.Name)
+    end
+end))
 task.spawn(function() task.wait(0.5); for _,p in ipairs(App.Services.Players:GetPlayers()) do App.UI.refreshTpToPlayerRow(p.Name) end end)
 end
 end
@@ -6804,21 +6851,27 @@ do
     end))
 
     local whitelistRows = {}
+    local whitelistDepartingPlayers = {}
+    local function removeWhitelistRow(playerName)
+        local rowData = whitelistRows[playerName]
+        if not rowData then return end
+        whitelistRows[playerName] = nil
+        if rowData.Item then pcall(function() rowData.Item:Destroy() end) end
+        App.UI.Factories.sortPlayerRows(whitelistRows)
+    end
     App.UI.updatePlayerRow = function(playerName)
         pcall(function()
             if not playerName or playerName == App.State.LocalPlayer.Name then return end
             if type(App.State.settings.whitelist) ~= "table" then App.State.settings.whitelist = {} end
             local plr = App.Services.Players:FindFirstChild(playerName)
-            local isOnline = (plr ~= nil)
+            local isOnline = (plr ~= nil and not whitelistDepartingPlayers[playerName])
+            if not isOnline then plr = nil end
             local isWl = App.State.settings.whitelist[playerName] == true
 
-            if not isOnline and not isWl then
-                local rowData = whitelistRows[playerName]
-                if rowData and rowData.Item then
-                    whitelistRows[playerName] = nil
-                    rowData.Item:Destroy()
-                    App.UI.Factories.sortPlayerRows(whitelistRows)
-                end
+            -- The UI is a live-server roster only. Persisted whitelist entries stay
+            -- in settings and are applied automatically if that player rejoins.
+            if not isOnline then
+                removeWhitelistRow(playerName)
                 return
             end
 
@@ -6875,6 +6928,7 @@ do
     local function trackPlayer(plr)
         pcall(function()
             if not plr then return end
+            whitelistDepartingPlayers[plr.Name] = nil
             App.UI.updatePlayerRow(plr.Name)
             if wlTeamConns[plr] then pcall(function() wlTeamConns[plr]:Disconnect() end) end
             local conn = plr:GetPropertyChangedSignal("Team"):Connect(function()
@@ -6913,20 +6967,16 @@ do
         pcall(function()
             task.wait(0.5)
             for _, plr in ipairs(App.Services.Players:GetPlayers()) do trackPlayer(plr) end
-            if type(App.State.settings.whitelist) == "table" then
-                for savedName, isSaved in pairs(App.State.settings.whitelist) do
-                    if isSaved and not App.Services.Players:FindFirstChild(savedName) then
-                        pcall(function() App.UI.updatePlayerRow(savedName) end)
-                    end
-                end
-            end
         end)
     end)
 
     pcall(function()
         table.insert(App.State.scriptConnections, App.Services.Players.PlayerAdded:Connect(trackPlayer))
         table.insert(App.State.scriptConnections, App.Services.Players.PlayerRemoving:Connect(function(plr)
-            pcall(function() App.UI.updatePlayerRow(plr.Name) end)
+            if plr then
+                whitelistDepartingPlayers[plr.Name] = true
+                removeWhitelistRow(plr.Name)
+            end
             if App.State.espObjects[plr] then
                 App.Drawing.safeRemove(App.State.espObjects[plr].box)
                 App.Drawing.safeRemove(App.State.espObjects[plr].health)
@@ -7916,21 +7966,27 @@ table.insert(App.State.scriptConnections, App.UI.Frame:GetPropertyChangedSignal(
 end))
 
 local crateWhitelistRows = {}
+local crateDepartingPlayers = {}
+local function removeCrateWhitelistRow(playerName)
+    local rowData = crateWhitelistRows[playerName]
+    if not rowData then return end
+    crateWhitelistRows[playerName] = nil
+    if rowData.Item then pcall(function() rowData.Item:Destroy() end) end
+    App.UI.Factories.sortPlayerRows(crateWhitelistRows)
+end
 App.UI.updateCratePlayerRow = function(playerName)
     pcall(function()
         if not playerName or playerName == App.State.LocalPlayer.Name then return end
         if type(App.State.settings.crateWhitelist) ~= "table" then App.State.settings.crateWhitelist = {} end
         local plr = App.Services.Players:FindFirstChild(playerName)
-        local isOnline = (plr ~= nil)
+        local isOnline = (plr ~= nil and not crateDepartingPlayers[playerName])
+        if not isOnline then plr = nil end
         local isWl = App.State.settings.crateWhitelist[playerName] == true
 
-        if not isOnline and not isWl then
-            local rowData = crateWhitelistRows[playerName]
-            if rowData and rowData.Item then
-                crateWhitelistRows[playerName] = nil
-                rowData.Item:Destroy()
-                App.UI.Factories.sortPlayerRows(crateWhitelistRows)
-            end
+        -- Only players currently on this server are shown. Saved crate whitelist
+        -- entries remain persisted and take effect when the player joins again.
+        if not isOnline then
+            removeCrateWhitelistRow(playerName)
             return
         end
 
@@ -7978,6 +8034,7 @@ local cwlTeamConns = {}
 local function trackCratePlayer(plr)
     pcall(function()
         if not plr then return end
+        crateDepartingPlayers[plr.Name] = nil
         App.UI.updateCratePlayerRow(plr.Name)
         if cwlTeamConns[plr] then pcall(function() cwlTeamConns[plr]:Disconnect() end) end
         local conn = plr:GetPropertyChangedSignal("Team"):Connect(function()
@@ -7998,20 +8055,16 @@ task.spawn(function()
     pcall(function()
         task.wait(0.5)
         for _, plr in ipairs(App.Services.Players:GetPlayers()) do trackCratePlayer(plr) end
-        if type(App.State.settings.crateWhitelist) == "table" then
-            for savedName, isSaved in pairs(App.State.settings.crateWhitelist) do
-                if isSaved and not App.Services.Players:FindFirstChild(savedName) then
-                    pcall(function() App.UI.updateCratePlayerRow(savedName) end)
-                end
-            end
-        end
     end)
 end)
 
 pcall(function()
     table.insert(App.State.scriptConnections, App.Services.Players.PlayerAdded:Connect(trackCratePlayer))
     table.insert(App.State.scriptConnections, App.Services.Players.PlayerRemoving:Connect(function(plr)
-        pcall(function() App.UI.updateCratePlayerRow(plr.Name) end)
+        if plr then
+            crateDepartingPlayers[plr.Name] = true
+            removeCrateWhitelistRow(plr.Name)
+        end
     end))
 end)
 
@@ -8538,7 +8591,7 @@ do
         predict = "boolean", predictStrength = { type = "number", min = 1, max = 100 },
         autoPredict = "boolean", autoPredictCalibration = { type = "number", min = 2750, max = 3250 },
         hitboxExpander = "boolean", hitboxSize = { type = "number", min = 2, max = 50 }, noFlash = "boolean", clickTp = "boolean",
-        fly = "boolean", flySpeed = { type = "number", min = 5, max = 1000 },
+        fly = "boolean", vehicleFly = "boolean", flySpeed = { type = "number", min = 5, max = 1000 },
         noclip = "boolean", infiniteJump = "boolean", customWalkspeed = "boolean",
         walkspeedValue = { type = "number", min = 16, max = 1000 }, freeCam = "boolean",
         freeCamSpeed = { type = "number", min = 5, max = 1000 }, customFovToggle = "boolean",
@@ -10764,6 +10817,9 @@ do
     -- App: App.UI.FlyContainer
     g = App.UI.Factories.createGroup(App.UI.Pages.PlayerLeft)
     App.UI.FlyContainer = App.UI.Factories.createToggle("Fly", g, "fly")
+    App.UI.Factories.createToggle("Vehicle Fly", g, "vehicleFly", function(state)
+        if not state and App.Features.restoreVehicleFly then App.Features.restoreVehicleFly() end
+    end)
     App.UI.Factories.createSlider("Fly Speed", g, 5, 1000, App.State.settings.flySpeed, 5, "flySpeed")
     
 
@@ -11115,7 +11171,12 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
                 and not App.State.settings.disableVehicleZoom
                 and inVehicle
                 and not isBomberSeat(hum.SeatPart)
-            -- Transfer ownership on the FIRST wheel tick, not only after zoom was detected.
+            -- A wheel event alone is NOT proof that the player entered a vehicle sight.
+            -- Keep the property watcher from fighting the game's first native FOV step,
+            -- but let the render-step classifier hand over FOV only after an actual
+            -- zoom-in (FieldOfView below zoomThreshold) is observed. In particular,
+            -- zooming the third-person camera away immediately after entering a vehicle
+            -- must not latch the neutral 70 FOV as an aiming state.
             if customVehicleZoomAllowed or wasNativeFovControl then
                 nativeZoomLatchUntil = t + 2.5
             end
@@ -11564,11 +11625,9 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
             elseif wasNativeFovControl and (canVehicleZoom or canGunZoom) and curFov < 69.5 and now < nativeZoomLatchUntil then
                 gameIsActuallyZooming = true
             end
-            -- A wheel event in a vehicle explicitly hands control to the game's zoom
-            -- handler, even before its first FOV step lands or with a low Custom FOV.
-            if canVehicleZoom and now < nativeZoomLatchUntil then
-                gameIsActuallyZooming = true
-            end
+            -- The latch only protects the game's transient FOV write. It must never
+            -- promote a neutral 70 FOV / third-person wheel event into an aiming state.
+            -- Native ownership starts only when a real zoom-in is measurable above.
             if now < forceExitUntil then gameIsActuallyZooming = false end
             local nativeVehicleZoom = canVehicleZoom and gameIsActuallyZooming
             local nativeGunZoom = not nativeVehicleZoom and canGunZoom and gameIsActuallyZooming
@@ -14372,6 +14431,15 @@ App.Features.restoreNoclip = function()
     if wasNoclip and hum then hum:ChangeState(Enum.HumanoidStateType.Landed) end
 end
 
+App.Features.restoreVehicleFly = function()
+    local state = App.State.vehicleFlyState
+    App.State.vehicleFlyState = nil
+    if not state then return end
+    for _, object in ipairs({ state.align, state.velocity, state.attachment }) do
+        if object then pcall(function() object:Destroy() end) end
+    end
+end
+
 App.Features.restoreFly = function()
     local wasFlying = App.State.wasFlying
     App.State.wasFlying = false
@@ -14756,6 +14824,101 @@ modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
             elseif App.State.wasFlying then
                 App.Features.restoreFly()
             end
+
+            -- Vehicle Fly acts on the seated vehicle's assembly root, not on the
+            -- character. It has separate constraints and never alters normal Fly.
+            local vehicleSeat = hum and hum.SeatPart
+            local doingVehicleFly = App.State.settings.vehicleFly == true
+                and vehicleSeat ~= nil and vehicleSeat:IsA("VehicleSeat")
+                and not autoFarmMovementLocked
+            if doingVehicleFly then
+                if App.State.wasFlying then App.Features.restoreFly() end
+                local vehicleRoot = vehicleSeat.AssemblyRootPart or vehicleSeat
+                local state = App.State.vehicleFlyState
+                if state and (state.root ~= vehicleRoot or not state.root.Parent
+                    or not state.attachment or not state.attachment.Parent
+                    or not state.velocity or not state.velocity.Parent
+                    or not state.align or not state.align.Parent) then
+                    App.Features.restoreVehicleFly()
+                    state = nil
+                end
+                if vehicleRoot and vehicleRoot:IsA("BasePart") and not vehicleRoot.Anchored then
+                    if not state then
+                        local attachment = Instance.new("Attachment")
+                        attachment.Name = "PSVehicleFlyAttachment"
+                        attachment.Parent = vehicleRoot
+
+                        local velocity = Instance.new("LinearVelocity")
+                        velocity.Name = "PSVehicleFlyVelocity"
+                        velocity.Attachment0 = attachment
+                        velocity.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+                        velocity.ForceLimitMode = Enum.ForceLimitMode.Magnitude
+                        velocity.MaxForce = math.huge
+                        velocity.RelativeTo = Enum.ActuatorRelativeTo.World
+                        velocity.VectorVelocity = Vector3.zero
+                        velocity.Parent = vehicleRoot
+
+                        local align = Instance.new("AlignOrientation")
+                        align.Name = "PSVehicleFlyAlign"
+                        align.Mode = Enum.OrientationAlignmentMode.OneAttachment
+                        align.Attachment0 = attachment
+                        align.MaxTorque = math.huge
+                        align.Responsiveness = 35
+                        align.RigidityEnabled = false
+                        align.Parent = vehicleRoot
+
+                        state = { root = vehicleRoot, seat = vehicleSeat, attachment = attachment, velocity = velocity, align = align }
+                        App.State.vehicleFlyState = state
+                    end
+
+                    local cam = App.State.Camera or workspace.CurrentCamera
+                    if cam and state.velocity.Parent and state.align.Parent then
+                        local look = cam.CFrame.LookVector
+                        -- WASD follows the camera pitch: looking up and pressing W
+                        -- climbs; looking down and pressing W descends. S reverses
+                        -- that direction. A/D remain horizontal strafing; no separate
+                        -- altitude keys are required.
+                        local flatLook = Vector3.new(look.X, 0, look.Z)
+                        if flatLook.Magnitude < 0.001 then
+                            local rootLook = vehicleRoot.CFrame.LookVector
+                            flatLook = Vector3.new(rootLook.X, 0, rootLook.Z)
+                        end
+                        if flatLook.Magnitude < 0.001 then
+                            flatLook = Vector3.new(0, 0, -1)
+                        else
+                            flatLook = flatLook.Unit
+                        end
+                        local flatRight = Vector3.new(-flatLook.Z, 0, flatLook.X)
+                        local moveDir = Vector3.zero
+                        local input = App.Services.UserInputService
+                        if input:IsKeyDown(Enum.KeyCode.W) then moveDir += look end
+                        if input:IsKeyDown(Enum.KeyCode.S) then moveDir -= look end
+                        if input:IsKeyDown(Enum.KeyCode.A) then moveDir -= flatRight end
+                        if input:IsKeyDown(Enum.KeyCode.D) then moveDir += flatRight end
+                        if App.State.execState.isMobile and hum.MoveDirection.Magnitude > 0.05 then
+                            local mobileMove = hum.MoveDirection
+                            moveDir += Vector3.new(mobileMove.X, 0, mobileMove.Z)
+                        end
+                        local speed = tonumber(App.State.settings.flySpeed) or 250
+                        if input:IsKeyDown(Enum.KeyCode.LeftControl) or input:IsKeyDown(Enum.KeyCode.RightControl) then
+                            speed *= 5
+                        end
+                        if moveDir.Magnitude > 1 then moveDir = moveDir.Unit end
+                        local velocity = moveDir * speed
+                        state.velocity.VectorVelocity = velocity
+                        local yaw = math.atan2(-flatLook.X, -flatLook.Z)
+                        state.align.CFrame = CFrame.new(vehicleRoot.Position) * CFrame.Angles(0, yaw, 0)
+                        vehicleRoot.AssemblyLinearVelocity = velocity
+                    end
+                else
+                    App.Features.restoreVehicleFly()
+                end
+            else
+                App.Features.restoreVehicleFly()
+            end
+    end
+    if not hrp or not hrp.Parent then
+        App.Features.restoreVehicleFly()
     end
     enforceAutoFarmMovementLock()
 end))
@@ -14772,6 +14935,7 @@ do
     modScope:addCleanup(function()
         if App.Features.stopFreecam then pcall(App.Features.stopFreecam) end
         if App.Features.restoreFly then pcall(App.Features.restoreFly) end
+        if App.Features.restoreVehicleFly then pcall(App.Features.restoreVehicleFly) end
         if App.Features.restoreNoclip then pcall(App.Features.restoreNoclip) end
         if App.Features.restoreWalkSpeed then pcall(App.Features.restoreWalkSpeed) end
         if App.Features.updateNoFallDmgState then pcall(App.Features.updateNoFallDmgState, false) end
@@ -15640,9 +15804,17 @@ local adminQueueRunning = false
 local adminOrigins = {}
 local adminAlerted = {}
 local initialAdminNoticeSent = false
-local function notifyAdmin(message)
+local function notifyAdmin(message, requireAcknowledgement)
     if App.UI and type(App.UI.sendBindNotification) == "function" then
-        pcall(App.UI.sendBindNotification, message, "red", 5)
+        if requireAcknowledgement then
+            pcall(App.UI.sendBindNotification, message, "red", 0, {
+                persistent = true,
+                actionText = "OK",
+                onAction = function() end,
+            })
+        else
+            pcall(App.UI.sendBindNotification, message, "red", 5)
+        end
     end
 end
 local function notifyDetectedAdmin(player)
@@ -15652,10 +15824,10 @@ local function notifyDetectedAdmin(player)
     if adminOrigins[userId] == "initial" then
         if not initialAdminNoticeSent then
             initialAdminNoticeSent = true
-            notifyAdmin("An admin is already on the server. Be careful.")
+            notifyAdmin("An admin is already on the server. Be careful.", true)
         end
     else
-        notifyAdmin("An admin has joined the server. Be careful.")
+        notifyAdmin("An admin has joined the server. Be careful.", true)
     end
 end
 modScope:addCleanup(function()
@@ -15733,6 +15905,12 @@ local function refreshCachedAdminState(player)
     adminPlayers[userId] = isAdmin
     if isAdmin and not wasAdmin then
         notifyDetectedAdmin(player)
+    end
+    if wasAdmin ~= isAdmin and App.UI then
+        local playerName = player.Name
+        if App.UI.updatePlayerRow then pcall(App.UI.updatePlayerRow, playerName) end
+        if App.UI.updateCratePlayerRow then pcall(App.UI.updateCratePlayerRow, playerName) end
+        if App.UI.refreshTpToPlayerRow then pcall(App.UI.refreshTpToPlayerRow, playerName) end
     end
 end
 
@@ -19329,7 +19507,7 @@ do
     
     local RageRGroup = App.UI.Factories.createGroup(App.UI.Pages.RageRight)
     App.UI.Factories.createToggle("No Recoil", RageRGroup, "rageNoRecoil")
-    App.UI.Factories.createToggle("No Spread & Recoil", RageRGroup, "rageNoSpread")
+    App.UI.Factories.createToggle("No Spread", RageRGroup, "rageNoSpread")
 
     local RageRGroup2 = App.UI.Factories.createGroup(App.UI.Pages.RageRight)
     App.UI.Factories.createToggle("RPG Spam", RageRGroup2, "rageRocketSpam")
@@ -19670,8 +19848,8 @@ do
 
     local function applyMods(s)
         if type(s) ~= "table" then return end
-        local noRec = App.State.settings.rageNoRecoil or App.State.settings.rageNoSpread
-        local noSpr = App.State.settings.rageNoSpread
+        local noRec = App.State.settings.rageNoRecoil == true
+        local noSpr = App.State.settings.rageNoSpread == true
         local snap = weaponSnapshots[s]
         if not snap then
             if not noRec and not noSpr then return end
@@ -20210,6 +20388,11 @@ end
         return mainCram, mainCram:FindFirstChild("SmokePart")
     end
 
+    local CRAM_VEHICLE_FOLDER_NAMES = {
+        "Helicopter Workspace", "Plane Workspace", "Vehicle Workspace",
+        "Tank Workspace", "Boat Workspace", "Drone Workspace",
+    }
+
     local function getCramTarget()
         local char = App.State.LocalPlayer.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -20233,8 +20416,7 @@ end
 
         local gs = workspace:FindFirstChild("Game Systems")
         if gs then
-            local vFolders = { "Helicopter Workspace", "Plane Workspace", "Vehicle Workspace", "Tank Workspace", "Boat Workspace", "Drone Workspace" }
-            for _, name in ipairs(vFolders) do
+            for _, name in ipairs(CRAM_VEHICLE_FOLDER_NAMES) do
                 local f = gs:FindFirstChild(name)
                 if f then
                     for _, v in ipairs(f:GetChildren()) do
