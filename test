@@ -12404,7 +12404,9 @@ do
                     return "url", AUTO_EXEC_URLS.MAIN
                 end
             end
-            return nil, nil
+            -- Beta build fallback: loadstring(HttpGet(...)) may not expose the original URL
+            -- through debug.info, so the TEST endpoint must be used when source metadata is absent.
+            return "url", AUTO_EXEC_URLS.TEST
         end
 
         local function getAutoExecCode()
