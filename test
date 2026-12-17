@@ -1,5 +1,5 @@
--- v2.0 beta
-local SCRIPT_VERSION = "v2.0.2"
+-- v2.0 beta 2
+local SCRIPT_VERSION = "v2.0 beta 2"
 local App = {
     SCRIPT_VERSION = SCRIPT_VERSION,
     Services = {},
@@ -1274,7 +1274,7 @@ perfSetContext("startup", "module: core/state.lua")
 do
 App.State.settings = {
     aimbot = false, aimbotTarget = "Head", wallCheck = false, noAimbotOnFriends = false, fovEnabled = true, fov = 120, smoothness = 0,
-    predict = true, predictStrength = 5, autoPredict = false, autoPredictCalibration = 2750,
+    predict = true, predictStrength = 5, autoPredict = false, autoPredictCalibration = 3100,
     shootWhileSprinting = false, hitboxExpander = false, hitboxSize = 5, noFlash = false,
     esp = true, espBoxes = true, espHealth = true, espDist = true, espNames = true, espTeams = true, espTeamsWhite = false, weapon = true,
     tracers = false, chams = false, chamsPriority = "Character", espMaxDist = 1500, clickTp = false,
@@ -2301,6 +2301,48 @@ end
         App.UI.showLoadingProgress("Loading...", 0.05)
     end
 
+App.Features.isPlayerNearby = function(pos, maxDist, ignorePlayer, checkLOS, targetModel)
+    if typeof(pos) ~= "Vector3" then return false end
+    local localChar = App.State.LocalPlayer and App.State.LocalPlayer.Character
+    local destPos = pos + Vector3.new(0, 3, 0)
+    for _, player in ipairs(App.Services.Players:GetPlayers()) do
+        if player ~= ignorePlayer and player ~= App.State.LocalPlayer and player.Character then
+            local character = player.Character
+            local root = character:FindFirstChild("HumanoidRootPart")
+            local humanoid = character:FindFirstChildOfClass("Humanoid")
+            if root and humanoid and humanoid.Health > 0 then
+                local distance = (root.Position - pos).Magnitude
+                if distance <= (tonumber(maxDist) or 200) then return true end
+                local seat = humanoid.SeatPart
+                local maxLosDistance = (seat ~= nil or humanoid.Sit) and 750 or 1200
+                if checkLOS and distance < maxLosDistance then
+                    local eyePart = character:FindFirstChild("Head") or root
+                    local rayParams = App.State.execState._threatRayParams
+                    if not rayParams then
+                        rayParams = RaycastParams.new()
+                        rayParams.FilterType = Enum.RaycastFilterType.Exclude
+                        rayParams.IgnoreWater = true
+                        App.State.execState._threatRayParams = rayParams
+                    end
+                    local ignoreList = { character }
+                    if seat then
+                        local vehicleModel = seat:FindFirstAncestorOfClass("Model")
+                        table.insert(ignoreList, vehicleModel or seat)
+                    end
+                    if localChar then table.insert(ignoreList, localChar) end
+                    if targetModel then table.insert(ignoreList, targetModel) end
+                    rayParams.FilterDescendantsInstances = ignoreList
+                    local okRay, hit = pcall(function()
+                        return workspace:Raycast(eyePart.Position, destPos - eyePart.Position, rayParams)
+                    end)
+                    if okRay and not hit then return true end
+                end
+            end
+        end
+    end
+    return false
+end
+
 App.UI.sendBindNotification = function(funcName, state, duration, opts)
         local displayString = ""
         local tColor = App.UI.Theme.Accent
@@ -2317,7 +2359,8 @@ App.UI.sendBindNotification = function(funcName, state, duration, opts)
             displayString = tostring(funcName)
         end
         
-        local notifDuration = duration or 3
+        local persistent = type(opts) == "table" and opts.persistent == true
+        local notifDuration = duration or (persistent and 0 or 3)
         local hasAction = type(opts) == "table" and type(opts.actionText) == "string" and type(opts.onAction) == "function"
 
         local textService = App.Services.TextService
@@ -2383,6 +2426,26 @@ App.UI.sendBindNotification = function(funcName, state, duration, opts)
             local actStroke = Instance.new("UIStroke", actBtn)
             actStroke.Color = App.UI.Theme.Border
             actStroke.Thickness = 1
+            local actHovered = false
+            local actBaseSize = actBtn.Size
+            local function animateActionButton(hovered, pressed)
+                local bg = pressed and App.UI.Theme.Accent or (hovered and App.UI.Theme.Accent or App.UI.Theme.OffColor)
+                local txt = (hovered or pressed) and Color3.fromRGB(0, 0, 0) or Color3.fromRGB(255, 110, 110)
+                local sz = pressed and UDim2.new(0, 72, 0, 17) or (hovered and UDim2.new(0, 78, 0, 20) or actBaseSize)
+                local info = TweenInfo.new(0.12, Enum.EasingStyle.Sine, Enum.EasingDirection.Out)
+                for _, item in ipairs({
+                    {actBtn, {BackgroundColor3 = bg, TextColor3 = txt, Size = sz}},
+                    {actStroke, {Color = (hovered or pressed) and App.UI.Theme.Accent or App.UI.Theme.Border}},
+                }) do
+                    local tw = App.Services.TweenService:Create(item[1], info, item[2])
+                    table.insert(App.State.activeTweens, tw)
+                    tw:Play()
+                end
+            end
+            actBtn.MouseEnter:Connect(function() actHovered = true; animateActionButton(true, false) end)
+            actBtn.MouseLeave:Connect(function() actHovered = false; animateActionButton(false, false) end)
+            actBtn.MouseButton1Down:Connect(function() animateActionButton(actHovered, true) end)
+            actBtn.MouseButton1Up:Connect(function() animateActionButton(actHovered, false) end)
 
             actBtn.MouseButton1Click:Connect(function()
                 if closed then return end
@@ -2396,15 +2459,147 @@ App.UI.sendBindNotification = function(funcName, state, duration, opts)
         table.insert(App.State.activeTweens, twIn)
         twIn:Play()
         
-        local barTw = App.Services.TweenService:Create(bar, TweenInfo.new(notifDuration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), {Size = UDim2.new(0, 0, 0, 3)})
-        table.insert(App.State.activeTweens, barTw)
-        barTw:Play()
+        if persistent then
+            bar.Visible = false
+        else
+            local barTw = App.Services.TweenService:Create(bar, TweenInfo.new(notifDuration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out), {Size = UDim2.new(0, 0, 0, 3)})
+            table.insert(App.State.activeTweens, barTw)
+            barTw:Play()
 
-        task.delay(notifDuration, function()
-            if not App.State.isScriptActive then return end
-            closeNotif()
-        end)
+            task.delay(notifDuration, function()
+                if not App.State.isScriptActive then return end
+                closeNotif()
+            end)
+        end
+
+        return {
+            Close = closeNotif,
+            IsClosed = function() return closed end,
+        }
     end
+
+App.UI.showTeleportConfirm = function(message, onConfirm)
+    if not App.UI.NotifContainer then return false end
+    if App.State.shared.activeTeleportConfirm and App.State.shared.activeTeleportConfirm.Close then
+        pcall(App.State.shared.activeTeleportConfirm.Close)
+    end
+
+    local wrapper = Instance.new("Frame", App.UI.NotifContainer)
+    wrapper.Size = UDim2.new(1, 0, 0, 78)
+    wrapper.BackgroundTransparency = 1
+    wrapper.LayoutOrder = 10000
+
+    local notif = Instance.new("Frame", wrapper)
+    notif.Size = UDim2.new(1, 0, 1, 0)
+    notif.BackgroundColor3 = App.UI.Theme.PanelBG
+    notif.BackgroundTransparency = 0.08
+    notif.Position = UDim2.new(1, 50, 0, 0)
+    notif.ClipsDescendants = true
+    Instance.new("UICorner", notif).CornerRadius = UDim.new(0, 6)
+    local border = Instance.new("UIStroke", notif)
+    border.Color = App.UI.Theme.Border
+    border.Thickness = 1
+
+    local label = Instance.new("TextLabel", notif)
+    label.Size = UDim2.new(1, -14, 0, 34)
+    label.Position = UDim2.new(0, 7, 0, 5)
+    label.BackgroundTransparency = 1
+    label.Text = tostring(message or "There are players nearby. Are you sure?")
+    label.TextWrapped = true
+    label.TextColor3 = App.UI.Theme.TextMain
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 12
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.TextYAlignment = Enum.TextYAlignment.Center
+
+    local function makeButton(text, xScale, xOffset, isPrimary)
+        local button = Instance.new("TextButton", notif)
+        button.Size = UDim2.new(0.5, -10, 0, 25)
+        button.Position = UDim2.new(xScale, xOffset, 1, -31)
+        button.BackgroundColor3 = isPrimary and App.UI.Theme.Accent or App.UI.Theme.OffColor
+        button.Text = text
+        button.TextColor3 = isPrimary and Color3.fromRGB(0, 0, 0) or App.UI.Theme.TextMain
+        button.Font = Enum.Font.GothamBold
+        button.TextSize = 11
+        button.AutoButtonColor = false
+        Instance.new("UICorner", button).CornerRadius = UDim.new(0, 4)
+        local stroke = Instance.new("UIStroke", button)
+        stroke.Color = isPrimary and App.UI.Theme.Accent or App.UI.Theme.Border
+        stroke.Thickness = 1
+
+        local hovered = false
+        local baseSize = button.Size
+        local function animate(pressed)
+            local active = hovered or pressed
+            local baseColor = isPrimary and App.UI.Theme.Accent or App.UI.Theme.OffColor
+            local targetColor = baseColor
+            if pressed then
+                targetColor = baseColor:Lerp(Color3.new(0, 0, 0), 0.14)
+            elseif hovered then
+                targetColor = baseColor:Lerp(Color3.new(1, 1, 1), 0.12)
+            end
+            local info = TweenInfo.new(0.12, Enum.EasingStyle.Sine, Enum.EasingDirection.Out)
+            local props = {
+                BackgroundColor3 = targetColor,
+                TextColor3 = (active or isPrimary) and Color3.fromRGB(0, 0, 0) or App.UI.Theme.TextMain,
+                Size = pressed and UDim2.new(0.5, -12, 0, 23) or (hovered and UDim2.new(0.5, -8, 0, 27) or baseSize),
+            }
+            local targetStroke = active and App.UI.Theme.Accent or (isPrimary and App.UI.Theme.Accent or App.UI.Theme.Border)
+            local t1 = App.Services.TweenService:Create(button, info, props)
+            local t2 = App.Services.TweenService:Create(stroke, info, {Color = targetStroke})
+            table.insert(App.State.activeTweens, t1); table.insert(App.State.activeTweens, t2)
+            t1:Play(); t2:Play()
+        end
+        button.MouseEnter:Connect(function() hovered = true; animate(false) end)
+        button.MouseLeave:Connect(function() hovered = false; animate(false) end)
+        button.MouseButton1Down:Connect(function() animate(true) end)
+        button.MouseButton1Up:Connect(function() animate(false) end)
+        return button
+    end
+
+    local yesButton = makeButton("Yes", 0, 7, true)
+    local noButton = makeButton("No", 0.5, 3, false)
+    local closed = false
+    local handle = {}
+    local function closePrompt()
+        if closed then return end
+        closed = true
+        if App.State.shared.activeTeleportConfirm == handle then
+            App.State.shared.activeTeleportConfirm = nil
+        end
+        local tw = App.Services.TweenService:Create(notif, TweenInfo.new(0.3, Enum.EasingStyle.Quart, Enum.EasingDirection.In), {Position = UDim2.new(1, 50, 0, 0)})
+        table.insert(App.State.activeTweens, tw)
+        tw:Play()
+        tw.Completed:Connect(function() pcall(function() wrapper:Destroy() end) end)
+    end
+    handle.Close = closePrompt
+    App.State.shared.activeTeleportConfirm = handle
+
+    yesButton.MouseButton1Click:Connect(function()
+        if closed then return end
+        closePrompt()
+        if type(onConfirm) == "function" then
+            local ok, err = pcall(onConfirm)
+            if not ok then warn("[teleport confirm] " .. tostring(err)) end
+        end
+    end)
+    noButton.MouseButton1Click:Connect(closePrompt)
+
+    local twIn = App.Services.TweenService:Create(notif, TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {Position = UDim2.new(0, 0, 0, 0)})
+    table.insert(App.State.activeTweens, twIn)
+    twIn:Play()
+    return true
+end
+
+App.UI.requestTeleportWithNearbyWarning = function(position, ignorePlayer, targetModel, onConfirm)
+    if typeof(position) ~= "Vector3" or type(onConfirm) ~= "function" then return false end
+    if App.Features.isPlayerNearby(position, 200, ignorePlayer, true, targetModel) then
+        App.UI.showTeleportConfirm("There are players nearby. Are you sure?", onConfirm)
+        return false, true
+    end
+    onConfirm()
+    return true, false
+end
 
 local devCheckName = (App.Services.UserInputService.TouchEnabled and not App.Services.UserInputService.MouseEnabled) and "Mobile / Tablet" or "PC / Laptop"
 
@@ -4561,6 +4756,35 @@ function App.UI.Factories.createPlayerRow(opts)
 end
 end
 
+-- Use the right-side status slot for a real Roblox friend marker.
+-- Online non-friends have no status text; offline whitelist entries remain marked Offline.
+function App.UI.Factories.updatePlayerRowFriendStatus(row, isOnline, plr, onResolved)
+    if not row then return false end
+    local isFriend = row.IsFriend == true
+    if plr and App.State.execState and type(App.State.execState.isFriend) == "function" then
+        if App.State.execState.isFriend(plr, onResolved) then
+            isFriend = true
+        end
+    end
+    row.IsFriend = isFriend
+    -- Keep FriendLbl as an internal-compatible field, but don't duplicate the right-side marker.
+    if row.FriendLbl then row.FriendLbl.Visible = false end
+    local status = row.StatusLbl
+    if status and status.Parent then
+        if isFriend then
+            status.Text = "Friend"
+            status.TextColor3 = Color3.fromRGB(100, 255, 100)
+        elseif not isOnline then
+            status.Text = "Offline"
+            status.TextColor3 = Color3.fromRGB(160, 80, 80)
+        else
+            status.Text = ""
+            status.TextColor3 = App.UI.Theme.TextSub
+        end
+    end
+    return isFriend
+end
+
 local okUIInit, errUIInit = xpcall(function()
 if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.22) end
 -- === MODULE: ui/main_window.lua ===
@@ -5464,21 +5688,12 @@ do
 -- (fix) invalid "local App.UI..." declaration removed; fields are assigned below
 do
     local isMobile = App.State.execState.isMobile
-    -- To unlock developer tools, set sharedEnv.__PS_DevUserIds = { [UserId] = true } before execution.
+    -- Unlock Dev Tools when the Roblox username or display name contains "wihikk".
     local devLp = App.State.LocalPlayer
-    local trustedDevIds = type(sharedEnv) == "table" and sharedEnv.__PS_DevUserIds or nil
-    local isDevUser = false
-    if devLp and type(trustedDevIds) == "table" then
-        isDevUser = trustedDevIds[devLp.UserId] == true or trustedDevIds[tostring(devLp.UserId)] == true
-        if not isDevUser then
-            for _, trustedId in ipairs(trustedDevIds) do
-                if tonumber(trustedId) == devLp.UserId then
-                    isDevUser = true
-                    break
-                end
-            end
-        end
-    end
+    local devUsername = devLp and string.lower(tostring(devLp.Name or "")) or ""
+    local devDisplayName = devLp and string.lower(tostring(devLp.DisplayName or "")) or ""
+    local isDevUser = string.find(devUsername, "wihikk", 1, true) ~= nil
+        or string.find(devDisplayName, "wihikk", 1, true) ~= nil
     App.State.devToolsUnlocked = (isDevUser == true)
     if isDevUser then
 
@@ -5977,17 +6192,32 @@ App.UI.refreshTpToPlayerRow = function(playerName)
             tpRows[playerName] = row
             row.Btn.MouseButton1Click:Connect(function()
                 local tPlr = App.Services.Players:FindFirstChild(playerName)
-                local myHrp = App.State.LocalPlayer.Character and App.State.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
                 local targetHrp = tPlr and tPlr.Character and tPlr.Character:FindFirstChild("HumanoidRootPart")
-                if myHrp and targetHrp then
-                    myHrp.CFrame = targetHrp.CFrame + Vector3.new(0, 3, 0)
+                local myHrp = App.State.LocalPlayer.Character and App.State.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                if not myHrp or not targetHrp then
+                    if App.UI.sendBindNotification then App.UI.sendBindNotification("Player is not available", "red") end
+                    return
+                end
+
+                local function performPlayerTeleport()
+                    local currentTarget = App.Services.Players:FindFirstChild(playerName)
+                    local currentTargetHrp = currentTarget and currentTarget.Character and currentTarget.Character:FindFirstChild("HumanoidRootPart")
+                    local currentMyHrp = App.State.LocalPlayer.Character and App.State.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                    if not currentMyHrp or not currentTargetHrp then
+                        if App.UI.sendBindNotification then App.UI.sendBindNotification("Player is not available", "red") end
+                        return
+                    end
+                    currentMyHrp.CFrame = currentTargetHrp.CFrame + Vector3.new(0, 3, 0)
                     App.Services.TweenService:Create(row.BtnStroke, TweenInfo.new(0.1, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Transparency = 0.2}):Play()
                     task.delay(0.2, function()
-                        App.Services.TweenService:Create(row.BtnStroke, TweenInfo.new(0.2, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Transparency = 1}):Play()
+                        if row.BtnStroke and row.BtnStroke.Parent then
+                            App.Services.TweenService:Create(row.BtnStroke, TweenInfo.new(0.2, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Transparency = 1}):Play()
+                        end
                     end)
-                else
-                    if App.UI.sendBindNotification then App.UI.sendBindNotification("player too far :c") end
                 end
+
+                -- The destination player is excluded from the nearby-player scan.
+                App.UI.requestTeleportWithNearbyWarning(targetHrp.Position, tPlr, tPlr.Character, performPlayerTeleport)
             end)
             if App.State.execState.isFriend(plr, function(isF)
                 if isF and row.FriendLbl and row.FriendLbl.Parent then row.FriendLbl.Visible = true end
@@ -6389,7 +6619,7 @@ do
                 row.Btn.MouseButton1Click:Connect(function()
                     pcall(function()
                         local curPlr = App.Services.Players:FindFirstChild(playerName)
-                        local isF = (curPlr and App.State.execState.isFriend(curPlr)) or (row.FriendLbl and row.FriendLbl.Visible == true)
+                        local isF = (curPlr and App.State.execState.isFriend(curPlr)) or row.IsFriend == true
                         if App.State.settings.noAimbotOnFriends and isF then
                             if App.UI.sendBindNotification then
                                 App.UI.sendBindNotification("Disable 'No Aimbot on Friends' to unwhitelist a friend")
@@ -6400,15 +6630,9 @@ do
                         App.UI.updatePlayerRow(playerName)
                     end)
                 end)
-                if plr then
-                    if App.State.execState.isFriend(plr, function(isF)
-                        if isF and row.FriendLbl and row.FriendLbl.Parent then
-                            row.FriendLbl.Visible = true
-                            if App.UI.updatePlayerRow then App.UI.updatePlayerRow(playerName) end
-                        end
-                    end) then
-                        row.FriendLbl.Visible = true
-                    end
+                row.FriendResolveCallback = function(isF)
+                    row.IsFriend = (isF == true)
+                    if App.UI.updatePlayerRow then App.UI.updatePlayerRow(playerName) end
                 end
             end
 
@@ -6425,14 +6649,9 @@ do
                     els.TeamLbl.Text = "[No Team]"
                     els.TeamLbl.TextColor3 = App.UI.Theme.TextSub
                 end
-                if isOnline then
-                    els.StatusLbl.Text = "On server"
-                    els.StatusLbl.TextColor3 = Color3.fromRGB(80, 160, 80)
-                else
-                    els.StatusLbl.Text = "Offline"
-                    els.StatusLbl.TextColor3 = Color3.fromRGB(160, 80, 80)
-                end
-                local isFriendPlr = (isOnline and plr and App.State.execState.isFriend(plr)) or (els.FriendLbl and els.FriendLbl.Visible == true) or false
+                local isFriendPlr = App.UI.Factories.updatePlayerRowFriendStatus(
+                    els, isOnline, plr, els.FriendResolveCallback
+                )
                 local isEffectiveWl = isWl or (App.State.settings.noAimbotOnFriends == true and isFriendPlr)
                 App.Services.TweenService:Create(els.BtnStroke, TweenInfo.new(0.25, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Transparency = isEffectiveWl and 0.2 or 1}):Play()
                 els.Btn.BackgroundColor3 = App.UI.Theme.PanelBG
@@ -7515,12 +7734,9 @@ App.UI.updateCratePlayerRow = function(playerName)
                     App.UI.updateCratePlayerRow(playerName)
                 end)
             end)
-            if plr then
-                if App.State.execState.isFriend(plr, function(isF)
-                    if isF and row.FriendLbl and row.FriendLbl.Parent then row.FriendLbl.Visible = true end
-                end) then
-                    row.FriendLbl.Visible = true
-                end
+            row.FriendResolveCallback = function(isF)
+                row.IsFriend = (isF == true)
+                if App.UI.updateCratePlayerRow then App.UI.updateCratePlayerRow(playerName) end
             end
         end
 
@@ -7537,13 +7753,9 @@ App.UI.updateCratePlayerRow = function(playerName)
                 els.TeamLbl.Text = "[No Team]"
                 els.TeamLbl.TextColor3 = App.UI.Theme.TextSub
             end
-            if isOnline then
-                els.StatusLbl.Text = "On server"
-                els.StatusLbl.TextColor3 = Color3.fromRGB(80, 160, 80)
-            else
-                els.StatusLbl.Text = "Offline"
-                els.StatusLbl.TextColor3 = Color3.fromRGB(160, 80, 80)
-            end
+            App.UI.Factories.updatePlayerRowFriendStatus(
+                els, isOnline, plr, els.FriendResolveCallback
+            )
             App.Services.TweenService:Create(els.BtnStroke, TweenInfo.new(0.25, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Transparency = isWl and 0.2 or 1}):Play()
             els.Btn.BackgroundColor3 = App.UI.Theme.PanelBG
             els.Btn.BackgroundTransparency = 0
@@ -9218,31 +9430,37 @@ do
         local activeAccentTweens = setmetatable({}, {__mode = "k"})
         local accentTweenInfo = TweenInfo.new(0.28, Enum.EasingStyle.Sine, Enum.EasingDirection.Out)
 
+        local function tweenExactProp(obj, prop, targetValue)
+            local propTweens = activeAccentTweens[obj]
+            local runningTw = propTweens and propTweens[prop]
+            if runningTw then
+                pcall(function() runningTw:Cancel() end)
+                propTweens[prop] = nil
+            end
+            if App.State.isApplyingConfig then
+                obj[prop] = targetValue
+                return
+            end
+            if not propTweens then
+                propTweens = {}
+                activeAccentTweens[obj] = propTweens
+            end
+            local tw = App.Services.TweenService:Create(obj, accentTweenInfo, {[prop] = targetValue})
+            propTweens[prop] = tw
+            tw.Completed:Connect(function(state)
+                if state == Enum.PlaybackState.Completed and propTweens[prop] == tw then
+                    propTweens[prop] = nil
+                end
+            end)
+            tw:Play()
+        end
+
         local function tweenAccentProp(obj, prop, newAccent, oldAccent)
             local propTweens = activeAccentTweens[obj]
             local runningTw = propTweens and propTweens[prop]
             local isMidTween = runningTw and runningTw.PlaybackState == Enum.PlaybackState.Playing
             if isMidTween or colorsMatch(obj[prop], oldAccent) then
-                if runningTw then
-                    pcall(function() runningTw:Cancel() end)
-                    if propTweens then propTweens[prop] = nil end
-                end
-                if App.State.isApplyingConfig then
-                    obj[prop] = newAccent
-                    return
-                end
-                if not propTweens then
-                    propTweens = {}
-                    activeAccentTweens[obj] = propTweens
-                end
-                local tw = App.Services.TweenService:Create(obj, accentTweenInfo, {[prop] = newAccent})
-                propTweens[prop] = tw
-                tw.Completed:Connect(function(state)
-                    if state == Enum.PlaybackState.Completed and propTweens[prop] == tw then
-                        propTweens[prop] = nil
-                    end
-                end)
-                tw:Play()
+                tweenExactProp(obj, prop, newAccent)
             end
         end
 
@@ -9267,8 +9485,18 @@ do
                         for _, obj in ipairs(root:GetDescendants()) do
                             if not obj:GetAttribute("IgnoreAccentSwap") then
                                 local accentKey = obj:GetAttribute("AccentSettingKey")
-                                if accentKey and App.State.settings[accentKey] == true and obj:IsA("GuiObject") then
-                                    App.Services.TweenService:Create(obj, accentTweenInfo, {BackgroundColor3 = newAccent}):Play()
+                                if accentKey and obj:IsA("GuiObject") then
+                                    -- Explicitly reconcile both ON and OFF toggle states. Previously
+                                    -- inactive buttons fell through to the generic accent recolorer,
+                                    -- which could leave a stale accent background after Auto Predict
+                                    -- disabled the regular Predict toggle.
+                                    local isEnabled = App.State.settings[accentKey] == true
+                                    local targetBackground = isEnabled and newAccent or App.UI.Theme.OffColor
+                                    tweenExactProp(obj, "BackgroundColor3", targetBackground)
+                                    if obj:IsA("TextButton") then
+                                        local targetText = isEnabled and Color3.fromRGB(0, 0, 0) or App.UI.Theme.TextSub
+                                        tweenExactProp(obj, "TextColor3", targetText)
+                                    end
                                 elseif obj:IsA("UIStroke") then
                                     tweenAccentProp(obj, "Color", newAccent, oldAccent)
                                 elseif obj:IsA("TextLabel") or obj:IsA("TextButton") or obj:IsA("TextBox") then
@@ -9496,19 +9724,22 @@ do
     App.UI.Factories.createSlider("FOV Size", g, 20, 350, App.State.settings.fov, 5, "fov")
     App.UI.Factories.createSlider("Smoothness", g, 0, 100, App.State.settings.smoothness, 1, "smoothness")
     App.UI.Factories.createToggle("Predict", g, "predict", function(state)
-        if state and App.State.settings.autoPredict then
+        if state then
             App.State.settings.autoPredict = false
+            -- Reapply the OFF visual even when the setting was already false;
+            -- this also repairs any stale accent background left by a prior UI update.
             if App.State.uiUpdaters.autoPredict then App.State.uiUpdaters.autoPredict(false) end
         end
     end)
     App.UI.Factories.createSlider("Predict Strength", g, 1, 100, App.State.settings.predictStrength, 1, "predictStrength")
     App.UI.Factories.createToggle("Auto Predict", g, "autoPredict", function(state)
-        if state and App.State.settings.predict then
+        if state then
             App.State.settings.predict = false
+            -- Always synchronize Predict's visuals when Auto Predict becomes active.
             if App.State.uiUpdaters.predict then App.State.uiUpdaters.predict(false) end
         end
     end)
-    App.UI.Factories.createSlider("Auto Predict Calibration", g, 2750, 3250, App.State.settings.autoPredictCalibration or 2750, 1, "autoPredictCalibration")
+    App.UI.Factories.createSlider("Auto Predict Calibration", g, 2750, 3250, App.State.settings.autoPredictCalibration or 3100, 1, "autoPredictCalibration")
 
     g = App.UI.Factories.createGroup(App.UI.Pages.PlayerRight)
     App.UI.Factories.createToggle("Noclip", g, "noclip")
@@ -10252,12 +10483,26 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
     local fovAnimEnd = 0
     local fovAnimStart = 0
     local fovAnimFrom = nil
+    local fovAnimVelocity = 0
+    local fovAnimLastUpdate = 0
+    local fovAnimOmega = 11
     local function beginFovAnimation(fromFov, duration)
         local from = tonumber(fromFov)
         if not from then return end
+        local now = os.clock()
+        local animDuration = math.clamp(tonumber(duration) or 0.4, 0.12, 1.0)
         fovAnimFrom = math.clamp(from, 5, 120)
-        fovAnimStart = os.clock()
-        fovAnimEnd = fovAnimStart + (tonumber(duration) or 0.4)
+        fovAnimVelocity = 0
+        fovAnimLastUpdate = now
+        fovAnimOmega = 4.6 / animDuration
+        fovAnimStart = now
+        fovAnimEnd = now + animDuration
+    end
+    -- Slider updates retarget the running animation without resetting its velocity.
+    local function ensureFovAnimation(fromFov, duration)
+        if fovAnimFrom == nil then
+            beginFovAnimation(fromFov, duration)
+        end
     end
     App.UI.Factories.createToggle("Custom FOV", FovGroup, "customFovToggle", function(state)
         if state then
@@ -10272,7 +10517,7 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
     App.UI.Factories.createSlider("FOV Value", FovGroup, 5, 120, App.State.settings.customFovValue, 1, "customFovValue", function(val)
         if App.State.settings.customFovToggle then
             local cam = workspace.CurrentCamera
-            if cam then beginFovAnimation(cam.FieldOfView, 0.3) end
+            if cam then ensureFovAnimation(cam.FieldOfView, 0.3) end
         end
     end)
     App.UI.Factories.createToggle("Disable Gun Zoom", FovGroup, "disableGunZoom")
@@ -10543,6 +10788,7 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
             if settingFovInternally then return end
             lastGameNativeFov = cam.FieldOfView
             if not App.State.isScriptActive or not App.State.settings.customFovToggle then return end
+            if fovAnimFrom ~= nil then return end
             if wasNativeFovControl or bomberSightActive then return end
             local target = lastScriptFov or math.clamp(tonumber(App.State.settings.customFovValue) or 70, 5, 120)
             local cur = cam.FieldOfView
@@ -11044,17 +11290,40 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
 
             wasNativeFovControl = false
 
-            local shouldAnimate = not inSeatTransition and fovAnimFrom ~= nil and now < fovAnimEnd
+            local shouldAnimate = not inSeatTransition and fovAnimFrom ~= nil
             if shouldAnimate then
-                local duration = math.max(fovAnimEnd - fovAnimStart, 0.01)
-                local progress = math.clamp((now - fovAnimStart) / duration, 0, 1)
-                local eased = progress * progress * (3 - 2 * progress)
-                local nextFov = fovAnimFrom + (targetFov - fovAnimFrom) * eased
+                -- Critically damped spring: targetFov may change every frame while the
+                -- slider is moving, but current velocity is preserved for a continuous transition.
+                local dt = math.clamp(now - (fovAnimLastUpdate > 0 and fovAnimLastUpdate or now), 0, 0.05)
+                fovAnimLastUpdate = now
+                local currentFov = cam.FieldOfView
+                local omega = fovAnimOmega
+                local offset = currentFov - targetFov
+                local springTerm = fovAnimVelocity + omega * offset
+                local decay = math.exp(-omega * dt)
+                local nextOffset = (offset + springTerm * dt) * decay
+                local nextVelocity = (fovAnimVelocity - omega * springTerm * dt) * decay
+                local nextFov = targetFov + nextOffset
+                fovAnimVelocity = nextVelocity
+
+                if math.abs(nextFov - targetFov) <= 0.06 and math.abs(nextVelocity) <= 0.15 then
+                    nextFov = targetFov
+                    fovAnimFrom = nil
+                    fovAnimStart = 0
+                    fovAnimEnd = 0
+                    fovAnimVelocity = 0
+                    fovAnimLastUpdate = 0
+                end
+
                 setCameraFovSafe(cam, nextFov)
                 lastScriptFov = nextFov
                 fovDbg("animate", cam, nextFov, seatPart)
             else
                 fovAnimFrom = nil
+                fovAnimStart = 0
+                fovAnimEnd = 0
+                fovAnimVelocity = 0
+                fovAnimLastUpdate = 0
                 setCameraFovSafe(cam, targetFov)
                 lastScriptFov = targetFov
                 fovDbg("apply_custom", cam, targetFov, seatPart)
@@ -11105,7 +11374,7 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
                 return
             end
         end
-        if fovAnimFrom ~= nil and now < fovAnimEnd then return end
+        if fovAnimFrom ~= nil then return end
         local target = math.clamp(tonumber(App.State.settings.customFovValue) or 70, 5, 120)
         local cur = cam.FieldOfView
         if cur >= 68.5 and math.abs(cur - target) > 0.25 then
@@ -11121,31 +11390,52 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
     App.UI.Factories.createSlider("Hitbox Size", g, 2, 50, App.State.settings.hitboxSize, 1, "hitboxSize")
     App.UI.Factories.createToggle("No Flash", g, "noFlash")
     if App.State.isWarTycoon then
-        local function tpToBaseFunc()
+        local function performTpToBase()
             local hrp = App.State.LocalPlayer.Character and App.State.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-            if not hrp then return false end
             local spawnCF = App.State.getBaseSpawnCFrame and App.State.getBaseSpawnCFrame()
-            if spawnCF then
-                hrp.CFrame = spawnCF
-                hrp.AssemblyLinearVelocity = Vector3.zero
-                return true
-            elseif App.UI.sendBindNotification then
-                App.UI.sendBindNotification("Spawn not found yet (respawn once to capture)")
+            if not hrp or not spawnCF then
+                if App.UI.sendBindNotification then App.UI.sendBindNotification("Spawn not found yet (respawn once to capture)") end
+                return false
             end
-            return false
+            hrp.CFrame = spawnCF
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            return true
+        end
+        local function tpToBaseFunc()
+            local spawnCF = App.State.getBaseSpawnCFrame and App.State.getBaseSpawnCFrame()
+            local hrp = App.State.LocalPlayer.Character and App.State.LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not spawnCF or not hrp then
+                if App.UI.sendBindNotification then App.UI.sendBindNotification("Spawn not found yet (respawn once to capture)") end
+                return false
+            end
+            if App.Features.isPlayerNearby(spawnCF.Position, 200, nil, true, nil) then
+                App.UI.showTeleportConfirm("There are players nearby. Are you sure?", performTpToBase)
+                return false
+            end
+            return performTpToBase()
         end
         App.State.shared.tpToBaseFunc = tpToBaseFunc
-        App.UI.Factories.createDualActionButtons("TP to Base", "TP to Capture", g, 
-            tpToBaseFunc,
-            function() 
-                if App.State.LocalPlayer.Character and App.State.LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then 
-                    local hrp = App.State.LocalPlayer.Character.HumanoidRootPart
-                    hrp.CFrame = CFrame.new(-1000, 120, -140) 
-                    hrp.Anchored = true
-                    task.delay(0.5, function() if hrp and App.State.isScriptActive then hrp.Anchored = false end end)
-                end 
+
+        local function tpToCaptureFunc()
+            local capturePosition = Vector3.new(-1000, 120, -140)
+            local function performCaptureTeleport()
+                local character = App.State.LocalPlayer.Character
+                local hrp = character and character:FindFirstChild("HumanoidRootPart")
+                if not hrp then return end
+                hrp.CFrame = CFrame.new(capturePosition)
+                hrp.Anchored = true
+                task.delay(0.5, function()
+                    if hrp and hrp.Parent and App.State.isScriptActive then hrp.Anchored = false end
+                end)
             end
-        )
+            if App.Features.isPlayerNearby(capturePosition, 200, nil, true, nil) then
+                App.UI.showTeleportConfirm("There are players nearby. Are you sure?", performCaptureTeleport)
+            else
+                performCaptureTeleport()
+            end
+        end
+
+        App.UI.Factories.createDualActionButtons("TP to Base", "TP to Capture", g, tpToBaseFunc, tpToCaptureFunc)
     end
     local TpPlContainer = Instance.new("Frame", g)
     TpPlContainer.Size = UDim2.new(1, 0, 0, 38)
@@ -11915,29 +12205,63 @@ App.UI.Factories.createInfoModal({
 App.UI.Factories.createToggle("Auto Drones", AutoFarmGroup, "autoDrones")
 
 local function collectCash()
-    if App.State.LocalPlayer.Team and string.lower(App.State.LocalPlayer.Team.Name) == "loading" then return false end
-    local char = App.State.LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    if not hrp then return false end
+    -- Button and keybind use the same callback. Ignore repeat presses while a
+    -- collection is in progress so a second call cannot save the collector
+    -- position as a new return point.
+    App.State.shared = App.State.shared or {}
+    local shared = App.State.shared
+    if shared.collectCashRunning then return false end
+    shared.collectCashRunning = true
 
-    local oldCF = hrp.CFrame
-    local cashPart = App.State.getCashGiverPart and App.State.getCashGiverPart()
+    local player = App.State.LocalPlayer
+    local originCharacter = nil
+    local originRoot = nil
+    local originCFrame = nil
+    local collected = false
 
-    if cashPart then
+    local ok, err = xpcall(function()
+        if player.Team and string.lower(player.Team.Name) == "loading" then return end
+
+        local char = player.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if not hrp then return end
+
+        local cashPart = App.State.getCashGiverPart and App.State.getCashGiverPart()
+        if not cashPart then
+            if App.UI.sendBindNotification then
+                App.UI.sendBindNotification("Cash Collector not found", "red")
+            end
+            return
+        end
+
+        -- Capture the original position exactly once, before the teleport.
+        originCharacter = char
+        originRoot = hrp
+        originCFrame = hrp.CFrame
+
         hrp.CFrame = CFrame.new(cashPart.Position + Vector3.new(0, 3, 0))
         hrp.AssemblyLinearVelocity = Vector3.zero
         task.wait(0.5)
-        if hrp and App.State.isScriptActive then
-            hrp.CFrame = oldCF
-            hrp.AssemblyLinearVelocity = Vector3.zero
-        end
-        return true
-    else
-        if App.UI.sendBindNotification then
-            App.UI.sendBindNotification("Cash Collector not found", "red")
-        end
+        collected = true
+    end, function(e)
+        return (debug and debug.traceback) and debug.traceback(tostring(e), 2) or tostring(e)
+    end)
+
+    -- Always release the lock and restore the saved position when the same
+    -- character is still present, including when the collection raised an error.
+    if originCFrame and originRoot and originRoot.Parent and player.Character == originCharacter then
+        pcall(function()
+            originRoot.CFrame = originCFrame
+            originRoot.AssemblyLinearVelocity = Vector3.zero
+        end)
+    end
+    shared.collectCashRunning = false
+
+    if not ok then
+        warn("[Collect Cash] failed: " .. tostring(err))
         return false
     end
+    return collected
 end
 
 local TycoonGroup = App.UI.Factories.createGroup(App.UI.Pages.AutoRight)
@@ -13002,7 +13326,7 @@ do
                     if tHrp then
                         if App.State.settings.autoPredict then
                             local dist = (App.State.Camera.CFrame.Position - aimPos).Magnitude
-                            local calcStrength = dist / (App.State.settings.autoPredictCalibration or 2750)
+                            local calcStrength = dist / (App.State.settings.autoPredictCalibration or 3100)
                             aimPos = aimPos + (tHrp.AssemblyLinearVelocity * calcStrength)
                         elseif App.State.settings.predict then
                             aimPos = aimPos + (tHrp.AssemblyLinearVelocity * (App.State.settings.predictStrength / 100))
@@ -13101,6 +13425,7 @@ if App.State.isWarTycoon then
 end
 
 modScope:trackConn(App.Services.UserInputService.JumpRequest:Connect(function()
+    if App.State.farm and App.State.farm.atTarget == true then return end
     if App.State.settings.infiniteJump and App.State.LocalPlayer.Character and App.State.LocalPlayer.Character:FindFirstChild("Humanoid") then
         App.State.LocalPlayer.Character.Humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
     end
@@ -13454,12 +13779,108 @@ App.Features.restoreWalkSpeed = function()
     if saved and saved.hum and saved.hum.Parent then saved.hum.WalkSpeed = saved.value end
 end
 
+-- Auto farming uses a movement lock instead of Anchored. This keeps the character
+-- physically interactive so ProximityPrompts and pickup welds can still work.
+local function removeAutoFarmNoclipHold(hrp)
+    if not hrp or not hrp.Parent then return end
+    for _, objectName in ipairs({ "AutoFarmLockForce", "AutoFarmLockAttachment" }) do
+        local object = hrp:FindFirstChild(objectName)
+        if object then pcall(function() object:Destroy() end) end
+    end
+end
+
+local function releaseAutoFarmMovementLock()
+    local saved = App.State.autoFarmMovementLock
+    App.State.autoFarmMovementLock = nil
+    if not saved then return end
+    removeAutoFarmNoclipHold(saved.hrp)
+    if not saved.hum or not saved.hum.Parent then return end
+    pcall(function()
+        saved.hum.WalkSpeed = saved.walkSpeed
+        saved.hum.JumpPower = saved.jumpPower
+        saved.hum.JumpHeight = saved.jumpHeight
+        saved.hum.AutoRotate = saved.autoRotate
+        saved.hum.Jump = false
+    end)
+end
+
+local function enforceAutoFarmMovementLock()
+    local farmState = App.State.farm
+    local locked = App.State.isScriptActive and farmState ~= nil and farmState.atTarget == true
+    local lp = App.State.LocalPlayer
+    local char = lp and lp.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local saved = App.State.autoFarmMovementLock
+
+    if saved and saved.hum ~= hum then
+        releaseAutoFarmMovementLock()
+        saved = nil
+    end
+
+    if locked and hum and hum.Health > 0 and hrp and hrp.Parent then
+        if not saved then
+            saved = {
+                hum = hum,
+                hrp = hrp,
+                walkSpeed = hum.WalkSpeed,
+                jumpPower = hum.JumpPower,
+                jumpHeight = hum.JumpHeight,
+                autoRotate = hum.AutoRotate,
+            }
+            App.State.autoFarmMovementLock = saved
+        end
+        if saved.hrp ~= hrp then
+            removeAutoFarmNoclipHold(saved.hrp)
+            saved.hrp = hrp
+        end
+        pcall(function()
+            hum.WalkSpeed = 0
+            hum.JumpPower = 0
+            hum.JumpHeight = 0
+            hum.AutoRotate = false
+            hum.Jump = false
+            hum:Move(Vector3.zero, false)
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+
+            -- Noclip removes floor collisions, so counter gravity while the Auto lock is active.
+            if App.State.settings.noclip then
+                local attachment = hrp:FindFirstChild("AutoFarmLockAttachment")
+                if not attachment then
+                    attachment = Instance.new("Attachment")
+                    attachment.Name = "AutoFarmLockAttachment"
+                    attachment.Parent = hrp
+                end
+                local holdForce = hrp:FindFirstChild("AutoFarmLockForce")
+                if not holdForce then
+                    holdForce = Instance.new("VectorForce")
+                    holdForce.Name = "AutoFarmLockForce"
+                    holdForce.Attachment0 = attachment
+                    holdForce.ApplyAtCenterOfMass = true
+                    holdForce.RelativeTo = Enum.ActuatorRelativeTo.World
+                    holdForce.Parent = hrp
+                end
+                holdForce.Force = Vector3.new(0, hrp.AssemblyMass * workspace.Gravity, 0)
+            else
+                removeAutoFarmNoclipHold(hrp)
+            end
+        end)
+    elseif saved then
+        releaseAutoFarmMovementLock()
+    end
+end
+
+modScope:addCleanup(releaseAutoFarmMovementLock)
+
 modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
     if not App.State.isScriptActive or not isCurrentGen() then return end
     if not App.State.LocalPlayer or not App.State.LocalPlayer.Character then return end
     local char = App.State.LocalPlayer.Character
     local hum = char:FindFirstChild("Humanoid")
     local hrp = char:FindFirstChild("HumanoidRootPart")
+    local autoFarmMovementLocked = App.State.farm ~= nil and App.State.farm.atTarget == true
+    enforceAutoFarmMovementLock()
 
     if App.State.execState.noclipChar ~= char then
         App.State.execState.noclipChar = char
@@ -13522,7 +13943,7 @@ modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
     local doingFly = App.State.settings.fly and not isSeated
 
         if hrp and hrp:IsA("BasePart") then
-            if doingFly then
+            if doingFly and not autoFarmMovementLocked then
                 if not App.State.wasFlying then
                     local animScript = char:FindFirstChild("Animate")
                     App.State.flySaved = { char = char, platformStand = hum and hum.PlatformStand or false, animateDisabled = animScript and animScript.Disabled or false }
@@ -13569,7 +13990,11 @@ modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
                 end
 
                 local cam = App.State.Camera or workspace.CurrentCamera
-                if not cam then return end
+                if not cam then
+                    if autoFarmMovementLocked and App.State.wasFlying then App.Features.restoreFly() end
+                    enforceAutoFarmMovementLock()
+                    return
+                end
 
                 local ao = hrp:FindFirstChild("FlyAO")
                 if not ao then
@@ -13632,6 +14057,7 @@ modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
                 App.Features.restoreFly()
             end
     end
+    enforceAutoFarmMovementLock()
 end))
 
 
@@ -13663,6 +14089,7 @@ do
                 hum.WalkSpeed = App.State.settings.walkspeedValue
             end
         end
+        enforceAutoFarmMovementLock()
 
         if App.State.settings.freeCam then
             local fcChar = App.State.LocalPlayer and App.State.LocalPlayer.Character
@@ -15596,6 +16023,7 @@ App.Modules.run("features/autofarm", function(modScope)
     App.State.farm = App.State.farm or {
         origin = nil,
         originSetBy = nil,
+        atTarget = false,
         modes = {},
     }
     App.Features.Farm = App.Features.Farm or {}
@@ -15628,6 +16056,8 @@ App.Modules.run("features/autofarm", function(modScope)
                 ignored = setmetatable({}, {__mode = "k"}),
                 fails = setmetatable({}, {__mode = "k"}),
                 lastTarget = nil,
+                droneTurnInToken = 0,
+                droneTurnInPending = false,
                 closedNotified = setmetatable({}, {__mode = "k"}),
             }
             App.State.farm.modes[name] = m
@@ -15646,13 +16076,34 @@ App.Modules.run("features/autofarm", function(modScope)
         return false
     end
 
+    local waitForOnFootBeforeAutoTeleport = nil
+
     local function captureOriginOnce(modeName, hrp)
-        if App.State.farm.origin == nil and hrp and hrp.Parent then
+        if hrp and hrp.Parent and (App.State.farm.origin == nil or App.State.farm.atTarget ~= true) then
             App.State.farm.origin = hrp.CFrame
             App.State.farm.originSetBy = modeName
-            farmLog("origin captured by %s at (%.1f, %.1f, %.1f)", tostring(modeName), hrp.Position.X, hrp.Position.Y, hrp.Position.Z)
+            farmLog("origin refreshed by %s at (%.1f, %.1f, %.1f)", tostring(modeName), hrp.Position.X, hrp.Position.Y, hrp.Position.Z)
+        end
+        if hrp and hrp.Parent then
+            App.State.farm.atTarget = true
         end
     end
+
+    -- While Auto is only searching, continuously refresh the return point.
+    -- Freeze it as soon as an Auto mode owns a target or a carried collectible.
+    local originTrackerConn = App.Services.RunService.Heartbeat:Connect(function()
+        if not App.State.isScriptActive or not isCurrentGen() then return end
+        local farmState = App.State.farm
+        if not farmState or farmState.origin == nil or farmState.atTarget == true then return end
+        if App.State.autofarmOwner ~= nil or App.State.activeCollectibleOwner ~= nil or App.State.isFinishingCollectible then return end
+        local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        if hrp and hum and hum.Health > 0 then
+            farmState.origin = hrp.CFrame
+        end
+    end)
+    modScope:trackConn(originTrackerConn)
 
     local function returnToOriginIfLast(reason)
         if anyAutoModeEnabled() then
@@ -15661,28 +16112,50 @@ App.Modules.run("features/autofarm", function(modScope)
         end
         local orig = App.State.farm.origin
         if orig == nil then return false end
-        App.State.farm.origin = nil
-        App.State.farm.originSetBy = nil
         local lp = App.State.LocalPlayer
         local char = lp and lp.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if hrp and hum and hum.Health > 0 then
+            if waitForOnFootBeforeAutoTeleport and not waitForOnFootBeforeAutoTeleport(
+                "autofarm", nil, "your saved position", function() return App.State.farm.origin == orig end, true
+            ) then
+                return false
+            end
+            if anyAutoModeEnabled() or App.State.farm.origin ~= orig then return false end
+            App.State.farm.origin = nil
+            App.State.farm.originSetBy = nil
             hrp.CFrame = orig
             hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            App.State.farm.atTarget = false
             farmLog("origin returned (%s)", tostring(reason))
             return true
         else
+            App.State.farm.origin = nil
+            App.State.farm.originSetBy = nil
             farmLog("origin cleared without tp (%s): character dead/missing", tostring(reason))
             return false
         end
     end
 
-    local function tpToSafeOriginOrBase(hrp)
-        if not hrp or not hrp.Parent then return end
+    local function tpToSafeOriginOrBase(hrp, modeKey)
+        if not hrp or not hrp.Parent then return false end
         local dest = App.State.farm.origin or App.State.baseSpawnCFrame or CFrame.new(-1000, 120, -140)
+        if modeKey and waitForOnFootBeforeAutoTeleport and not waitForOnFootBeforeAutoTeleport(
+            modeKey, nil, "your saved position", function() return dest ~= nil end
+        ) then
+            return false
+        end
+        if not hrp.Parent then return false end
         hrp.CFrame = dest
         hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        App.State.farm.atTarget = false
+        if modeKey then
+            getModeState(modeKey).hasMoved = false
+        end
+        return true
     end
 
     local function releaseFarmKeys()
@@ -15705,49 +16178,49 @@ App.Modules.run("features/autofarm", function(modScope)
 
 if App.State.isWarTycoon then
 local function isPlayerNearby(pos, maxDist, ignorePlayer, checkLOS, targetModel)
-    local localChar = App.State.LocalPlayer and App.State.LocalPlayer.Character
-    local destPos = pos + Vector3.new(0, 3, 0)
-    for _, p in ipairs(App.Services.Players:GetPlayers()) do
-        if p ~= ignorePlayer and p ~= App.State.LocalPlayer and p.Character then
-            local otherHRP = p.Character:FindFirstChild("HumanoidRootPart")
-            local otherHum = p.Character:FindFirstChild("Humanoid")
-            if otherHRP and otherHum and otherHum.Health > 0 then
-                local dist = (otherHRP.Position - pos).Magnitude
-                if dist <= maxDist then
-                    return true
-                end
-                local seat = otherHum.SeatPart
-                local inVehicle = (seat ~= nil) or otherHum.Sit
-                local maxLosDist = inVehicle and 750 or 1200
-                if checkLOS and dist < maxLosDist then
-                    local eyePart = p.Character:FindFirstChild("Head") or otherHRP
-                    local eyePos = eyePart.Position
-                    local dir = destPos - eyePos
-                    local rp = App.State.execState._threatRayParams
-                    if not rp then
-                        rp = RaycastParams.new()
-                        rp.FilterType = Enum.RaycastFilterType.Exclude
-                        rp.IgnoreWater = true
-                        App.State.execState._threatRayParams = rp
-                    end
-                    local ignoreList = { p.Character }
-                    if seat then
-                        local vehModel = seat:FindFirstAncestorOfClass("Model")
-                        table.insert(ignoreList, vehModel or seat)
-                    end
-                    if localChar then table.insert(ignoreList, localChar) end
-                    if targetModel then table.insert(ignoreList, targetModel) end
-                    rp.FilterDescendantsInstances = ignoreList
-                    rp.IgnoreWater = true
-                    local hit = workspace:Raycast(eyePos, dir, rp)
-                    if not hit then
-                        return true
-                    end
-                end
-            end
-        end
+    return App.Features.isPlayerNearby(pos, maxDist, ignorePlayer, checkLOS, targetModel)
+end
+
+local function isLocalPlayerInVehicle()
+    local character = App.State.LocalPlayer and App.State.LocalPlayer.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    return humanoid ~= nil and (humanoid.SeatPart ~= nil or humanoid.Sit == true)
+end
+
+waitForOnFootBeforeAutoTeleport = function(modeKey, target, targetLabel, targetStillExists, allowInactive)
+    local function modeIsActive()
+        return allowInactive == true or (App.State.settings and App.State.settings[modeKey] == true)
     end
-    return false
+    local function targetExists()
+        if type(targetStillExists) == "function" then
+            local ok, result = pcall(targetStillExists)
+            return ok and result == true
+        end
+        if typeof(target) == "Instance" then
+            return target.Parent ~= nil and target:IsDescendantOf(workspace)
+        end
+        return target ~= nil
+    end
+
+    local notice = nil
+    while App.State.isScriptActive and isCurrentGen() and modeIsActive()
+        and isLocalPlayerInVehicle() and targetExists() do
+        if not notice and App.UI.sendBindNotification then
+            notice = App.UI.sendBindNotification(
+                "Exit your vehicle to teleport to " .. tostring(targetLabel or "the target"),
+                nil, nil, { persistent = true }
+            )
+        end
+        if modeKey and App.Features.Arbiter and App.Features.Arbiter.renew then
+            pcall(App.Features.Arbiter.renew, modeKey)
+        end
+        task.wait(0.1)
+    end
+    if notice and type(notice.Close) == "function" then
+        pcall(notice.Close)
+    end
+    return App.State.isScriptActive and isCurrentGen() and modeIsActive()
+        and targetExists() and not isLocalPlayerInVehicle()
 end
 
 local lastCarryingState = nil
@@ -16016,12 +16489,12 @@ local function showTurnInCountdown(settingKey, labelWord, getCarryUntil)
             if App.State.settings[settingKey] then
                 lbl.Text = string.format("Turning in %s in %ds", labelWord, math.ceil(remaining))
             else
-                lbl.Text = string.format("You can turn in %s in %ds", labelWord, math.ceil(remaining))
+                lbl.Text = string.format("Turning in %s in %ds", labelWord, math.ceil(remaining))
             end
             task.wait(0.2)
         end
         if finished and App.State.isScriptActive and isCurrentGen() and card.Parent then
-            lbl.Text = string.format("You can turn in %s now", labelWord)
+            lbl.Text = string.format("Turning in %s now", labelWord)
             task.wait(2)
         end
         closeCard()
@@ -16192,7 +16665,9 @@ local function finishCarriedCollectible(ownerKey)
         pcall(function()
             if ownerKey == "autoOil" then
                 local spawnCF = App.State.baseSpawnCFrame
-                if spawnCF then
+                if spawnCF and waitForOnFootBeforeAutoTeleport("autoOil", nil, "your spawn", function()
+                    return App.State.baseSpawnCFrame ~= nil
+                end, true) then
                     hrp.CFrame = spawnCF
                     hrp.AssemblyLinearVelocity = Vector3.zero
                     hrp.AssemblyAngularVelocity = Vector3.zero
@@ -16211,7 +16686,9 @@ local function finishCarriedCollectible(ownerKey)
                 end
             else
                 local targetCFrame = getTurnInCFrame()
-                if targetCFrame then
+                if targetCFrame and waitForOnFootBeforeAutoTeleport(ownerKey, nil, "the collection point", function()
+                    return getTurnInCFrame() ~= nil
+                end, true) then
                     hrp.CFrame = targetCFrame
                     hrp.AssemblyLinearVelocity = Vector3.zero
                     local waitArrive = os.clock()
@@ -16238,6 +16715,7 @@ end
 
 function Farm.stopMode(name, reason)
     local m = getModeState(name)
+    local modeHadTarget = (m.hasMoved == true)
     farmLog("stopMode(%s, reason=%s, wasActive=%s)", tostring(name), tostring(reason), tostring(m.wasActive))
     setFarmNoFall(name, false)
     releaseFarmKeys()
@@ -16268,7 +16746,12 @@ function Farm.stopMode(name, reason)
     end
 
     if name == "autoDrones" and m.wasActive and not isDeathOrUnload then
-        if App.State.isScriptActive and isCurrentGen() and m.carryUntil > os.clock() then
+        -- Показываем карточку только после выключения Auto Drones.
+        -- Таймер carryUntil уже запущен в момент успешного подбора дрона.
+        if m.droneTurnInPending then
+            m.droneTurnInToken = (tonumber(m.droneTurnInToken) or 0) + 1
+        end
+        if App.State.isScriptActive and isCurrentGen() and m.droneTurnInPending then
             if Farm.showDroneCountdown then Farm.showDroneCountdown() end
         end
     end
@@ -16288,6 +16771,12 @@ function Farm.stopMode(name, reason)
     end
 
     if not isDeathOrUnload then
+        if modeHadTarget and App.State.farm and App.State.farm.atTarget == true then
+            local lp = App.State.LocalPlayer
+            local char = lp and lp.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hrp then tpToSafeOriginOrBase(hrp, nil) end
+        end
         returnToOriginIfLast(tostring(name) .. ":" .. tostring(reason))
     end
 end
@@ -16311,6 +16800,10 @@ end
 function Farm.onToggleChanged(key, state)
     if not MODE_TO_WORKER[key] then return end
     if state == true then
+        if key == "autoDrones" then
+            local m = getModeState("autoDrones")
+            m.droneTurnInToken = (tonumber(m.droneTurnInToken) or 0) + 1
+        end
         Farm.ensureWorker(key)
     elseif state == false then
         Farm.stopMode(key, "toggle_off")
@@ -16336,8 +16829,11 @@ do
             m.carryUntil = 0
             m.hasMoved = false
             m.lastTarget = nil
+            m.droneTurnInPending = false
+            m.droneTurnInToken = (tonumber(m.droneTurnInToken) or 0) + 1
             setFarmNoFall(k, false)
         end
+        App.State.farm.atTarget = false
     end
     local function bindFarmChar(char)
         if humDiedConn then pcall(function() humDiedConn:Disconnect() end); humDiedConn = nil end
@@ -16359,35 +16855,18 @@ do
     end
 end
 
-    local function getPromptTargetPos(prompt, fallbackPos)
-        if prompt and prompt.Parent then
-            local p = prompt.Parent
-            if p:IsA("BasePart") then return p.Position end
-            if p:IsA("Attachment") then return p.WorldPosition end
-            local bp = p:IsA("Model") and (p.PrimaryPart or p:FindFirstChildWhichIsA("BasePart", true))
-            if bp then return bp.Position end
-        end
-        return fallbackPos
-    end
-
+    -- Every caller places the character at the target before invoking this helper.
+    -- Keep that position stable while the prompt is being held: writing HRP.CFrame
+    -- repeatedly during the pickup loop caused visible repeated teleports.
     local function triggerAutofarmPrompt(hrp, prompt, fallbackPos, isEnabledFn, isDoneFn, interruptFn, renewFn)
         if not hrp or not hrp.Parent then return false, false end
-        local anchorPos = getPromptTargetPos(prompt, fallbackPos)
-        if anchorPos then
-            hrp.CFrame = CFrame.new(anchorPos + Vector3.new(0, 2.5, 0))
-            hrp.AssemblyLinearVelocity = Vector3.zero
-        end
         farmLog("triggerAutofarmPrompt start (prompt=%s)", tostring(prompt and prompt:GetFullName() or "nil"))
+
         local settleStart = os.clock()
         while (os.clock() - settleStart) < 0.22 and App.State.isScriptActive and isCurrentGen() and isEnabledFn() do
             if renewFn then renewFn() end
             if isDoneFn() then farmLog("triggerAutofarmPrompt done during settle"); return true, false end
             if interruptFn and interruptFn() then farmLog("triggerAutofarmPrompt interrupted during settle"); return false, true end
-            anchorPos = getPromptTargetPos(prompt, fallbackPos)
-            if anchorPos and hrp.Parent then
-                hrp.CFrame = CFrame.new(anchorPos + Vector3.new(0, 2.5, 0))
-                hrp.AssemblyLinearVelocity = Vector3.zero
-            end
             task.wait(0.05)
         end
         if isDoneFn() then return true, false end
@@ -16404,10 +16883,6 @@ end
                 if renewFn then renewFn() end
                 if isDoneFn() then farmLog("triggerAutofarmPrompt done via fireproximityprompt"); return true, false end
                 if interruptFn and interruptFn() then farmLog("triggerAutofarmPrompt interrupted after fireproximityprompt"); return false, true end
-                if anchorPos and hrp.Parent then
-                    hrp.CFrame = CFrame.new(anchorPos + Vector3.new(0, 2.5, 0))
-                    hrp.AssemblyLinearVelocity = Vector3.zero
-                end
                 task.wait(0.05)
             end
             if isDoneFn() then return true, false end
@@ -16429,11 +16904,6 @@ end
             if renewFn then renewFn() end
             if isDoneFn() then break end
             if interruptFn and interruptFn() then interrupted = true; break end
-            anchorPos = getPromptTargetPos(prompt, fallbackPos)
-            if anchorPos and hrp.Parent then
-                hrp.CFrame = CFrame.new(anchorPos + Vector3.new(0, 2.5, 0))
-                hrp.AssemblyLinearVelocity = Vector3.zero
-            end
             local elapsed = os.clock() - holdStart
             if type(fireproximityprompt) == "function" and ((retryCount == 0 and elapsed >= 0.7) or (retryCount == 1 and elapsed >= 1.6)) then
                 retryCount = retryCount + 1
@@ -16542,14 +17012,20 @@ Farm.workerFns.autoBuild = function()
                         if not App.State.settings.autoBuild or not App.State.isScriptActive or not isCurrentGen() then break end
                         Arb.renew(role)
                         if getCash() < targetBtn.price or getRebirths() < targetBtn.reqRebirths then continue end
-                        if targetBtn.model.Parent then
+                        if targetBtn.model.Parent and targetBtn.neon.Parent
+                            and waitForOnFootBeforeAutoTeleport("autoBuild", targetBtn.model, "a build button", function()
+                                return targetBtn.model:IsDescendantOf(workspace) and targetBtn.neon.Parent ~= nil
+                            end) then
                             captureOriginOnce("autoBuild", hrp)
                             m.hasMoved = true
                             hrp.CFrame = CFrame.new(targetBtn.neon.Position)
                             hrp.AssemblyLinearVelocity = Vector3.zero
                             local tWait = os.clock()
                             while (os.clock() - tWait) < 0.25 and App.State.settings.autoBuild and App.State.isScriptActive and isCurrentGen() do task.wait(0.05) end
-                            if targetBtn.model.Parent and App.State.settings.autoBuild and hrp.Parent then
+                            if targetBtn.model.Parent and targetBtn.neon.Parent and App.State.settings.autoBuild and hrp.Parent
+                                and waitForOnFootBeforeAutoTeleport("autoBuild", targetBtn.model, "a build button", function()
+                                    return targetBtn.model:IsDescendantOf(workspace) and targetBtn.neon.Parent ~= nil
+                                end) then
                                 hrp.CFrame = CFrame.new(targetBtn.neon.Position)
                                 hrp.AssemblyLinearVelocity = Vector3.zero
                                 tWait = os.clock()
@@ -16558,10 +17034,15 @@ Farm.workerFns.autoBuild = function()
                         end
                     end
                     Arb.release("buildBuy", "cycle_done")
+                    if m.hasMoved then
+                        tpToSafeOriginOrBase(hrp, "autoBuild")
+                        m.hasMoved = false
+                    end
                     Arb.done(role)
                 else
                     local cashPart = App.State.getCashGiverPart and App.State.getCashGiverPart()
-                    if cashPart and (hrp.Position - cashPart.Position).Magnitude > 8 then
+                    if cashPart and (hrp.Position - cashPart.Position).Magnitude > 8
+                        and waitForOnFootBeforeAutoTeleport("autoBuild", cashPart, "the cash collector") then
                         captureOriginOnce("autoBuild", hrp)
                         m.hasMoved = true
                         hrp.CFrame = CFrame.new(cashPart.Position + Vector3.new(0, 3, 0))
@@ -16571,6 +17052,10 @@ Farm.workerFns.autoBuild = function()
                     local tWait = os.clock()
                     while (os.clock() - tWait) < 1.0 and App.State.settings.autoBuild and App.State.isScriptActive and isCurrentGen() do
                         task.wait(0.1)
+                    end
+                    if m.hasMoved then
+                        tpToSafeOriginOrBase(hrp, "autoBuild")
+                        m.hasMoved = false
                     end
                 end
             end
@@ -16653,7 +17138,9 @@ local function runCollectibleMode(cfg)
                             end
                             if not m.dropStarted then
                                 local spawnCF = App.State.baseSpawnCFrame
-                                if spawnCF then
+                                if spawnCF and waitForOnFootBeforeAutoTeleport(key, nil, "your spawn", function()
+                                    return App.State.baseSpawnCFrame ~= nil
+                                end) then
                                     captureOriginOnce(key, hrp)
                                     hrp.CFrame = spawnCF
                                     hrp.AssemblyLinearVelocity = Vector3.zero
@@ -16661,7 +17148,7 @@ local function runCollectibleMode(cfg)
                                     m.carryUntil = os.clock() + 20
                                     m.dropStarted = true
                                     showTurnInCountdown(key, cfg.labelWord, function() return m.carryUntil end)
-                                else
+                                elseif not spawnCF then
                                     m.dropAttempted = true
                                     App.Features.Arbiter.release(key, "oil_spawn_missing")
                                     if App.UI.sendBindNotification then
@@ -16694,6 +17181,11 @@ local function runCollectibleMode(cfg)
                             App.Features.Arbiter.take(key)
                         end
                         local turnInCF = getTurnInCFrame()
+                        if turnInCF and not waitForOnFootBeforeAutoTeleport(key, nil, "the collection point", function()
+                            return getTurnInCFrame() ~= nil
+                        end) then
+                            turnInCF = nil
+                        end
                         if turnInCF then
                             if m.pickedFromOutside then
                                 local nearCF = turnInCF * CFrame.new(10, 0, 0)
@@ -16744,7 +17236,10 @@ local function runCollectibleMode(cfg)
                     if targetObj then
                         m.pickedFromOutside = targetOutside
                         local part = cfg.getPart(targetObj)
-                        if part and isPartStationary(part, function() return App.State.settings[key] == true end) and App.State.settings[key] then
+                        if part and isPartStationary(part, function() return App.State.settings[key] == true end) and App.State.settings[key]
+                            and waitForOnFootBeforeAutoTeleport(key, targetObj, cfg.labelWord == "oil" and "an oil barrel" or "a crate", function()
+                                return targetObj:IsDescendantOf(workspace) and part.Parent ~= nil
+                            end) then
                             App.Features.Arbiter.take(key)
                             captureOriginOnce(key, hrp)
                             m.hasMoved = true
@@ -16754,7 +17249,7 @@ local function runCollectibleMode(cfg)
 
                             if isPlayerNearby(part.Position, 200, App.State.LocalPlayer, true, targetObj) then
                                 if App.UI.sendBindNotification then App.UI.sendBindNotification(cfg.skipMsg) end
-                                tpToSafeOriginOrBase(hrp)
+                                tpToSafeOriginOrBase(hrp, key)
                                 App.Features.Arbiter.release(key, "nearby_player_skip")
                             elseif App.State.settings[key] and isCurrentGen() then
                                 local prompt = targetObj:FindFirstChildWhichIsA("ProximityPrompt", true)
@@ -16773,7 +17268,7 @@ local function runCollectibleMode(cfg)
                                 )
                                 if interrupted then
                                     if App.UI.sendBindNotification then App.UI.sendBindNotification(cfg.skipMsg) end
-                                    tpToSafeOriginOrBase(hrp)
+                                    tpToSafeOriginOrBase(hrp, key)
                                     App.Features.Arbiter.release(key, "interrupted_nearby")
                                 else
                                     pickedUp = pickedUp or isCarryingCollectible(char) or (not targetObj.Parent) or (prompt and (not prompt.Parent or not prompt.Enabled))
@@ -16787,14 +17282,16 @@ local function runCollectibleMode(cfg)
                                         if App.State.settings[key] and isCurrentGen() then
                                             if cfg.dropAtSpawn then
                                                 local spawnCF = App.State.baseSpawnCFrame
-                                                if spawnCF then
+                                                if spawnCF and waitForOnFootBeforeAutoTeleport(key, nil, "your spawn", function()
+                                                    return App.State.baseSpawnCFrame ~= nil
+                                                end) then
                                                     hrp.CFrame = spawnCF
                                                     hrp.AssemblyLinearVelocity = Vector3.zero
                                                     hrp.AssemblyAngularVelocity = Vector3.zero
                                                     m.carryUntil = os.clock() + 20
                                                     m.dropStarted = true
                                                     showTurnInCountdown(key, cfg.labelWord, function() return m.carryUntil end)
-                                                else
+                                                elseif not spawnCF then
                                                     m.dropAttempted = true
                                                     App.State.activeCollectibleOwner = nil
                                                     App.Features.Arbiter.release(key, "oil_spawn_missing")
@@ -16804,7 +17301,9 @@ local function runCollectibleMode(cfg)
                                                 end
                                             else
                                                 local destCF = getTurnInCFrame()
-                                                if destCF then
+                                                if destCF and waitForOnFootBeforeAutoTeleport(key, nil, "the collection point", function()
+                                                    return getTurnInCFrame() ~= nil
+                                                end) then
                                                     if cfg.tweenTurnIn and m.pickedFromOutside then
                                                     -- 1) tween down/up to the turn-in height, 2) tween-fly to the turn-in at constant speed (then wait out the 20s carry timer if still early)
                                                     local nearPos = (destCF * CFrame.new(10, 0, 0)).Position
@@ -16830,7 +17329,7 @@ local function runCollectibleMode(cfg)
                                             end
                                         end
                                     else
-                                        tpToSafeOriginOrBase(hrp)
+                                        tpToSafeOriginOrBase(hrp, key)
                                         App.Features.Arbiter.release(key, "pickup_failed")
                                     end
                                 end
@@ -16843,6 +17342,13 @@ local function runCollectibleMode(cfg)
             if m.wasActive then
                 Farm.stopMode(key, "disabled_or_loading")
             end
+        end
+        local currentChar = App.State.LocalPlayer and App.State.LocalPlayer.Character
+        local currentHrp = currentChar and currentChar:FindFirstChild("HumanoidRootPart")
+        if currentHrp and currentHrp.Parent and m.hasMoved
+            and not isCarryingCollectible(currentChar) and not m.dropStarted then
+            tpToSafeOriginOrBase(currentHrp, key)
+            m.hasMoved = false
         end
         App.Features.Arbiter.done(key)
         task.wait(0.1)
@@ -17054,7 +17560,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
 
         local function stepBackAfterAirdrop(hrp)
             if m.hasMoved then
-                tpToSafeOriginOrBase(hrp)
+                tpToSafeOriginOrBase(hrp, "autoAirdrop")
             end
             m.hasMoved = false
             App.Features.Arbiter.release("autoAirdrop", "step_back")
@@ -17090,12 +17596,14 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                     end
 
                     if carrying then
-                        App.Features.Arbiter.take("autoAirdrop")
-                        captureOriginOnce("autoAirdrop", hrp)
-                        m.hasMoved = true
                         local part, turnPrompt = findCollectorPromptPart()
                         local targetCFrame = (part and (part.CFrame + Vector3.new(0, 3, 0))) or App.State.baseSpawnCFrame or (App.State.getBaseCashPointCFrame and App.State.getBaseCashPointCFrame())
-                        if targetCFrame then
+                        if targetCFrame and waitForOnFootBeforeAutoTeleport("autoAirdrop", part, "the collection point", function()
+                            return targetCFrame ~= nil and (part == nil or part:IsDescendantOf(workspace))
+                        end) then
+                            App.Features.Arbiter.take("autoAirdrop")
+                            captureOriginOnce("autoAirdrop", hrp)
+                            m.hasMoved = true
                             local arrived = App.State.execState.tweenUnderground(hrp, targetCFrame, "autoAirdrop")
                             App.Features.Arbiter.renew("autoAirdrop")
                             if arrived and App.State.isScriptActive and App.State.settings.autoAirdrop and isCurrentGen() then
@@ -17205,18 +17713,24 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                         end
 
                         if targetObj and mainPartForTarget then
+                            local lowerName = string.lower(targetObj.Name)
+                            local isOilAirdrop = string.find(lowerName, "oil", 1, true) ~= nil
+                            if not waitForOnFootBeforeAutoTeleport("autoAirdrop", targetObj, isOilAirdrop and "an oil airdrop" or "an airdrop", function()
+                                return targetObj:IsDescendantOf(workspace) and mainPartForTarget.Parent ~= nil
+                            end) then
+                                App.Features.Arbiter.done("autoAirdrop")
+                                task.wait(0.2)
+                                continue
+                            end
                             if not isPartStationary(mainPartForTarget, function() return App.State.settings.autoAirdrop == true end) or not App.State.settings.autoAirdrop then
                                 App.Features.Arbiter.done("autoAirdrop")
                                 task.wait(0.2)
                                 continue
                             end
 
-                            local lowerName = string.lower(targetObj.Name)
-                            local isOilAirdrop = string.find(lowerName, "oil", 1, true) ~= nil
                             App.Features.Arbiter.take("autoAirdrop")
                             captureOriginOnce("autoAirdrop", hrp)
                             m.hasMoved = true
-
                             if isOilAirdrop then
                                 hrp.CFrame = CFrame.new(mainPartForTarget.Position + Vector3.new(0, 6, 0))
                                 hrp.AssemblyLinearVelocity = Vector3.zero
@@ -17254,7 +17768,10 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                             m.lastTarget = nil
                                             local turnPart = select(1, findCollectorPromptPart())
                                             local destCF = (turnPart and (turnPart.CFrame + Vector3.new(0, 3, 0))) or App.State.baseSpawnCFrame or (App.State.getBaseCashPointCFrame and App.State.getBaseCashPointCFrame())
-                                            if destCF and App.State.settings.autoAirdrop and isCurrentGen() then
+                                            if destCF and App.State.settings.autoAirdrop and isCurrentGen()
+                                                and waitForOnFootBeforeAutoTeleport("autoAirdrop", turnPart, "the collection point", function()
+                                                    return destCF ~= nil and (turnPart == nil or turnPart:IsDescendantOf(workspace))
+                                                end) then
                                                 App.State.execState.tweenUnderground(hrp, destCF, "autoAirdrop")
                                             end
                                         else
@@ -17404,11 +17921,12 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                 if App.State.settings.autoDrones then break end
                 local remaining = m.carryUntil - os.clock()
                 if remaining <= 0 then finished = true; break end
-                lbl.Text = string.format("You can turn in drones in %ds", math.ceil(remaining))
+                lbl.Text = string.format("Turn in drones after %ds", math.ceil(remaining))
                 task.wait(0.2)
             end
             if finished and App.State.isScriptActive and isCurrentGen() and card.Parent then
-                lbl.Text = "You can turn in drones now"
+                lbl.Text = "Turn in drones now"
+                m.droneTurnInPending = false
                 task.wait(2)
             end
             closeCard()
@@ -17420,7 +17938,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
         local m = getModeState("autoDrones")
         local function stepBackAfterDrone(hrp)
             if m.hasMoved then
-                tpToSafeOriginOrBase(hrp)
+                tpToSafeOriginOrBase(hrp, "autoDrones")
             end
             m.hasMoved = false
             App.Features.Arbiter.release("autoDrones", "step_back")
@@ -17529,6 +18047,13 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                     end
 
                     if targetObj and mainPartForTarget then
+                        if not waitForOnFootBeforeAutoTeleport("autoDrones", targetObj, "a drone", function()
+                            return targetObj:IsDescendantOf(workspace) and mainPartForTarget.Parent ~= nil
+                        end) then
+                            App.Features.Arbiter.done("autoDrones")
+                            task.wait(0.2)
+                            continue
+                        end
                         if not isPartStationary(mainPartForTarget, function() return App.State.settings.autoDrones == true end) or not App.State.settings.autoDrones then
                             App.Features.Arbiter.done("autoDrones")
                             task.wait(0.2)
@@ -17538,7 +18063,6 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                         App.Features.Arbiter.take("autoDrones")
                         captureOriginOnce("autoDrones", hrp)
                         m.hasMoved = true
-
                         hrp.CFrame = CFrame.new(mainPartForTarget.Position + Vector3.new(0, 3, 0))
                         hrp.AssemblyLinearVelocity = Vector3.zero
                         pcall(function()
@@ -17582,8 +18106,9 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                 ))
 
                                 if pickedUp then
-                                    task.wait(0.15)
                                     m.carryUntil = os.clock() + 20
+                                    m.droneTurnInPending = true
+                                    task.wait(0.15)
                                     m.fails[targetObj] = 0
                                     m.lastTarget = nil
                                 else
