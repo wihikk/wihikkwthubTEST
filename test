@@ -1,5 +1,5 @@
--- v2.0 beta 2.4
-local SCRIPT_VERSION = "v2.0 beta 2.4"
+-- v2.0 beta 2.9
+local SCRIPT_VERSION = "v2.0 beta 2.9"
 local App = {
     SCRIPT_VERSION = SCRIPT_VERSION,
     Services = {},
@@ -10843,6 +10843,9 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
     local currentFovAllowZoom = false
     local fovCamPropConn = nil
     local fovCamRef = nil
+    -- Keep native zoom ownership latched while the player scrolls in a vehicle.
+    -- Declared before the property watcher so it can ignore intermediate game FOV steps.
+    local nativeZoomLatchUntil = 0
     local BOMBER_NAMES = {
         ["b-29 superfortress"] = true,
         ["f-14 tomcat"] = true,
@@ -11091,6 +11094,8 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
             if not App.State.isScriptActive or not App.State.settings.customFovToggle then return end
             if fovAnimFrom ~= nil then return end
             if wasNativeFovControl or bomberSightActive then return end
+            -- Do not snap FOV back between a wheel event and the RenderStep handoff.
+            if os.clock() < nativeZoomLatchUntil then return end
             local target = lastScriptFov or math.clamp(tonumber(App.State.settings.customFovValue) or 70, 5, 120)
             local cur = cam.FieldOfView
             if (not currentFovAllowZoom or cur >= 69.5) and math.abs(cur - target) > 0.25 then
@@ -11099,12 +11104,19 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
         end)
     end
     local fovUIS = game:GetService("UserInputService")
-    local nativeZoomLatchUntil = 0
     local forceExitUntil = 0
     table.insert(App.State.scriptConnections, fovUIS.InputChanged:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseWheel then
+        if input.UserInputType == Enum.UserInputType.MouseWheel and not bomberSightActive then
             local t = os.clock()
-            if wasNativeFovControl and not bomberSightActive then
+            local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local inVehicle = hum ~= nil and hum.SeatPart ~= nil
+            local customVehicleZoomAllowed = App.State.settings.customFovToggle
+                and not App.State.settings.disableVehicleZoom
+                and inVehicle
+                and not isBomberSeat(hum.SeatPart)
+            -- Transfer ownership on the FIRST wheel tick, not only after zoom was detected.
+            if customVehicleZoomAllowed or wasNativeFovControl then
                 nativeZoomLatchUntil = t + 2.5
             end
         end
@@ -11552,6 +11564,11 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
             elseif wasNativeFovControl and (canVehicleZoom or canGunZoom) and curFov < 69.5 and now < nativeZoomLatchUntil then
                 gameIsActuallyZooming = true
             end
+            -- A wheel event in a vehicle explicitly hands control to the game's zoom
+            -- handler, even before its first FOV step lands or with a low Custom FOV.
+            if canVehicleZoom and now < nativeZoomLatchUntil then
+                gameIsActuallyZooming = true
+            end
             if now < forceExitUntil then gameIsActuallyZooming = false end
             local nativeVehicleZoom = canVehicleZoom and gameIsActuallyZooming
             local nativeGunZoom = not nativeVehicleZoom and canGunZoom and gameIsActuallyZooming
@@ -11669,6 +11686,7 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not hum or hum.Health <= 0 or not hum.SeatPart then return end
         local now = os.clock()
+        if now < nativeZoomLatchUntil then return end
         local allowVehZoom = not App.State.settings.disableVehicleZoom
         if allowVehZoom then
             if cam.FieldOfView < 68.5 or (cam.FieldOfView < 69.5 and now < nativeZoomLatchUntil) then
@@ -13233,50 +13251,63 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.76) end
 perfSetContext("startup", "module: features/combat.lua")
 App.Modules.run("features/combat", function(modScope)
 
-local originalHrpProps = setmetatable({}, { __mode = "k" })
+local originalHitboxProps = setmetatable({}, { __mode = "k" })
+local activeHitboxParts = setmetatable({}, { __mode = "k" })
+
+local function restoreHitboxPart(part, instant)
+    if not part then return end
+    local orig = originalHitboxProps[part]
+    local box = part:FindFirstChild("HitboxAdornment")
+    if box then
+        if instant then
+            box:Destroy()
+        elseif not box:GetAttribute("_fadingOut") then
+            box:SetAttribute("_fadingOut", true)
+            local targetFadeSize = orig and orig.Size or part.Size
+            local twOut = App.Services.TweenService:Create(
+                box,
+                TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                { Transparency = 1, Size = targetFadeSize }
+            )
+            twOut.Completed:Connect(function()
+                if box and box.Parent and box:GetAttribute("_fadingOut") then
+                    box:Destroy()
+                end
+            end)
+            twOut:Play()
+        end
+    end
+
+    local owner = part:GetAttribute("__PS_HitboxOwner")
+    if orig and (owner == nil or owner == myGenToken) then
+        part.Size = orig.Size
+        part.Transparency = orig.Transparency
+        part.CanCollide = orig.CanCollide
+        part.CanQuery = orig.CanQuery
+        part.Massless = orig.Massless
+        part:SetAttribute("__PS_HitboxOwner", nil)
+    end
+    originalHitboxProps[part] = nil
+end
 
 local function clearPlayerHitbox(char, instant)
     if not char then return end
     local customHitbox = char:FindFirstChild("CustomHitboxPart")
     if customHitbox then customHitbox:Destroy() end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    if hrp then
-        local orig = originalHrpProps[hrp]
-        local box = hrp:FindFirstChild("HitboxAdornment")
-        if box then
-            if instant then
-                box:Destroy()
-            elseif not box:GetAttribute("_fadingOut") then
-                box:SetAttribute("_fadingOut", true)
-                local targetFadeSize = orig and orig.Size or Vector3.new(2, 2, 1)
-                local twOut = App.Services.TweenService:Create(
-                    box,
-                    TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-                    { Transparency = 1, Size = targetFadeSize }
-                )
-                twOut.Completed:Connect(function()
-                    if box and box.Parent and box:GetAttribute("_fadingOut") then
-                        box:Destroy()
-                    end
-                end)
-                twOut:Play()
-            end
-        end
-        local owner = hrp:GetAttribute("__PS_HitboxOwner")
-        if orig and (owner == nil or owner == myGenToken) then
-            hrp.Size = orig.Size
-            hrp.Transparency = orig.Transparency
-            hrp.CanCollide = orig.CanCollide
-            hrp.CanQuery = orig.CanQuery
-            hrp.Massless = orig.Massless
-            hrp:SetAttribute("__PS_HitboxOwner", nil)
-        end
-        originalHrpProps[hrp] = nil
+
+    local activePart = activeHitboxParts[char]
+    if activePart then
+        restoreHitboxPart(activePart, instant)
+        activeHitboxParts[char] = nil
     end
-    local head = char:FindFirstChild("Head")
-    if head then
-        local headBox = head:FindFirstChild("HitboxAdornment")
-        if headBox then headBox:Destroy() end
+
+    -- Also clean up any part left by a previous selection/version (Head, HRP or torso).
+    for _, desc in ipairs(char:GetDescendants()) do
+        if desc:IsA("BasePart") and (originalHitboxProps[desc]
+            or desc:GetAttribute("__PS_HitboxOwner") == myGenToken
+            or desc:FindFirstChild("HitboxAdornment")) then
+            restoreHitboxPart(desc, instant)
+        end
     end
 end
 
@@ -13291,6 +13322,18 @@ modScope:addCleanup(function() App.Features.resetHitboxes(true) end)
 
 local hitboxWasActive = false
 
+local function getSelectedAimHitbox(char)
+    if not char then return nil end
+    if App.State.settings.aimbotTarget == "Body" then
+        -- Keep this selection identical to the Aimbot's Body target priority.
+        return char:FindFirstChild("HumanoidRootPart")
+            or char:FindFirstChild("UpperTorso")
+            or char:FindFirstChild("Torso")
+    end
+    -- Keep this selection identical to the Aimbot's Head target/fallback.
+    return char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
+end
+
 modScope:trackConn(App.Services.RunService.Heartbeat:Connect(function()
     if App.State.settings.hitboxExpander then
         hitboxWasActive = true
@@ -13299,71 +13342,81 @@ modScope:trackConn(App.Services.RunService.Heartbeat:Connect(function()
         for _, player in ipairs(App.Services.Players:GetPlayers()) do
             if player ~= App.State.LocalPlayer and player.Character then
                 local char = player.Character
-                local hrp = char:FindFirstChild("HumanoidRootPart")
                 local hum = char:FindFirstChildOfClass("Humanoid")
-                local isValidTarget = hrp and hrp:IsA("BasePart") and hum and hum.Health > 0
+                local isValidTarget = hum and hum.Health > 0
                     and (not App.State.settings.teamCheck or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team)
                     and not App.State.settings.whitelist[player.Name]
 
                 if isValidTarget then
-                    local oldCustom = char:FindFirstChild("CustomHitboxPart")
-                    if oldCustom then oldCustom:Destroy() end
+                    local targetPart = getSelectedAimHitbox(char)
+                    if targetPart and targetPart:IsA("BasePart") then
+                        local previousPart = activeHitboxParts[char]
+                        if previousPart and previousPart ~= targetPart then
+                            restoreHitboxPart(previousPart, false)
+                            activeHitboxParts[char] = nil
+                        end
 
-                    if not originalHrpProps[hrp] then
-                        originalHrpProps[hrp] = {
-                            Size = hrp.Size,
-                            Transparency = hrp.Transparency,
-                            CanCollide = hrp.CanCollide,
-                            CanQuery = hrp.CanQuery,
-                            Massless = hrp.Massless,
-                        }
-                        hrp:SetAttribute("__PS_HitboxOwner", myGenToken)
-                    end
+                        if not originalHitboxProps[targetPart] then
+                            originalHitboxProps[targetPart] = {
+                                Size = targetPart.Size,
+                                Transparency = targetPart.Transparency,
+                                CanCollide = targetPart.CanCollide,
+                                CanQuery = targetPart.CanQuery,
+                                Massless = targetPart.Massless,
+                            }
+                            targetPart:SetAttribute("__PS_HitboxOwner", myGenToken)
+                        end
 
-                    if hrp.Size ~= targetSize then hrp.Size = targetSize end
-                    if hrp.CanCollide ~= false then hrp.CanCollide = false end
-                    if hrp.CanQuery ~= true then hrp.CanQuery = true end
-                    if hrp.Massless ~= true then hrp.Massless = true end
-                    if hrp.Transparency ~= 1 then hrp.Transparency = 1 end
+                        if targetPart.Size ~= targetSize then targetPart.Size = targetSize end
+                        if targetPart.CanCollide ~= false then targetPart.CanCollide = false end
+                        if targetPart.CanQuery ~= true then targetPart.CanQuery = true end
+                        if targetPart.Massless ~= true then targetPart.Massless = true end
+                        -- HRP is normally invisible; preserve visibility of Head/Torso targets.
+                        local targetTransparency = (targetPart.Name == "HumanoidRootPart") and 1 or originalHitboxProps[targetPart].Transparency
+                        if targetPart.Transparency ~= targetTransparency then targetPart.Transparency = targetTransparency end
 
-                    local boxAdornment = hrp:FindFirstChild("HitboxAdornment")
-                    local wasFadingOut = false
-                    if boxAdornment and boxAdornment:GetAttribute("_fadingOut") then
-                        boxAdornment:SetAttribute("_fadingOut", nil)
-                        boxAdornment:SetAttribute("_targetSz", nil)
-                        wasFadingOut = true
-                    end
-                    if not boxAdornment or not boxAdornment:IsA("BoxHandleAdornment") then
-                        if boxAdornment then boxAdornment:Destroy() end
-                        boxAdornment = Instance.new("BoxHandleAdornment")
-                        boxAdornment.Name = "HitboxAdornment"
-                        boxAdornment.Adornee = hrp
-                        boxAdornment.AlwaysOnTop = true
-                        boxAdornment.ZIndex = 5
-                        boxAdornment.Transparency = 1
-                        boxAdornment.Color3 = Color3.new(1, 1, 1)
-                        boxAdornment.Size = originalHrpProps[hrp] and originalHrpProps[hrp].Size or (targetSize * 0.5)
-                        boxAdornment:SetAttribute("_targetSz", sz)
-                        boxAdornment.Parent = hrp
-                        App.Services.TweenService:Create(
-                            boxAdornment,
-                            TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-                            { Transparency = 0.5, Size = targetSize }
-                        ):Play()
-                    else
-                        if boxAdornment.Adornee ~= hrp then boxAdornment.Adornee = hrp end
-                        if wasFadingOut or boxAdornment:GetAttribute("_targetSz") ~= sz then
+                        local boxAdornment = targetPart:FindFirstChild("HitboxAdornment")
+                        local wasFadingOut = false
+                        if boxAdornment and boxAdornment:GetAttribute("_fadingOut") then
+                            boxAdornment:SetAttribute("_fadingOut", nil)
+                            boxAdornment:SetAttribute("_targetSz", nil)
+                            wasFadingOut = true
+                        end
+                        if not boxAdornment or not boxAdornment:IsA("BoxHandleAdornment") then
+                            if boxAdornment then boxAdornment:Destroy() end
+                            boxAdornment = Instance.new("BoxHandleAdornment")
+                            boxAdornment.Name = "HitboxAdornment"
+                            boxAdornment.Adornee = targetPart
+                            boxAdornment.AlwaysOnTop = true
+                            boxAdornment.ZIndex = 5
+                            boxAdornment.Transparency = 1
+                            boxAdornment.Color3 = Color3.new(1, 1, 1)
+                            boxAdornment.Size = originalHitboxProps[targetPart].Size
                             boxAdornment:SetAttribute("_targetSz", sz)
-                            local goal = wasFadingOut and { Transparency = 0.5, Size = targetSize } or { Size = targetSize }
+                            boxAdornment.Parent = targetPart
                             App.Services.TweenService:Create(
                                 boxAdornment,
-                                TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-                                goal
+                                TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                                { Transparency = 0.5, Size = targetSize }
                             ):Play()
+                        else
+                            if boxAdornment.Adornee ~= targetPart then boxAdornment.Adornee = targetPart end
+                            if wasFadingOut or boxAdornment:GetAttribute("_targetSz") ~= sz then
+                                boxAdornment:SetAttribute("_targetSz", sz)
+                                local goal = wasFadingOut and { Transparency = 0.5, Size = targetSize } or { Size = targetSize }
+                                App.Services.TweenService:Create(
+                                    boxAdornment,
+                                    TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                                    goal
+                                ):Play()
+                            end
                         end
+                        activeHitboxParts[char] = targetPart
+                    else
+                        clearPlayerHitbox(char)
                     end
-                elseif originalHrpProps[hrp] or (hrp and hrp:FindFirstChild("HitboxAdornment")) or char:FindFirstChild("CustomHitboxPart") then
-                    pcall(clearPlayerHitbox, char)
+                elseif activeHitboxParts[char] or char:FindFirstChild("CustomHitboxPart") then
+                    clearPlayerHitbox(char)
                 end
             end
         end
