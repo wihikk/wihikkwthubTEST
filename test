@@ -995,6 +995,9 @@ App.State.execState.triggerPrompt = function(prompt, extraHold)
     local vim = App.Services.VirtualInputManager
     App.State.activePromptHold = { prompt = prompt, key = key }
     if vim then
+        if App.State.execState and App.State.execState.markAntiAfkSyntheticKey then
+            App.State.execState.markAntiAfkSyntheticKey(key)
+        end
         pcall(function() vim:SendKeyEvent(true, key, false, game) end)
     end
     pcall(function() prompt:InputHoldBegin() end)
@@ -13432,21 +13435,332 @@ modScope:trackConn(App.Services.UserInputService.JumpRequest:Connect(function()
 end))
 
 
-modScope:trackConn(App.State.LocalPlayer.Idled:Connect(function()
-    if not App.State.settings.antiAfk then return end
-    local okVU = pcall(function()
-        local vu = (App.Services.VirtualUser or game:GetService("VirtualUser"))
-        vu:CaptureController()
-        vu:ClickButton2(Vector2.new(0, 0))
+-- Anti-AFK auto-idle controller:
+-- User input pauses synthetic activity immediately. Anti-AFK resumes only after
+-- five full minutes without physical player input. Inputs emitted by this script
+-- are marked so autofarm actions do not falsely reset the user's idle timer.
+do
+    local ANTI_AFK_IDLE_SECONDS = 300
+    local ANTI_AFK_SYNTHETIC_EVENT_TTL = 0.15
+
+    local antiAfkHeldKeys = {}
+    local antiAfkAxisToggle = false
+    local antiAfkLastUserActivityAt = os.clock()
+    local antiAfkSyntheticKeyUntil = {}
+    local antiAfkSyntheticButtonUntil = {}
+    local antiAfkSyntheticMousePositions = {}
+    local antiAfkSyntheticMouseUntil = 0
+    local antiAfkKeyboardKeyCodes = {}
+    pcall(function()
+        for _, key in ipairs(Enum.KeyCode:GetEnumItems()) do
+            if key ~= Enum.KeyCode.Unknown then
+                table.insert(antiAfkKeyboardKeyCodes, key)
+            end
+        end
     end)
-    if not okVU then
+
+    local function markSyntheticKey(key, ttl)
+        if key then
+            antiAfkSyntheticKeyUntil[key] = os.clock() + (tonumber(ttl) or ANTI_AFK_SYNTHETIC_EVENT_TTL)
+        end
+    end
+
+    local function markSyntheticButton(button, ttl)
+        if button then
+            antiAfkSyntheticButtonUntil[button] = os.clock() + (tonumber(ttl) or ANTI_AFK_SYNTHETIC_EVENT_TTL)
+        end
+    end
+
+    local function markSyntheticMousePosition(x, y, ttl)
+        local expiresAt = os.clock() + (tonumber(ttl) or ANTI_AFK_SYNTHETIC_EVENT_TTL)
+        antiAfkSyntheticMouseUntil = math.max(antiAfkSyntheticMouseUntil, expiresAt)
+        antiAfkSyntheticMousePositions[#antiAfkSyntheticMousePositions + 1] = {
+            x = x,
+            y = y,
+            expiresAt = expiresAt,
+        }
+        while #antiAfkSyntheticMousePositions > 8 do
+            table.remove(antiAfkSyntheticMousePositions, 1)
+        end
+    end
+
+    -- Other script modules call these immediately before VirtualInputManager input.
+    -- This lets us distinguish their automation from actual user activity.
+    local markKeyFunction = markSyntheticKey
+    local markButtonFunction = markSyntheticButton
+    App.State.execState.markAntiAfkSyntheticKey = markKeyFunction
+    App.State.execState.markAntiAfkSyntheticButton = markButtonFunction
+
+    local function antiAfkIsSyntheticInput(input)
+        if not input then return false end
+        local now = os.clock()
+        local inputType = input.UserInputType
+
+        if inputType == Enum.UserInputType.Keyboard then
+            local expiresAt = antiAfkSyntheticKeyUntil[input.KeyCode]
+            if expiresAt then
+                if expiresAt >= now then
+                    antiAfkSyntheticKeyUntil[input.KeyCode] = nil
+                    return true
+                end
+                antiAfkSyntheticKeyUntil[input.KeyCode] = nil
+            end
+        end
+
+        local buttonExpiresAt = antiAfkSyntheticButtonUntil[inputType]
+        if buttonExpiresAt then
+            if buttonExpiresAt >= now then
+                antiAfkSyntheticButtonUntil[inputType] = nil
+                return true
+            end
+            antiAfkSyntheticButtonUntil[inputType] = nil
+        end
+
+        if inputType == Enum.UserInputType.MouseMovement and antiAfkSyntheticMouseUntil >= now then
+            local position
+            pcall(function() position = input.Position end)
+            if position then
+                for i = #antiAfkSyntheticMousePositions, 1, -1 do
+                    local marker = antiAfkSyntheticMousePositions[i]
+                    if marker.expiresAt < now then
+                        table.remove(antiAfkSyntheticMousePositions, i)
+                    elseif math.abs(position.X - marker.x) <= 3 and math.abs(position.Y - marker.y) <= 3 then
+                        table.remove(antiAfkSyntheticMousePositions, i)
+                        return true
+                    end
+                end
+            end
+            -- VirtualInputManager can report slightly different absolute mouse
+            -- coordinates on some clients; ignore this very short synthetic window.
+            return true
+        end
+
+        return false
+    end
+
+    local function antiAfkSetKey(key, isDown)
+        local vim = App.Services and App.Services.VirtualInputManager
+        if not vim or not key then return end
+        if isDown then
+            antiAfkHeldKeys[key] = true
+            markSyntheticKey(key)
+        else
+            antiAfkHeldKeys[key] = nil
+        end
         pcall(function()
-            local cam = App.State.Camera or workspace.CurrentCamera
-            local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
-            App.Services.VirtualInputManager:SendMouseMoveEvent(vp.X / 2 + 1, vp.Y / 2, game)
+            vim:SendKeyEvent(isDown, key, false, game)
         end)
     end
-end))
+
+    -- Pause only while a worker owns an active transaction. Auto modes remain
+    -- compatible with Anti-AFK during their idle/search/wait periods.
+    local function antiAfkCanInjectInput()
+        if App.State and (App.State.autofarmOwner ~= nil
+            or App.State.activeCollectibleOwner ~= nil
+            or App.State.isFinishingCollectible == true) then
+            return false
+        end
+        return true
+    end
+
+    local function antiAfkHasHeldUserInput()
+        local uis = App.Services and App.Services.UserInputService
+        if not uis then return false end
+
+        for _, key in ipairs(antiAfkKeyboardKeyCodes) do
+            if not antiAfkHeldKeys[key] then
+                local isDown = false
+                pcall(function() isDown = uis:IsKeyDown(key) end)
+                if isDown then return true end
+            end
+        end
+
+        local now = os.clock()
+        for _, button in ipairs({
+            Enum.UserInputType.MouseButton1,
+            Enum.UserInputType.MouseButton2,
+            Enum.UserInputType.MouseButton3,
+        }) do
+            local isPressed = false
+            pcall(function() isPressed = uis:IsMouseButtonPressed(button) end)
+            local syntheticUntil = antiAfkSyntheticButtonUntil[button]
+            if isPressed and not (syntheticUntil and syntheticUntil >= now) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function antiAfkShouldRun()
+        if not App.State.settings or App.State.settings.antiAfk ~= true then return false end
+        if (os.clock() - antiAfkLastUserActivityAt) < ANTI_AFK_IDLE_SECONDS then return false end
+        if not antiAfkCanInjectInput() then return false end
+        if antiAfkHasHeldUserInput() then
+            antiAfkLastUserActivityAt = os.clock()
+            return false
+        end
+        return true
+    end
+
+    local function antiAfkReleaseAllKeys()
+        for key in pairs(antiAfkHeldKeys) do
+            antiAfkSetKey(key, false)
+        end
+    end
+
+    local function antiAfkMouseNudge()
+        local vim = App.Services and App.Services.VirtualInputManager
+        local uis = App.Services and App.Services.UserInputService
+        if not vim or not uis or not antiAfkShouldRun() then return end
+
+        local mousePos
+        pcall(function() mousePos = uis:GetMouseLocation() end)
+        if not mousePos then
+            local cam = App.State.Camera or workspace.CurrentCamera
+            local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+            mousePos = Vector2.new(vp.X / 2, vp.Y / 2)
+        end
+
+        local x, y = math.floor(mousePos.X), math.floor(mousePos.Y)
+        markSyntheticMousePosition(x + 2, y)
+        pcall(function() vim:SendMouseMoveEvent(x + 2, y, game) end)
+        task.wait(0.025)
+        if not antiAfkShouldRun() then return end
+        markSyntheticMousePosition(x, y)
+        pcall(function() vim:SendMouseMoveEvent(x, y, game) end)
+    end
+
+    local function antiAfkMovementPulse()
+        local player = App.State.LocalPlayer
+        local char = player and player.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local vim = App.Services and App.Services.VirtualInputManager
+        local uis = App.Services and App.Services.UserInputService
+        if not (hum and root and vim and uis) then return end
+        if not antiAfkShouldRun() then return end
+
+        -- Never inject character movement while seated, ragdolled, or typing.
+        if hum.SeatPart or hum.Sit or hum.PlatformStand then return end
+        if hum.MoveDirection.Magnitude > 0.05 then return end
+        if uis:GetFocusedTextBox() then return end
+
+        local movementKeys = {
+            Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D,
+            Enum.KeyCode.Up, Enum.KeyCode.Down, Enum.KeyCode.Left, Enum.KeyCode.Right,
+        }
+        for _, key in ipairs(movementKeys) do
+            local isDown = false
+            pcall(function() isDown = uis:IsKeyDown(key) end)
+            if isDown then return end
+        end
+
+        local firstKey, returnKey
+        if antiAfkAxisToggle then
+            firstKey, returnKey = Enum.KeyCode.A, Enum.KeyCode.D
+        else
+            firstKey, returnKey = Enum.KeyCode.W, Enum.KeyCode.S
+        end
+        antiAfkAxisToggle = not antiAfkAxisToggle
+
+        pcall(function()
+            if not antiAfkShouldRun() then return end
+            antiAfkSetKey(firstKey, true)
+            task.wait(0.055 + math.random() * 0.03)
+            if not antiAfkShouldRun() then return end
+            antiAfkSetKey(firstKey, false)
+            task.wait(0.015)
+            if not antiAfkShouldRun() then return end
+            antiAfkSetKey(returnKey, true)
+            task.wait(0.055 + math.random() * 0.03)
+        end)
+
+        -- Always release injected keys, including when user input interrupts a pulse.
+        antiAfkSetKey(firstKey, false)
+        antiAfkSetKey(returnKey, false)
+    end
+
+    local function antiAfkIsGamepad(inputType)
+        return string.find(tostring(inputType), "Gamepad", 1, true) ~= nil
+    end
+
+    local function antiAfkRecordUserActivity(input)
+        if not input or antiAfkIsSyntheticInput(input) then return end
+        local inputType = input.UserInputType
+        local isActivity = inputType == Enum.UserInputType.Keyboard
+            or inputType == Enum.UserInputType.MouseButton1
+            or inputType == Enum.UserInputType.MouseButton2
+            or inputType == Enum.UserInputType.MouseButton3
+            or inputType == Enum.UserInputType.MouseWheel
+            or inputType == Enum.UserInputType.Touch
+            or antiAfkIsGamepad(inputType)
+
+        if inputType == Enum.UserInputType.MouseMovement then
+            local deltaMagnitude = 0
+            pcall(function() deltaMagnitude = input.Delta.Magnitude end)
+            isActivity = deltaMagnitude >= 1
+        end
+
+        if isActivity then
+            antiAfkLastUserActivityAt = os.clock()
+            -- Stop immediately when the user takes control again.
+            antiAfkReleaseAllKeys()
+        end
+    end
+
+    modScope:addCleanup(function()
+        antiAfkReleaseAllKeys()
+        if App.State.execState then
+            if App.State.execState.markAntiAfkSyntheticKey == markKeyFunction then
+                App.State.execState.markAntiAfkSyntheticKey = nil
+            end
+            if App.State.execState.markAntiAfkSyntheticButton == markButtonFunction then
+                App.State.execState.markAntiAfkSyntheticButton = nil
+            end
+        end
+    end)
+
+    modScope:trackConn(App.Services.UserInputService.InputBegan:Connect(function(input)
+        antiAfkRecordUserActivity(input)
+    end))
+    modScope:trackConn(App.Services.UserInputService.InputChanged:Connect(function(input)
+        local inputType = input.UserInputType
+        if inputType == Enum.UserInputType.MouseMovement
+            or inputType == Enum.UserInputType.MouseWheel
+            or inputType == Enum.UserInputType.Touch
+            or antiAfkIsGamepad(inputType) then
+            antiAfkRecordUserActivity(input)
+        end
+    end))
+
+    modScope:trackConn(App.State.LocalPlayer.Idled:Connect(function()
+        if not antiAfkShouldRun() then return end
+        pcall(function()
+            local vu = (App.Services.VirtualUser or game:GetService("VirtualUser"))
+            markSyntheticButton(Enum.UserInputType.MouseButton2)
+            vu:CaptureController()
+            vu:ClickButton2(Vector2.new(0, 0))
+        end)
+        -- The place may ignore VirtualUser, so keep the input fallback as well.
+        pcall(antiAfkMouseNudge)
+    end))
+
+    modScope:trackTask(task.spawn(function()
+        while isCurrentGen() do
+            task.wait(1)
+            if not isCurrentGen() then break end
+            if antiAfkShouldRun() then
+                pcall(antiAfkMovementPulse)
+                if antiAfkShouldRun() then
+                    pcall(antiAfkMouseNudge)
+                end
+            else
+                -- Also guarantees no key remains held if a mode takes ownership.
+                antiAfkReleaseAllKeys()
+            end
+        end
+    end))
+end
 
 if App.State.isWarTycoon then
     local gs = workspace:FindFirstChild("Game Systems")
@@ -16678,6 +16992,7 @@ local function finishCarriedCollectible(ownerKey)
                         task.wait(0.1)
                     end
                     if isCurrentGen() and App.Services and App.Services.VirtualInputManager then
+                        if App.State.execState and App.State.execState.markAntiAfkSyntheticKey then App.State.execState.markAntiAfkSyntheticKey(Enum.KeyCode.X) end
                         App.Services.VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.X, false, game)
                         task.wait(0.15)
                         App.Services.VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.X, false, game)
@@ -16696,6 +17011,7 @@ local function finishCarriedCollectible(ownerKey)
                         task.wait(0.05)
                     end
                     if App.Services and App.Services.VirtualInputManager then
+                        if App.State.execState and App.State.execState.markAntiAfkSyntheticKey then App.State.execState.markAntiAfkSyntheticKey(Enum.KeyCode.E) end
                         App.Services.VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
                         local holdTime = os.clock()
                         while (os.clock() - holdTime) < 3.2 and isCarryingCollectible(char) and isCurrentGen() do
@@ -16895,6 +17211,7 @@ end
         local holdDur = math.max((prompt.HoldDuration or 0) + 1.4, 3.2)
         pcall(function() prompt:InputHoldBegin() end)
         if App.Services and App.Services.VirtualInputManager then
+            if App.State.execState and App.State.execState.markAntiAfkSyntheticKey then App.State.execState.markAntiAfkSyntheticKey(Enum.KeyCode.E) end
             pcall(function() App.Services.VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game) end)
         end
         local holdStart = os.clock()
@@ -17163,6 +17480,7 @@ local function runCollectibleMode(cfg)
                                     task.wait(0.1)
                                 end
                                 if App.State.settings[key] and App.State.isScriptActive and isCurrentGen() and App.Services and App.Services.VirtualInputManager then
+                                    if App.State.execState and App.State.execState.markAntiAfkSyntheticKey then App.State.execState.markAntiAfkSyntheticKey(Enum.KeyCode.X) end
                                     App.Services.VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.X, false, game)
                                     task.wait(0.15)
                                     App.Services.VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.X, false, game)
@@ -17204,6 +17522,7 @@ local function runCollectibleMode(cfg)
                                 if App.State.settings[key] and isCurrentGen() and isCarryingCollectible(char) then
                                     hrp.CFrame = nearCF
                                     hrp.AssemblyLinearVelocity = Vector3.zero
+                                    if App.State.execState and App.State.execState.markAntiAfkSyntheticKey then App.State.execState.markAntiAfkSyntheticKey(Enum.KeyCode.X) end
                                     App.Services.VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.X, false, game)
                                     task.wait(0.15)
                                     App.Services.VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.X, false, game)
@@ -17218,6 +17537,7 @@ local function runCollectibleMode(cfg)
                                 hrp.AssemblyLinearVelocity = Vector3.zero
                                 task.wait(0.15)
                                 if App.State.settings[key] and isCurrentGen() then
+                                    if App.State.execState and App.State.execState.markAntiAfkSyntheticKey then App.State.execState.markAntiAfkSyntheticKey(Enum.KeyCode.E) end
                                     App.Services.VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
                                     local holdTime = os.clock()
                                     while os.clock() - holdTime < 3.2 and App.State.settings[key] and App.State.isScriptActive and isCurrentGen() and isCarryingCollectible(char) do
@@ -17741,6 +18061,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                     stepBackAfterAirdrop(hrp)
                                 elseif App.State.settings.autoAirdrop and isCurrentGen() then
                                     local oPrompt = targetObj:FindFirstChildWhichIsA("ProximityPrompt", true)
+                                    if App.State.execState and App.State.execState.markAntiAfkSyntheticKey then App.State.execState.markAntiAfkSyntheticKey(Enum.KeyCode.E) end
                                     App.Services.VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
                                     local pickupStart = os.clock()
                                     local interrupted = false
