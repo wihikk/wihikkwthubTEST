@@ -1,5 +1,5 @@
--- v2.0 beta 2.2
-local SCRIPT_VERSION = "v2.0 beta 2.2"
+-- v2.0 beta 2.3
+local SCRIPT_VERSION = "v2.0 beta 2.3"
 local App = {
     SCRIPT_VERSION = SCRIPT_VERSION,
     Services = {},
@@ -1019,6 +1019,7 @@ end
 local activeHrpTweens = setmetatable({}, { __mode = "k" })
 App.State.execState.tweenUnderground = function(hrp, targetCFrame, settingKey)
     if not hrp or not hrp.Parent then return false end
+    local farmEscapeSeqAtStart = tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0
     local hum = hrp.Parent and hrp.Parent:FindFirstChildOfClass("Humanoid")
     local hrpLease = activeHrpTweens[hrp]
     if not hrpLease then
@@ -1043,6 +1044,10 @@ App.State.execState.tweenUnderground = function(hrp, targetCFrame, settingKey)
     hrp.AssemblyAngularVelocity = Vector3.zero
 
     local function isSettingActive()
+        local farmState = App.State.farm
+        if farmState and (tonumber(farmState.damageEscapeSeq) or 0) ~= farmEscapeSeqAtStart then
+            return false
+        end
         if type(settingKey) == "function" then
             return settingKey()
         end
@@ -13763,6 +13768,10 @@ do
     local antiAfkHeldKeys = {}
     local antiAfkAxisToggle = false
     local antiAfkLastUserActivityAt = os.clock()
+    local isUserAfkFunction = function()
+        return (os.clock() - antiAfkLastUserActivityAt) >= ANTI_AFK_IDLE_SECONDS
+    end
+    App.State.execState.isUserAfk = isUserAfkFunction
     local antiAfkSyntheticKeyUntil = {}
     local antiAfkSyntheticButtonUntil = {}
     local antiAfkSyntheticMousePositions = {}
@@ -14033,6 +14042,9 @@ do
             end
             if App.State.execState.markAntiAfkSyntheticButton == markButtonFunction then
                 App.State.execState.markAntiAfkSyntheticButton = nil
+            end
+            if App.State.execState.isUserAfk == isUserAfkFunction then
+                App.State.execState.isUserAfk = nil
             end
         end
     end)
@@ -16675,6 +16687,7 @@ App.Modules.run("features/autofarm", function(modScope)
         end)
         if not okMethod or type(method) ~= "function" then return false end
 
+        local farmEscapeSeqAtStart = tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0
         local finished = false
         local requestOk = false
         task.spawn(function()
@@ -16686,6 +16699,10 @@ App.Modules.run("features/autofarm", function(modScope)
 
         local deadline = os.clock() + 4.25
         while not finished and os.clock() < deadline do
+            local farmState = App.State.farm
+            if farmState and (tonumber(farmState.damageEscapeSeq) or 0) ~= farmEscapeSeqAtStart then
+                return false
+            end
             if type(renewFn) == "function" then pcall(renewFn) end
             task.wait(0.05)
         end
@@ -16850,6 +16867,11 @@ local function isLocalPlayerInVehicle()
 end
 
 waitForOnFootBeforeAutoTeleport = function(modeKey, target, targetLabel, targetStillExists, allowInactive)
+    local farmEscapeSeqAtStart = tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0
+    local function damageEscapeUnchanged()
+        local farmState = App.State.farm
+        return not farmState or ((tonumber(farmState.damageEscapeSeq) or 0) == farmEscapeSeqAtStart and farmState.damageEscapePending ~= true)
+    end
     local function modeIsActive()
         return allowInactive == true or (App.State.settings and App.State.settings[modeKey] == true)
     end
@@ -16865,7 +16887,7 @@ waitForOnFootBeforeAutoTeleport = function(modeKey, target, targetLabel, targetS
     end
 
     local notice = nil
-    while App.State.isScriptActive and isCurrentGen() and modeIsActive()
+    while App.State.isScriptActive and isCurrentGen() and damageEscapeUnchanged() and modeIsActive()
         and isLocalPlayerInVehicle() and targetExists() do
         if not notice and App.UI.sendBindNotification then
             notice = App.UI.sendBindNotification(
@@ -16881,7 +16903,7 @@ waitForOnFootBeforeAutoTeleport = function(modeKey, target, targetLabel, targetS
     if notice and type(notice.Close) == "function" then
         pcall(notice.Close)
     end
-    return App.State.isScriptActive and isCurrentGen() and modeIsActive()
+    return App.State.isScriptActive and isCurrentGen() and damageEscapeUnchanged() and modeIsActive()
         and targetExists() and not isLocalPlayerInVehicle()
 end
 
@@ -17199,14 +17221,19 @@ end
 
 local function isPartStationary(part, isEnabledFn)
     if not part or not part.Parent then return false end
+    local farmEscapeSeqAtStart = tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0
     local p1 = part.Position
     local t0 = os.clock()
     while (os.clock() - t0) < 0.35 do
+        local farmState = App.State.farm
+        if farmState and ((tonumber(farmState.damageEscapeSeq) or 0) ~= farmEscapeSeqAtStart or farmState.damageEscapePending == true) then return false end
         if not App.State.isScriptActive or not isCurrentGen() then return false end
         if isEnabledFn and not isEnabledFn() then return false end
         if not part or not part.Parent then return false end
         task.wait(0.05)
     end
+    local farmState = App.State.farm
+    if farmState and ((tonumber(farmState.damageEscapeSeq) or 0) ~= farmEscapeSeqAtStart or farmState.damageEscapePending == true) then return false end
     local moved = (part.Position - p1).Magnitude
     local vel = part.AssemblyLinearVelocity and part.AssemblyLinearVelocity.Magnitude or 0
     return moved < 0.25 and vel < 0.5
@@ -17270,6 +17297,7 @@ do
 
     -- true = сейчас не твоя очередь (или телепортом владеет другой режим)
     function Arb.blocked(me)
+        if S.farm and S.farm.damageEscapePending == true then return true end
         checkLeaseExpiry()
         local key = OWNER_KEY[me] or me
         local o = S.autofarmOwner
@@ -17481,7 +17509,148 @@ App.Features.farmRestore.airdrop = function(reason) Farm.stopMode("autoAirdrop",
 App.Features.farmRestore.drones = function(reason) Farm.stopMode("autoDrones", reason or "restore") end
 
 do
+    local SAFE_ZONE_CFRAME = CFrame.new(-1000, -59, -140)
+    local SAFE_ZONE_ESCAPE_COOLDOWN = 2.5
+    local SAFE_ZONE_ESCAPE_LOCK_SECONDS = 3.5
+    local SAFE_ZONE_IGNORE_RADIUS = 30
+    local lastSafeZoneEscapeAt = 0
     local humDiedConn = nil
+    local humHealthConn = nil
+
+    local function isAfkWithAutoEnabled()
+        if not anyAutoModeEnabled() then return false end
+        local isUserAfk = App.State.execState and App.State.execState.isUserAfk
+        if type(isUserAfk) ~= "function" then return false end
+        local okAfk, afk = pcall(isUserAfk)
+        return okAfk and afk == true
+    end
+
+    -- Checks geometric line of sight from other players to several visible parts
+    -- of our character. The Auto friend-ignore toggle also controls this safety
+    -- check, so friends do not trigger an escape while that toggle is enabled.
+    local function isLocalCharacterVisibleToOthers(localChar, localHrp)
+        if not localChar or not localHrp then return false end
+        local targetParts = {
+            localChar:FindFirstChild("Head"),
+            localChar:FindFirstChild("UpperTorso") or localChar:FindFirstChild("Torso"),
+            localHrp,
+        }
+        local players = App.Services and App.Services.Players
+        if not players then return false end
+
+        for _, otherPlayer in ipairs(players:GetPlayers()) do
+            local ignoredFriend = App.State.settings.ignoreFriendsNearby == true
+                and App.Features.queueNearbyFriendLookup
+                and App.Features.queueNearbyFriendLookup(otherPlayer, false)
+            if otherPlayer ~= App.State.LocalPlayer and not ignoredFriend then
+                local observerChar = otherPlayer.Character
+                local observerHum = observerChar and observerChar:FindFirstChildOfClass("Humanoid")
+                local observerRoot = observerChar and observerChar:FindFirstChild("HumanoidRootPart")
+                local observerEye = observerChar and (observerChar:FindFirstChild("Head") or observerRoot)
+                if observerChar and observerHum and observerHum.Health > 0 and observerRoot and observerEye then
+                    local seated = observerHum.SeatPart ~= nil or observerHum.Sit
+                    local maxDistance = seated and 750 or 1200
+                    if (observerEye.Position - localHrp.Position).Magnitude <= maxDistance then
+                        local rayParams = RaycastParams.new()
+                        rayParams.FilterType = Enum.RaycastFilterType.Exclude
+                        rayParams.IgnoreWater = true
+                        local ignoreList = { observerChar, localChar }
+                        if observerHum.SeatPart then
+                            local vehicleModel = observerHum.SeatPart:FindFirstAncestorOfClass("Model")
+                            table.insert(ignoreList, vehicleModel or observerHum.SeatPart)
+                        end
+                        rayParams.FilterDescendantsInstances = ignoreList
+
+                        for _, targetPart in ipairs(targetParts) do
+                            if targetPart and targetPart.Parent then
+                                local direction = targetPart.Position - observerEye.Position
+                                if direction.Magnitude > 0.1 and direction.Magnitude <= maxDistance then
+                                    local okRay, obstruction = pcall(function()
+                                        return workspace:Raycast(observerEye.Position, direction, rayParams)
+                                    end)
+                                    -- No obstruction means the other player has a clear geometric view.
+                                    if okRay and not obstruction then
+                                        return true, otherPlayer
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return false
+    end
+
+    local function triggerSafeZoneEscape(reason, hum)
+        if not isAfkWithAutoEnabled() then return false end
+
+        local now = os.clock()
+        if (now - lastSafeZoneEscapeAt) < SAFE_ZONE_ESCAPE_COOLDOWN then return false end
+        local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        local activeHum = hum or (char and char:FindFirstChildOfClass("Humanoid"))
+        if not hrp or not hrp.Parent or not activeHum or activeHum.Parent ~= char or activeHum.Health <= 0 then return false end
+
+        -- Once already at the designated safe location, do not repeatedly re-teleport
+        -- if another player's ray happens to reach that location too.
+        if reason == "visibility" and (hrp.Position - SAFE_ZONE_CFRAME.Position).Magnitude <= SAFE_ZONE_IGNORE_RADIUS then
+            return false
+        end
+
+        lastSafeZoneEscapeAt = now
+        local farmState = App.State.farm
+        farmState.damageEscapeSeq = (tonumber(farmState.damageEscapeSeq) or 0) + 1
+        local escapeSeq = farmState.damageEscapeSeq
+        farmState.damageEscapePending = true
+        farmState.origin = SAFE_ZONE_CFRAME
+        farmState.originSetBy = "safetySafeZone"
+        farmState.atTarget = false
+
+        -- Release the current farm lease without disabling any Auto toggle.
+        releaseFarmKeys()
+        local owner = App.State.autofarmOwner
+        if owner and App.Features.Arbiter and App.Features.Arbiter.release then
+            pcall(App.Features.Arbiter.release, owner, "safety_safe_zone_" .. tostring(reason))
+        end
+        App.State.autofarmOwner = nil
+        if App.Features.Arbiter then App.Features.Arbiter.ownerSince = 0 end
+        for _, modeKey in ipairs(FARM_MODE_KEYS) do
+            local mode = getModeState(modeKey)
+            mode.hasMoved = false
+        end
+
+        local okTeleport = pcall(function()
+            hrp.CFrame = SAFE_ZONE_CFRAME
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+        end)
+        if not okTeleport then
+            farmState.damageEscapePending = false
+            return false
+        end
+
+        if App.UI and App.UI.sendBindNotification then
+            local message = reason == "damage"
+                and "Damage received, teleporting to safe zone"
+                or "Another player can see you, teleporting to safe zone"
+            pcall(App.UI.sendBindNotification, message)
+        end
+        task.delay(SAFE_ZONE_ESCAPE_LOCK_SECONDS, function()
+            if isCurrentGen() and App.State.farm == farmState
+                and farmState.damageEscapeSeq == escapeSeq then
+                farmState.damageEscapePending = false
+            end
+        end)
+        return true
+    end
+
+    local function handleLocalDamage(newHealth, previousHealth, hum)
+        if type(newHealth) ~= "number" or type(previousHealth) ~= "number" then return end
+        if newHealth >= previousHealth or newHealth <= 0 then return end
+        triggerSafeZoneEscape("damage", hum)
+    end
+
     local function handleCharacterDeath(reason)
         farmLog("character %s: resetting autofarm locks", tostring(reason))
         releaseFarmKeys()
@@ -17498,14 +17667,23 @@ do
             setFarmNoFall(k, false)
         end
         App.State.farm.atTarget = false
+        App.State.farm.damageEscapePending = false
     end
     local function bindFarmChar(char)
         if humDiedConn then pcall(function() humDiedConn:Disconnect() end); humDiedConn = nil end
+        if humHealthConn then pcall(function() humHealthConn:Disconnect() end); humHealthConn = nil end
         if not char then return end
         local hum = char:FindFirstChildOfClass("Humanoid") or char:WaitForChild("Humanoid", 5)
         if hum then
             humDiedConn = hum.Died:Connect(function() handleCharacterDeath("died") end)
             modScope:trackConn(humDiedConn)
+            local previousHealth = hum.Health
+            humHealthConn = hum.HealthChanged:Connect(function(newHealth)
+                local oldHealth = previousHealth
+                previousHealth = newHealth
+                handleLocalDamage(newHealth, oldHealth, hum)
+            end)
+            modScope:trackConn(humHealthConn)
         end
     end
     if App.State.LocalPlayer then
@@ -17517,6 +17695,27 @@ do
             bindFarmChar(c)
         end))
     end
+
+    modScope:trackTask(task.spawn(function()
+        while App.State.isScriptActive and isCurrentGen() do
+            if isAfkWithAutoEnabled() and not (App.State.farm and App.State.farm.damageEscapePending == true) then
+                local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if hum and hum.Health > 0 and hrp and hrp.Parent
+                    and (hrp.Position - SAFE_ZONE_CFRAME.Position).Magnitude > SAFE_ZONE_IGNORE_RADIUS then
+                    local visible, observer = isLocalCharacterVisibleToOthers(char, hrp)
+                    if visible then
+                        farmLog("safety escape: local character has clear line of sight from %s", tostring(observer and observer.Name or "another player"))
+                        triggerSafeZoneEscape("visibility", hum)
+                    end
+                end
+                task.wait(0.35)
+            else
+                task.wait(1)
+            end
+        end
+    end))
 end
 
     -- Every caller places the character at the target before invoking this helper.
@@ -17524,16 +17723,24 @@ end
     -- repeatedly during the pickup loop caused visible repeated teleports.
     local function triggerAutofarmPrompt(hrp, prompt, fallbackPos, isEnabledFn, isDoneFn, interruptFn, renewFn)
         if not hrp or not hrp.Parent then return false, false end
+        local farmEscapeSeqAtStart = tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0
+        local function damageEscapeStarted()
+            local farmState = App.State.farm
+            return farmState and (tonumber(farmState.damageEscapeSeq) or 0) ~= farmEscapeSeqAtStart
+        end
+        if App.State.farm and App.State.farm.damageEscapePending == true then return false, true, "damage" end
         farmLog("triggerAutofarmPrompt start (prompt=%s)", tostring(prompt and prompt:GetFullName() or "nil"))
 
         local settleStart = os.clock()
         while (os.clock() - settleStart) < 0.22 and App.State.isScriptActive and isCurrentGen() and isEnabledFn() do
             if renewFn then renewFn() end
             if isDoneFn() then farmLog("triggerAutofarmPrompt done during settle"); return true, false end
+            if damageEscapeStarted() then farmLog("triggerAutofarmPrompt interrupted by damage escape during settle"); return false, true, "damage" end
             if interruptFn and interruptFn() then farmLog("triggerAutofarmPrompt interrupted during settle"); return false, true end
             task.wait(0.05)
         end
         if isDoneFn() then return true, false end
+        if damageEscapeStarted() then return false, true, "damage" end
         if not App.State.isScriptActive or not isCurrentGen() or not isEnabledFn() then
             return false, false
         end
@@ -17546,6 +17753,7 @@ end
             while (os.clock() - t0) < 0.35 and App.State.isScriptActive and isCurrentGen() and isEnabledFn() do
                 if renewFn then renewFn() end
                 if isDoneFn() then farmLog("triggerAutofarmPrompt done via fireproximityprompt"); return true, false end
+                if damageEscapeStarted() then farmLog("triggerAutofarmPrompt interrupted by damage escape after fireproximityprompt"); return false, true, "damage" end
                 if interruptFn and interruptFn() then farmLog("triggerAutofarmPrompt interrupted after fireproximityprompt"); return false, true end
                 task.wait(0.05)
             end
@@ -17565,9 +17773,11 @@ end
         local holdStart = os.clock()
         local retryCount = 0
         local interrupted = false
+        local interruptReason = nil
         while (os.clock() - holdStart) < holdDur and App.State.isScriptActive and isCurrentGen() and isEnabledFn() do
             if renewFn then renewFn() end
             if isDoneFn() then break end
+            if damageEscapeStarted() then interrupted = true; interruptReason = "damage"; break end
             if interruptFn and interruptFn() then interrupted = true; break end
             local elapsed = os.clock() - holdStart
             if type(fireproximityprompt) == "function" and ((retryCount == 0 and elapsed >= 0.7) or (retryCount == 1 and elapsed >= 1.6)) then
@@ -17581,8 +17791,8 @@ end
             pcall(function() App.Services.VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game) end)
         end
         local res = isDoneFn()
-        farmLog("triggerAutofarmPrompt finished (done=%s, interrupted=%s)", tostring(res), tostring(interrupted))
-        return res, interrupted
+        farmLog("triggerAutofarmPrompt finished (done=%s, interrupted=%s, reason=%s)", tostring(res), tostring(interrupted), tostring(interruptReason))
+        return res, interrupted, interruptReason
     end
 
 Farm.workerFns.autoBuild = function()
@@ -17686,8 +17896,10 @@ Farm.workerFns.autoBuild = function()
                             hrp.CFrame = CFrame.new(targetBtn.neon.Position)
                             hrp.AssemblyLinearVelocity = Vector3.zero
                             local tWait = os.clock()
-                            while (os.clock() - tWait) < 0.25 and App.State.settings.autoBuild and App.State.isScriptActive and isCurrentGen() do task.wait(0.05) end
+                            while (os.clock() - tWait) < 0.25 and App.State.settings.autoBuild and App.State.isScriptActive and isCurrentGen()
+                                and not (App.State.farm and App.State.farm.damageEscapePending == true) do task.wait(0.05) end
                             if targetBtn.model.Parent and targetBtn.neon.Parent and App.State.settings.autoBuild and hrp.Parent
+                                and not (App.State.farm and App.State.farm.damageEscapePending == true)
                                 and waitForOnFootBeforeAutoTeleport("autoBuild", targetBtn.model, "a build button", function()
                                     return targetBtn.model:IsDescendantOf(workspace) and targetBtn.neon.Parent ~= nil
                                 end) then
@@ -17715,7 +17927,8 @@ Farm.workerFns.autoBuild = function()
                     end
                     Arb.done(role)
                     local tWait = os.clock()
-                    while (os.clock() - tWait) < 1.0 and App.State.settings.autoBuild and App.State.isScriptActive and isCurrentGen() do
+                    while (os.clock() - tWait) < 1.0 and App.State.settings.autoBuild and App.State.isScriptActive and isCurrentGen()
+                        and not (App.State.farm and App.State.farm.damageEscapePending == true) do
                         task.wait(0.1)
                     end
                     if m.hasMoved then
@@ -17739,6 +17952,11 @@ modScope:trackTask(spawnSupervised("autofarm#1", Farm.workerFns.autoBuild))
 Farm.TWEEN_SPEED = 100
 function Farm.tweenTo(hrp, targetPos, speed, keepGoing)
     if not hrp or not hrp.Parent then return false end
+    local farmEscapeSeqAtStart = tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0
+    local function damageEscapeUnchanged()
+        local farmState = App.State.farm
+        return not farmState or (tonumber(farmState.damageEscapeSeq) or 0) == farmEscapeSeqAtStart
+    end
     local startPos = hrp.Position
     local rot = hrp.CFrame.Rotation
     local t0 = os.clock()
@@ -17746,7 +17964,7 @@ function Farm.tweenTo(hrp, targetPos, speed, keepGoing)
     local duration = math.max(dist / math.max(tonumber(speed) or Farm.TWEEN_SPEED, 1), 0.03)
     local hb = App.Services.RunService.Heartbeat
     while true do
-        if not hrp.Parent or not (keepGoing == nil or keepGoing()) then return false end
+        if not hrp.Parent or not damageEscapeUnchanged() or not (keepGoing == nil or keepGoing()) then return false end
         local a = (os.clock() - t0) / duration
         if a >= 1 then break end
         hrp.CFrame = CFrame.new(startPos:Lerp(targetPos, a)) * rot
@@ -17754,7 +17972,7 @@ function Farm.tweenTo(hrp, targetPos, speed, keepGoing)
         hrp.AssemblyAngularVelocity = Vector3.zero
         hb:Wait()
     end
-    if not hrp.Parent then return false end
+    if not hrp.Parent or not damageEscapeUnchanged() then return false end
     hrp.CFrame = CFrame.new(targetPos) * rot
     hrp.AssemblyLinearVelocity = Vector3.zero
     return true
@@ -17921,7 +18139,7 @@ local function runCollectibleMode(cfg)
                                 App.Features.Arbiter.release(key, "nearby_player_skip")
                             elseif App.State.settings[key] and isCurrentGen() then
                                 local prompt = targetObj:FindFirstChildWhichIsA("ProximityPrompt", true)
-                                local pickedUp, interrupted = triggerAutofarmPrompt(
+                                local pickedUp, interrupted, interruptReason = triggerAutofarmPrompt(
                                     hrp,
                                     prompt,
                                     part.Position,
@@ -17935,7 +18153,7 @@ local function runCollectibleMode(cfg)
                                     function() App.Features.Arbiter.renew(key) end
                                 )
                                 if interrupted then
-                                    if App.UI.sendBindNotification then App.UI.sendBindNotification(cfg.skipMsg) end
+                                    if interruptReason ~= "damage" and App.UI.sendBindNotification then App.UI.sendBindNotification(cfg.skipMsg) end
                                     tpToSafeOriginOrBase(hrp, key)
                                     App.Features.Arbiter.release(key, "interrupted_nearby")
                                 else
@@ -18738,7 +18956,6 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                         m.hasMoved = true
                         hrp.CFrame = CFrame.new(mainPartForTarget.Position + Vector3.new(0, 3, 0))
                         hrp.AssemblyLinearVelocity = Vector3.zero
-                        requestFarmStreamAsync(mainPartForTarget.Position, function() App.Features.Arbiter.renew("autoDrones") end)
 
                         if isDroneUnderground(targetObj, mainPartForTarget, collectibles, char) then
                             m.ignored[targetObj] = os.clock()
@@ -18750,11 +18967,21 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
 
                         local prompt = targetObj:FindFirstChildWhichIsA("ProximityPrompt", true)
                         if prompt then
+                            local damageEscapeSeqBeforePromptWait = tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0
                             local waitStart = os.clock()
-                            while not prompt.Enabled and os.clock() - waitStart < 3 and App.State.isScriptActive and App.State.settings.autoDrones and isCurrentGen() do
+                            while not prompt.Enabled and os.clock() - waitStart < 3 and App.State.isScriptActive
+                                and App.State.settings.autoDrones and isCurrentGen()
+                                and not (App.State.farm and App.State.farm.damageEscapePending == true)
+                                and (tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0) == damageEscapeSeqBeforePromptWait do
                                 App.Features.Arbiter.renew("autoDrones")
                                 hrp.AssemblyLinearVelocity = Vector3.zero
                                 task.wait(0.05)
+                            end
+                            if (App.State.farm and (App.State.farm.damageEscapePending == true
+                                or (tonumber(App.State.farm.damageEscapeSeq) or 0) ~= damageEscapeSeqBeforePromptWait)) then
+                                App.Features.Arbiter.done("autoDrones")
+                                task.wait(0.2)
+                                continue
                             end
                             task.wait(0.15)
 
