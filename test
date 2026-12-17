@@ -1,5 +1,5 @@
--- v2.0 beta 2
-local SCRIPT_VERSION = "v2.0 beta 2"
+-- v2.0 beta 2.2
+local SCRIPT_VERSION = "v2.0 beta 2.2"
 local App = {
     SCRIPT_VERSION = SCRIPT_VERSION,
     Services = {},
@@ -6362,34 +6362,10 @@ pcall(function()
     end
 end)
 
--- Convert legacy automatically generated TP_#### names to ordered Custom N labels.
--- Manually named entries are left untouched.
+-- Keep persisted names exactly as the user saved them. In particular, never
+-- auto-rename TP_#### keys: a user may have deliberately chosen that name.
+-- New entries are named Custom N by the Save Custom TP action below.
 local customTpLegacyNameMap = {}
-do
-    local legacyNames = {}
-    for name in pairs(App.State.shared.customTps) do
-        if type(name) == "string" and string.match(name, "^TP_%d%d%d%d$") then
-            table.insert(legacyNames, name)
-        end
-    end
-    table.sort(legacyNames)
-    for _, oldName in ipairs(legacyNames) do
-        local index = 1
-        local newName
-        repeat
-            newName = "Custom " .. tostring(index)
-            index = index + 1
-        until App.State.shared.customTps[newName] == nil
-
-        App.State.shared.customTps[newName] = App.State.shared.customTps[oldName]
-        App.State.shared.customTps[oldName] = nil
-        if App.State.shared.customTpFavorites[oldName] ~= nil then
-            App.State.shared.customTpFavorites[newName] = App.State.shared.customTpFavorites[oldName]
-            App.State.shared.customTpFavorites[oldName] = nil
-        end
-        customTpLegacyNameMap[oldName] = newName
-    end
-end
 App.State.shared.customTpLegacyNameMap = customTpLegacyNameMap
 
 App.State.shared.saveCustomTps = function()
@@ -6417,9 +6393,69 @@ local function getSortedCustomTpNames()
     return sorted
 end
 App.State.shared.getSortedCustomTpNames = getSortedCustomTpNames
-if next(customTpLegacyNameMap) ~= nil then
-    App.State.shared.saveCustomTps()
+
+local cTpRowPool = {}
+local function getCustomTpPosition(name)
+    if type(name) ~= "string" or name == "" then return nil end
+    local raw = App.State.shared.customTps and App.State.shared.customTps[name]
+    if typeof(raw) == "Vector3" then return raw end
+    if typeof(raw) == "CFrame" then return raw.Position end
+    if type(raw) == "table" then
+        local x = tonumber(raw.X or raw.x)
+        local y = tonumber(raw.Y or raw.y)
+        local z = tonumber(raw.Z or raw.z)
+        if x and y and z then return Vector3.new(x, y, z) end
+    end
+    return nil
 end
+
+local function updateCustomTpSelectionVisuals(animate)
+    for _, row in pairs(cTpRowPool) do
+        if row and row.Item and row.Item.Parent and row.Item.Visible then
+            local transparency = (row.name == App.State.shared.selectedCustomTp) and 0.2 or 1
+            if animate then
+                App.Services.TweenService:Create(row.ItemStroke,
+                    TweenInfo.new(0.25, Enum.EasingStyle.Sine, Enum.EasingDirection.Out),
+                    { Transparency = transparency }):Play()
+            else
+                row.ItemStroke.Transparency = transparency
+            end
+        end
+    end
+end
+
+local function setSelectedCustomTp(name)
+    if not getCustomTpPosition(name) then return false end
+    App.State.shared.selectedCustomTp = name
+    updateCustomTpSelectionVisuals(true)
+    return true
+end
+
+local function ensureSelectedCustomTp()
+    local current = App.State.shared.selectedCustomTp
+    if getCustomTpPosition(current) then return current end
+    for _, name in ipairs(getSortedCustomTpNames()) do
+        if getCustomTpPosition(name) then
+            App.State.shared.selectedCustomTp = name
+            updateCustomTpSelectionVisuals(false)
+            return name
+        end
+    end
+    App.State.shared.selectedCustomTp = nil
+    updateCustomTpSelectionVisuals(false)
+    return nil
+end
+
+local function getSelectedCustomTpPosition()
+    local name = ensureSelectedCustomTp()
+    if not name then return nil, nil end
+    return name, getCustomTpPosition(name)
+end
+
+App.State.shared.setSelectedCustomTp = setSelectedCustomTp
+App.State.shared.ensureSelectedCustomTp = ensureSelectedCustomTp
+App.State.shared.getSelectedCustomTpPosition = getSelectedCustomTpPosition
+ensureSelectedCustomTp()
 
 local tpRenameModal
 tpRenameModal = App.UI.Factories.createRenameModal({
@@ -6437,8 +6473,9 @@ tpRenameModal = App.UI.Factories.createRenameModal({
         local oldName = App.State.shared.targetRenameTp
         App.State.shared.customTps[newName] = App.State.shared.customTps[oldName]
         App.State.shared.customTps[oldName] = nil
-        if App.State.shared.selectedCustomTp == oldName then
-            App.State.shared.selectedCustomTp = newName
+        local wasSelected = App.State.shared.selectedCustomTp == oldName
+        if wasSelected then
+            App.State.shared.selectedCustomTp = nil
         end
         for legacyName, migratedName in pairs(App.State.shared.customTpLegacyNameMap or {}) do
             if migratedName == oldName then
@@ -6448,6 +6485,11 @@ tpRenameModal = App.UI.Factories.createRenameModal({
         if App.State.shared.customTpFavorites[oldName] ~= nil then
             App.State.shared.customTpFavorites[newName] = App.State.shared.customTpFavorites[oldName]
             App.State.shared.customTpFavorites[oldName] = nil
+        end
+        if wasSelected then
+            setSelectedCustomTp(newName)
+        else
+            ensureSelectedCustomTp()
         end
         App.State.shared.saveCustomTps()
         if tpRenameModal and tpRenameModal.Close then tpRenameModal.Close() else modal.Visible = false end
@@ -6491,7 +6533,6 @@ table.insert(App.State.scriptConnections, App.UI.Frame:GetPropertyChangedSignal(
     end
 end))
 
-local cTpRowPool = {}
 local function animateCustomTpRowIn(row)
     if not row or not row.Item or not row.Item.Parent then return end
     row.Item.Visible = true
@@ -6606,13 +6647,7 @@ local function getOrCreateCTpRow(idx)
         App.Services.TweenService:Create(pickStroke, TweenInfo.new(0.2, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Transparency = 1}):Play()
     end)
     SelectBtn.MouseButton1Click:Connect(function()
-        App.State.shared.selectedCustomTp = row.name
-        for _, r in ipairs(cTpRowPool) do
-            if r.Item and r.Item.Visible then
-                local targetTrans = (r.name == App.State.shared.selectedCustomTp) and 0.2 or 1
-                App.Services.TweenService:Create(r.ItemStroke, TweenInfo.new(0.3, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Transparency = targetTrans}):Play()
-            end
-        end
+        setSelectedCustomTp(row.name)
     end)
     EditBtn.MouseButton1Click:Connect(function()
         App.State.shared.targetRenameTp = row.name
@@ -6630,8 +6665,8 @@ local function getOrCreateCTpRow(idx)
         App.State.shared.customTps[nm] = nil
         App.State.shared.customTpFavorites[nm] = nil
         if App.State.shared.selectedCustomTp == nm then
-            local remaining = getSortedCustomTpNames()
-            App.State.shared.selectedCustomTp = remaining[1]
+            App.State.shared.selectedCustomTp = nil
+            ensureSelectedCustomTp()
         end
         App.State.shared.saveCustomTps()
         Item.ClipsDescendants = true
@@ -6662,9 +6697,7 @@ App.State.shared.refreshCustomTps = function()
         return
     end
     local sorted = getSortedCustomTpNames()
-    if not App.State.shared.selectedCustomTp or not App.State.shared.customTps[App.State.shared.selectedCustomTp] then
-        App.State.shared.selectedCustomTp = sorted[1]
-    end
+    ensureSelectedCustomTp()
     for idx, name in ipairs(sorted) do
         local isFav = App.State.shared.customTpFavorites[name] or false
         local row = getOrCreateCTpRow(idx)
@@ -8881,7 +8914,9 @@ do
                     if selectedName == "" or not (App.State.shared.customTps and App.State.shared.customTps[selectedName]) then
                         selectedName = nil
                     end
-                    App.State.shared.selectedCustomTp = selectedName
+                    if not App.State.shared.setSelectedCustomTp(selectedName) then
+                        App.State.shared.ensureSelectedCustomTp()
+                    end
                     if App.State.shared.refreshCustomTps then
                         App.State.shared.refreshCustomTps()
                     end
@@ -9030,7 +9065,9 @@ do
             for sk, sv in pairs(snapshot) do
                 settings[sk] = sv
             end
-            App.State.shared.selectedCustomTp = customTpSelectionSnapshot
+            if not App.State.shared.setSelectedCustomTp(customTpSelectionSnapshot) then
+                App.State.shared.ensureSelectedCustomTp()
+            end
             if App.State.shared.refreshCustomTps then
                 pcall(App.State.shared.refreshCustomTps)
             end
@@ -10000,9 +10037,13 @@ do
     g = App.UI.Factories.createGroup(App.UI.Pages.PlayerRight)
     App.UI.Factories.createDualActionButtons("TP to Custom", "Save custom TP", g,
         function()
-            if App.State.shared.selectedCustomTp and App.State.shared.customTps[App.State.shared.selectedCustomTp] and App.State.LocalPlayer.Character and App.State.LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
-                local pos = App.State.shared.customTps[App.State.shared.selectedCustomTp]
-                App.State.LocalPlayer.Character.HumanoidRootPart.CFrame = CFrame.new(pos.X, pos.Y, pos.Z)
+            local selectedName, pos = App.State.shared.getSelectedCustomTpPosition()
+            local character = App.State.LocalPlayer and App.State.LocalPlayer.Character
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+            if selectedName and pos and root then
+                root.CFrame = CFrame.new(pos)
+            elseif App.UI.sendBindNotification then
+                App.UI.sendBindNotification("No valid Custom TP selected", "red")
             end
         end,
         function()
@@ -10017,8 +10058,11 @@ do
                     customIndex = customIndex + 1
                 until App.State.shared.customTps[name] == nil
                 App.State.shared.customTps[name] = {X = pos.X, Y = pos.Y, Z = pos.Z}
-                if isFirst or not App.State.shared.selectedCustomTp or not App.State.shared.customTps[App.State.shared.selectedCustomTp] then
-                    App.State.shared.selectedCustomTp = name
+                local currentSelectedName = App.State.shared.getSelectedCustomTpPosition()
+                if isFirst or not currentSelectedName then
+                    App.State.shared.setSelectedCustomTp(name)
+                else
+                    App.State.shared.ensureSelectedCustomTp()
                 end
                 if App.State.shared.saveCustomTps then App.State.shared.saveCustomTps() end
                 if App.State.shared.refreshCustomTps then App.State.shared.refreshCustomTps() end
@@ -14084,11 +14128,15 @@ do
                     if key == "menuKey" then
                         continue
                     elseif key == "customTp" then
-                        if App.State.shared.selectedCustomTp and App.State.shared.customTps[App.State.shared.selectedCustomTp] and App.State.LocalPlayer.Character and App.State.LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
-                            local pos = App.State.shared.customTps[App.State.shared.selectedCustomTp]
-                            App.State.LocalPlayer.Character.HumanoidRootPart.CFrame = CFrame.new(pos.X, pos.Y, pos.Z)
+                        local selectedName, pos = App.State.shared.getSelectedCustomTpPosition()
+                        local character = App.State.LocalPlayer and App.State.LocalPlayer.Character
+                        local root = character and character:FindFirstChild("HumanoidRootPart")
+                        if selectedName and pos and root then
+                            root.CFrame = CFrame.new(pos)
+                            App.UI.sendBindNotification("Custom TP: " .. selectedName, true)
+                        else
+                            App.UI.sendBindNotification("No valid Custom TP selected", "red")
                         end
-                        App.UI.sendBindNotification("Custom TP", true)
                     elseif key == "tpBase" then
                         if type(App.State.shared.tpToBaseFunc) == "function" then
                             if App.State.shared.tpToBaseFunc() then
@@ -14774,7 +14822,7 @@ do
                     local token = now
                     table.insert(activeCalls, token)
                     task.spawn(function()
-                        pcall(function() App.State.LocalPlayer:RequestStreamAroundAsync(pos) end)
+                        pcall(function() App.State.LocalPlayer:RequestStreamAroundAsync(pos, 2.5) end)
                         for i = #activeCalls, 1, -1 do
                             if activeCalls[i] == token then
                                 table.remove(activeCalls, i)
@@ -16617,6 +16665,33 @@ App.Modules.run("features/autofarm", function(modScope)
     local Farm = App.Features.Farm
     Farm.workerFns = Farm.workerFns or {}
 
+    -- Wait for the streaming request to finish before searching for the target
+    -- prompt, but cap the wait so a stalled stream can never freeze the worker.
+    local function requestFarmStreamAsync(position, renewFn)
+        local player = App.State.LocalPlayer
+        if not player or typeof(position) ~= "Vector3" then return false end
+        local okMethod, method = pcall(function()
+            return player.RequestStreamAroundAsync
+        end)
+        if not okMethod or type(method) ~= "function" then return false end
+
+        local finished = false
+        local requestOk = false
+        task.spawn(function()
+            requestOk = pcall(function()
+                player:RequestStreamAroundAsync(position, 4)
+            end)
+            finished = true
+        end)
+
+        local deadline = os.clock() + 4.25
+        while not finished and os.clock() < deadline do
+            if type(renewFn) == "function" then pcall(renewFn) end
+            task.wait(0.05)
+        end
+        return finished and requestOk
+    end
+
     local FARM_MODE_KEYS = { "autoBuild", "autoCrates", "autoOil", "autoAirdrop", "autoDrones" }
     local MODE_TO_WORKER = {
         autoBuild = "autofarm#1",
@@ -17335,8 +17410,8 @@ function Farm.stopMode(name, reason)
     end
 
     if name == "autoDrones" and m.wasActive and not isDeathOrUnload then
-        -- Показываем карточку только после выключения Auto Drones.
-        -- Таймер carryUntil уже запущен в момент успешного подбора дрона.
+        -- Повторный вызов служит страховкой, если карточку не удалось создать сразу после подбора.
+        -- В обычном случае карточка уже отображается и этот вызов не создаёт дубликат.
         if m.droneTurnInPending then
             m.droneTurnInToken = (tonumber(m.droneTurnInToken) or 0) + 1
         end
@@ -18376,11 +18451,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                             else
                                 hrp.CFrame = CFrame.new(mainPartForTarget.Position + Vector3.new(0, 3, 0))
                                 hrp.AssemblyLinearVelocity = Vector3.zero
-                                pcall(function()
-                                    if App.State.LocalPlayer and App.State.LocalPlayer.RequestStreamAroundAsync then
-                                        App.State.LocalPlayer:RequestStreamAroundAsync(mainPartForTarget.Position)
-                                    end
-                                end)
+                                requestFarmStreamAsync(mainPartForTarget.Position, function() App.Features.Arbiter.renew("autoAirdrop") end)
 
                                 local prompt = targetObj:FindFirstChildWhichIsA("ProximityPrompt", true)
                                 if prompt then
@@ -18471,9 +18542,9 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
     local droneCountdownCard = nil
     local function showDroneCountdown()
         local m = getModeState("autoDrones")
-        if droneCountdownCard and droneCountdownCard.Parent then return end
+        if droneCountdownCard and droneCountdownCard.Parent then return true end
         local parent = App.UI and App.UI.NotifGui
-        if not parent or not parent.Parent then return end
+        if not parent or not parent.Parent then return false end
         local TS = App.Services.TweenService
         local card = Instance.new("Frame", parent)
         card.Name = "DroneCountdownCard"
@@ -18510,21 +18581,29 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
         end
 
         task.spawn(function()
-            local finished = false
             while App.State.isScriptActive and isCurrentGen() and card.Parent do
-                if App.State.settings.autoDrones then break end
-                local remaining = m.carryUntil - os.clock()
-                if remaining <= 0 then finished = true; break end
-                lbl.Text = string.format("Turn in drones after %ds", math.ceil(remaining))
-                task.wait(0.2)
-            end
-            if finished and App.State.isScriptActive and isCurrentGen() and card.Parent then
-                lbl.Text = "Turn in drones now"
-                m.droneTurnInPending = false
-                task.wait(2)
+                local remaining = (tonumber(m.carryUntil) or 0) - os.clock()
+                if remaining > 0 then
+                    lbl.Text = string.format("u can turn in drones after %ds", math.ceil(remaining))
+                    task.wait(0.2)
+                else
+                    lbl.Text = "Turn in drones now"
+                    local readyUntil = os.clock() + 2
+                    while os.clock() < readyUntil and App.State.isScriptActive and isCurrentGen() and card.Parent do
+                        -- If another drone is picked up while the ready notice is visible,
+                        -- keep the same card and restart its countdown instead of closing it.
+                        if (tonumber(m.carryUntil) or 0) > os.clock() then break end
+                        task.wait(0.1)
+                    end
+                    if (tonumber(m.carryUntil) or 0) <= os.clock() then
+                        m.droneTurnInPending = false
+                        break
+                    end
+                end
             end
             closeCard()
         end)
+        return true
     end
     Farm.showDroneCountdown = showDroneCountdown
 
@@ -18659,11 +18738,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                         m.hasMoved = true
                         hrp.CFrame = CFrame.new(mainPartForTarget.Position + Vector3.new(0, 3, 0))
                         hrp.AssemblyLinearVelocity = Vector3.zero
-                        pcall(function()
-                            if App.State.LocalPlayer and App.State.LocalPlayer.RequestStreamAroundAsync then
-                                App.State.LocalPlayer:RequestStreamAroundAsync(mainPartForTarget.Position)
-                            end
-                        end)
+                        requestFarmStreamAsync(mainPartForTarget.Position, function() App.Features.Arbiter.renew("autoDrones") end)
 
                         if isDroneUnderground(targetObj, mainPartForTarget, collectibles, char) then
                             m.ignored[targetObj] = os.clock()
@@ -18702,6 +18777,22 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                 if pickedUp then
                                     m.carryUntil = os.clock() + 20
                                     m.droneTurnInPending = true
+                                    -- Show/update the turn-in countdown immediately after a confirmed pickup,
+                                    -- without waiting for Auto Drones to be disabled.
+                                    if Farm.showDroneCountdown then
+                                        local okShown, shown = pcall(Farm.showDroneCountdown)
+                                        if not okShown or not shown then
+                                            task.spawn(function()
+                                                local retryUntil = os.clock() + 3
+                                                repeat
+                                                    if not App.State.isScriptActive or not isCurrentGen() or not m.droneTurnInPending then return end
+                                                    local okRetry, didShow = pcall(Farm.showDroneCountdown)
+                                                    if okRetry and didShow then return end
+                                                    task.wait(0.1)
+                                                until os.clock() >= retryUntil
+                                            end)
+                                        end
+                                    end
                                     task.wait(0.15)
                                     m.fails[targetObj] = 0
                                     m.lastTarget = nil
