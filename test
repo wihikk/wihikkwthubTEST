@@ -1121,6 +1121,7 @@ App.State.execState.tweenUnderground = function(hrp, targetCFrame, settingKey)
     return result
 end
 App.State.execState.sideWindowStack = {}
+App.State.execState.sideWindowCloseOverrides = setmetatable({}, { __mode = "k" })
 App.State.execState.getSideWindowPos = function(yOff, h)
     if App.State.execState.isMobile then
         local ap = App.UI.Frame.AbsolutePosition
@@ -1132,7 +1133,7 @@ App.State.execState.getSideWindowPos = function(yOff, h)
         if x + w > vp.X - 6 then
             x = math.max(6, ap.X + as.X - w)
         end
-        local y = math.clamp(ap.Y + (yOff or 0) * s, 10, math.max(10, vp.Y - ((h or 373) * s) - 10))
+        local y = math.clamp(ap.Y + (yOff or 0) * s, 10, math.max(10, vp.Y - ((h or 400) * s) - 10))
         return UDim2.new(0, x, 0, y)
     else
         return UDim2.new(0, App.UI.Frame.Position.X.Offset + App.UI.Frame.Size.X.Offset + 15, 0, App.UI.Frame.Position.Y.Offset + (yOff or 0))
@@ -1143,21 +1144,20 @@ end
 --   2 windows: two equal halves of the menu (newest on top)
 --   3 windows: three equal windows, newest on top, previous in the middle, oldest at the bottom
 App.State.execState.getSideSlotFor = function(index, count)
-    local menuH = App.State.execState.isMobile and 500 or 600
+    -- Keep side panels aligned to the real main-menu height.
+    local menuH = App.State.execState.isMobile and 400 or 550
     if count >= 3 then
-        -- three equal windows, centered on the menu with a small margin top and bottom
-        local gap = 12
-        local h = math.floor((menuH - 40) / 3)
+        local gap = 10
+        local h = math.floor((menuH - gap * 2) / 3)
         local startY = math.floor((menuH - (h * 3 + gap * 2)) / 2)
         return startY + (index - 1) * (h + gap), h
     end
     if count == 2 then
-        -- two equal halves of the menu, the lower one reaches the bottom edge
         local gap = 10
         local h = math.floor((menuH - gap) / 2)
         return (index - 1) * (h + gap), h
     end
-    return 0, 373
+    return 0, menuH
 end
 App.State.execState.getSideWindowSlot = function(win)
     local stack = App.State.execState.sideWindowStack
@@ -1204,9 +1204,23 @@ App.State.execState.openSideWindow = function(key, win, closeFn)
         end
     end
     while #stack >= 3 do
-        local evicted = table.remove(stack)
+        -- The oldest panel is the bottom panel. Close it by collapsing downward,
+        -- without the horizontal-left shrink used for a single isolated panel.
+        local evicted = stack[#stack]
+        if evicted and evicted.win then
+            App.State.execState.sideWindowCloseOverrides[evicted.win] = "down"
+        end
         if evicted and evicted.closeFn then
             pcall(evicted.closeFn)
+        end
+        if evicted and evicted.win then
+            App.State.execState.sideWindowCloseOverrides[evicted.win] = nil
+        end
+        for i = #stack, 1, -1 do
+            if stack[i].key == (evicted and evicted.key) then
+                table.remove(stack, i)
+                break
+            end
         end
     end
     table.insert(stack, 1, { key = key, win = win, closeFn = closeFn })
@@ -1223,16 +1237,40 @@ App.State.execState.openSideWindow = function(key, win, closeFn)
 end
 App.State.execState.closeSideWindow = function(key, win, isOpenFn)
     local stack = App.State.execState.sideWindowStack
+    local originalCount = #stack
+    local originalIndex = nil
     local curH = (win and win.Size.Y.Offset > 0) and win.Size.Y.Offset or 373
     for i = #stack, 1, -1 do
         if stack[i].key == key then
-            local _, h = App.State.execState.getSideSlotFor(i, #stack)
+            originalIndex = i
+            local _, h = App.State.execState.getSideSlotFor(i, originalCount)
             curH = h
             table.remove(stack, i)
+            break
         end
     end
     if win then
-        local tw = App.Services.TweenService:Create(win, TweenInfo.new(0.3, Enum.EasingStyle.Sine, Enum.EasingDirection.In), {Size = UDim2.new(0, 0, 0, curH)})
+        local direction = App.State.execState.sideWindowCloseOverrides[win]
+        if not direction and originalCount >= 2 and originalIndex then
+            -- Upper/middle panels collapse upward; the bottom panel collapses down.
+            direction = (originalIndex < originalCount) and "up" or "down"
+        end
+        App.State.execState.sideWindowCloseOverrides[win] = nil
+
+        local targetProps
+        if direction == "up" or direction == "down" then
+            local scale = App.State.execState.isMobile and App.State.execState.mobileScale or 1
+            local shift = curH * scale * (direction == "down" and 1 or -1)
+            targetProps = {
+                Position = UDim2.new(win.Position.X.Scale, win.Position.X.Offset,
+                    win.Position.Y.Scale, win.Position.Y.Offset + shift),
+                Size = UDim2.new(0, 346, 0, 0)
+            }
+        else
+            -- Preserve the original leftward close for a lone side window.
+            targetProps = { Size = UDim2.new(0, 0, 0, curH) }
+        end
+        local tw = App.Services.TweenService:Create(win, TweenInfo.new(0.3, Enum.EasingStyle.Sine, Enum.EasingDirection.In), targetProps)
         table.insert(App.State.activeTweens, tw)
         tw:Play()
         local twConn
@@ -2349,10 +2387,13 @@ App.Features.isPlayerNearby = function(pos, maxDist, ignorePlayer, checkLOS, tar
             local humanoid = character:FindFirstChildOfClass("Humanoid")
             if root and humanoid and humanoid.Health > 0 then
                 local distance = (root.Position - pos).Magnitude
-                if distance <= (tonumber(maxDist) or 200) then return true end
+                local inConfiguredRadius = distance <= (tonumber(maxDist) or 200)
                 local seat = humanoid.SeatPart
                 local maxLosDistance = (seat ~= nil or humanoid.Sit) and 750 or 1200
-                if checkLOS and distance < maxLosDistance then
+                -- With LOS enabled, radius alone is never sufficient: a wall blocks
+                -- the nearby-player check even when the player is very close.
+                if inConfiguredRadius or (checkLOS and distance < maxLosDistance) then
+                    if not checkLOS then return true end
                     local eyePart = character:FindFirstChild("Head") or root
                     local rayParams = App.State.execState._threatRayParams
                     if not rayParams then
@@ -2372,6 +2413,7 @@ App.Features.isPlayerNearby = function(pos, maxDist, ignorePlayer, checkLOS, tar
                     local okRay, hit = pcall(function()
                         return workspace:Raycast(eyePart.Position, destPos - eyePart.Position, rayParams)
                     end)
+                    -- A failed raycast is treated as blocked/unknown, never as clear LOS.
                     if okRay and not hit then return true end
                 end
             end
@@ -4554,10 +4596,21 @@ function App.UI.Factories.createRenameModal(opts)
         runValidation(inputBox.Text)
     end)
 
-    changeBtn.MouseButton1Click:Connect(function()
+    local isSubmitting = false
+    local function submitRename()
+        if isSubmitting or not isModalOpen then return end
         if not runValidation(inputBox.Text) then return end
+        isSubmitting = true
         if opts.onConfirm then
             opts.onConfirm(inputBox.Text, modal)
+        end
+        isSubmitting = false
+    end
+
+    changeBtn.MouseButton1Click:Connect(submitRename)
+    inputBox.FocusLost:Connect(function(enterPressed)
+        if enterPressed then
+            submitRename()
         end
     end)
 
@@ -4569,6 +4622,7 @@ function App.UI.Factories.createRenameModal(opts)
         Close = closeModal,
         Open = function(initialText)
             isModalOpen = true
+            isSubmitting = false
             inputBox.Text = initialText or ""
             warningLbl.Visible = false
             warningLbl.TextTransparency = 1
@@ -4626,7 +4680,8 @@ function App.UI.Factories.createSideWindowShell(opts)
     closeBtn.TextSize = 14
 
     local scroll = Instance.new("ScrollingFrame", win)
-    scroll.Size = UDim2.new(1, -24, 1, opts.scrollHeightOffset or -50)
+    -- Keep the scrollbar outside the hover-outline area so right edges are never clipped.
+    scroll.Size = UDim2.new(1, -34, 1, opts.scrollHeightOffset or -50)
     scroll.Position = UDim2.new(0, 12, 0, opts.scrollY or 30)
     scroll.BackgroundColor3 = App.UI.Theme.Background
     scroll.BackgroundTransparency = 1
@@ -6306,11 +6361,64 @@ pcall(function()
         end
     end
 end)
+
+-- Convert legacy automatically generated TP_#### names to ordered Custom N labels.
+-- Manually named entries are left untouched.
+local customTpLegacyNameMap = {}
+do
+    local legacyNames = {}
+    for name in pairs(App.State.shared.customTps) do
+        if type(name) == "string" and string.match(name, "^TP_%d%d%d%d$") then
+            table.insert(legacyNames, name)
+        end
+    end
+    table.sort(legacyNames)
+    for _, oldName in ipairs(legacyNames) do
+        local index = 1
+        local newName
+        repeat
+            newName = "Custom " .. tostring(index)
+            index = index + 1
+        until App.State.shared.customTps[newName] == nil
+
+        App.State.shared.customTps[newName] = App.State.shared.customTps[oldName]
+        App.State.shared.customTps[oldName] = nil
+        if App.State.shared.customTpFavorites[oldName] ~= nil then
+            App.State.shared.customTpFavorites[newName] = App.State.shared.customTpFavorites[oldName]
+            App.State.shared.customTpFavorites[oldName] = nil
+        end
+        customTpLegacyNameMap[oldName] = newName
+    end
+end
+App.State.shared.customTpLegacyNameMap = customTpLegacyNameMap
+
 App.State.shared.saveCustomTps = function()
     if type(writefile) == "function" then
         pcall(writefile, "Player_CustomTPs.json", App.Services.HttpService:JSONEncode(App.State.shared.customTps))
         pcall(writefile, "Player_CustomTPFavs.json", App.Services.HttpService:JSONEncode(App.State.shared.customTpFavorites))
     end
+end
+local function getSortedCustomTpNames()
+    local sorted = {}
+    for name in pairs(App.State.shared.customTps or {}) do
+        if type(name) == "string" then table.insert(sorted, name) end
+    end
+    table.sort(sorted, function(a, b)
+        local af = App.State.shared.customTpFavorites[a] == true
+        local bf = App.State.shared.customTpFavorites[b] == true
+        if af ~= bf then return af end
+        local aIndex = tonumber(string.match(a, "^Custom (%d+)$"))
+        local bIndex = tonumber(string.match(b, "^Custom (%d+)$"))
+        if aIndex and bIndex and aIndex ~= bIndex then return aIndex < bIndex end
+        if aIndex and not bIndex then return true end
+        if not aIndex and bIndex then return false end
+        return string.lower(a) < string.lower(b)
+    end)
+    return sorted
+end
+App.State.shared.getSortedCustomTpNames = getSortedCustomTpNames
+if next(customTpLegacyNameMap) ~= nil then
+    App.State.shared.saveCustomTps()
 end
 
 local tpRenameModal
@@ -6326,11 +6434,20 @@ tpRenameModal = App.UI.Factories.createRenameModal({
     end,
     onConfirm = function(newName, modal)
         if newName == "" or newName == App.State.shared.targetRenameTp or App.State.shared.customTps[newName] then return end
-        App.State.shared.customTps[newName] = App.State.shared.customTps[App.State.shared.targetRenameTp]
-        App.State.shared.customTps[App.State.shared.targetRenameTp] = nil
-        if App.State.shared.customTpFavorites[App.State.shared.targetRenameTp] ~= nil then
-            App.State.shared.customTpFavorites[newName] = App.State.shared.customTpFavorites[App.State.shared.targetRenameTp]
-            App.State.shared.customTpFavorites[App.State.shared.targetRenameTp] = nil
+        local oldName = App.State.shared.targetRenameTp
+        App.State.shared.customTps[newName] = App.State.shared.customTps[oldName]
+        App.State.shared.customTps[oldName] = nil
+        if App.State.shared.selectedCustomTp == oldName then
+            App.State.shared.selectedCustomTp = newName
+        end
+        for legacyName, migratedName in pairs(App.State.shared.customTpLegacyNameMap or {}) do
+            if migratedName == oldName then
+                App.State.shared.customTpLegacyNameMap[legacyName] = newName
+            end
+        end
+        if App.State.shared.customTpFavorites[oldName] ~= nil then
+            App.State.shared.customTpFavorites[newName] = App.State.shared.customTpFavorites[oldName]
+            App.State.shared.customTpFavorites[oldName] = nil
         end
         App.State.shared.saveCustomTps()
         if tpRenameModal and tpRenameModal.Close then tpRenameModal.Close() else modal.Visible = false end
@@ -6375,6 +6492,22 @@ table.insert(App.State.scriptConnections, App.UI.Frame:GetPropertyChangedSignal(
 end))
 
 local cTpRowPool = {}
+local function animateCustomTpRowIn(row)
+    if not row or not row.Item or not row.Item.Parent then return end
+    row.Item.Visible = true
+    row.Item.ClipsDescendants = true
+    row.Item.Size = UDim2.new(1, -12, 0, 0)
+    row.Item.BackgroundTransparency = 1
+    local tween = App.Services.TweenService:Create(row.Item,
+        TweenInfo.new(0.24, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+        { Size = UDim2.new(1, -12, 0, 28), BackgroundTransparency = 0 })
+    tween.Completed:Connect(function(state)
+        if state == Enum.PlaybackState.Completed and row.Item and row.Item.Parent then
+            row.Item.ClipsDescendants = false
+        end
+    end)
+    tween:Play()
+end
 local function getOrCreateCTpRow(idx)
     local row = cTpRowPool[idx]
     if row and row.Item and row.Item.Parent == CTpScroll then
@@ -6497,7 +6630,8 @@ local function getOrCreateCTpRow(idx)
         App.State.shared.customTps[nm] = nil
         App.State.shared.customTpFavorites[nm] = nil
         if App.State.shared.selectedCustomTp == nm then
-            App.State.shared.selectedCustomTp = nil
+            local remaining = getSortedCustomTpNames()
+            App.State.shared.selectedCustomTp = remaining[1]
         end
         App.State.shared.saveCustomTps()
         Item.ClipsDescendants = true
@@ -6527,18 +6661,18 @@ App.State.shared.refreshCustomTps = function()
     if not App.State.shared._customTpBuilt then
         return
     end
-    local sorted = {}
-    for k, _ in pairs(App.State.shared.customTps) do table.insert(sorted, k) end
-    table.sort(sorted, function(a, b)
-        local af = App.State.shared.customTpFavorites[a] or false
-        local bf = App.State.shared.customTpFavorites[b] or false
-        if af == bf then return a < b end
-        return af and not bf
-    end)
+    local sorted = getSortedCustomTpNames()
+    if not App.State.shared.selectedCustomTp or not App.State.shared.customTps[App.State.shared.selectedCustomTp] then
+        App.State.shared.selectedCustomTp = sorted[1]
+    end
     for idx, name in ipairs(sorted) do
         local isFav = App.State.shared.customTpFavorites[name] or false
         local row = getOrCreateCTpRow(idx)
+        local previousName = row.name
         row.name = name
+        if previousName ~= name then
+            animateCustomTpRowIn(row)
+        end
         row.Item.LayoutOrder = idx
         row.SelectBtn.Text = name
         row.ItemStroke.Color = App.UI.Theme.Accent
@@ -8167,6 +8301,54 @@ do
         if type(writefile) == "function" then pcall(writefile, "Player_Favorites.json", App.Services.HttpService:JSONEncode(App.State.favorites)) end
     end
 
+    local LAST_SELECTED_CONFIG_FILE = "Player_LastSelectedConfig.txt"
+    local lastSelectedConfigName = nil
+    pcall(function()
+        if type(readfile) == "function" and type(isfile) == "function" then
+            local okExists, exists = pcall(isfile, LAST_SELECTED_CONFIG_FILE)
+            if okExists and exists then
+                local okRead, raw = pcall(readfile, LAST_SELECTED_CONFIG_FILE)
+                if okRead and type(raw) == "string" then
+                    lastSelectedConfigName = sanitizeCfgName(raw:gsub("[%r%n]", ""))
+                end
+            end
+        end
+    end)
+    local function persistLastSelectedConfig(name)
+        local clean = sanitizeCfgName(name)
+        if not clean then return false end
+        lastSelectedConfigName = clean
+        if type(writefile) == "function" then
+            local okWrite = pcall(writefile, LAST_SELECTED_CONFIG_FILE, clean)
+            return okWrite
+        end
+        return false
+    end
+    local function clearLastSelectedConfig(name)
+        if name and lastSelectedConfigName ~= name then return end
+        lastSelectedConfigName = nil
+        if type(delfile) == "function" then
+            pcall(delfile, LAST_SELECTED_CONFIG_FILE)
+        elseif type(writefile) == "function" then
+            pcall(writefile, LAST_SELECTED_CONFIG_FILE, "")
+        end
+    end
+    local function chooseStartupConfig(validNames)
+        local exists = {}
+        for _, name in ipairs(validNames) do exists[name] = true end
+        if lastSelectedConfigName and exists[lastSelectedConfigName] and App.State.favorites[lastSelectedConfigName] then
+            return lastSelectedConfigName
+        end
+        -- A favorite takes precedence over a previously selected non-favorite.
+        for _, name in ipairs(validNames) do
+            if App.State.favorites[name] then return name end
+        end
+        if lastSelectedConfigName and exists[lastSelectedConfigName] then
+            return lastSelectedConfigName
+        end
+        return validNames[1]
+    end
+
     local ConfigTextBox
     ConfigTextBox = App.UI.Factories.createTextBox("Config Name...", ConfigGroup, function(txt)
         if txt == "" then return end
@@ -8294,6 +8476,9 @@ do
                 currentConfigName = cleanNew
                 if ConfigTextBox then ConfigTextBox.Text = cleanNew end
             end
+            if lastSelectedConfigName == cleanOld then
+                persistLastSelectedConfig(cleanNew)
+            end
             if cfgRenameModal and cfgRenameModal.Close then cfgRenameModal.Close() else modal.Visible = false end
             if refreshConfigs then refreshConfigs(true) end
         end
@@ -8342,6 +8527,7 @@ do
         accentG = { type = "number", min = 0, max = 255 },
         accentB = { type = "number", min = 0, max = 255 },
         binds = "table", whitelist = "table", crateWhitelist = "table",
+        selectedCustomTp = "string",
         rageSilentAim = "boolean", rageWallbang = "boolean", rageWallCheck = "boolean",
         rageTracers = "boolean", rageNoRecoil = "boolean", rageNoSpread = "boolean",
         rageGunKillAura = "boolean", rageCramKillAura = "boolean", rageRocketSpam = "boolean",
@@ -8650,6 +8836,7 @@ do
         perfSetContext("config", "snapshot settings")
         local tSnapshot = os.clock()
         local snapshot = deepCopySimple(settings)
+        local customTpSelectionSnapshot = App.State.shared.selectedCustomTp
         perfDuration("deepCopy settings", tSnapshot, 4)
         local okTx, txErr = pcall(function()
             perfSetContext("config", "prepare apply keys")
@@ -8685,6 +8872,19 @@ do
                 local v = pending[k]
                 if DEFERRED_AUTO_KEYS[k] then
                     deferredAutoPending[k] = v
+                elseif k == "selectedCustomTp" then
+                    local selectedName = v
+                    local legacyMap = App.State.shared.customTpLegacyNameMap
+                    if type(legacyMap) == "table" and legacyMap[selectedName] then
+                        selectedName = legacyMap[selectedName]
+                    end
+                    if selectedName == "" or not (App.State.shared.customTps and App.State.shared.customTps[selectedName]) then
+                        selectedName = nil
+                    end
+                    App.State.shared.selectedCustomTp = selectedName
+                    if App.State.shared.refreshCustomTps then
+                        App.State.shared.refreshCustomTps()
+                    end
                 elseif k == "binds" then
                     local bIdx = 0
                     for bindK, keyEnum in pairs(v) do
@@ -8830,6 +9030,10 @@ do
             for sk, sv in pairs(snapshot) do
                 settings[sk] = sv
             end
+            App.State.shared.selectedCustomTp = customTpSelectionSnapshot
+            if App.State.shared.refreshCustomTps then
+                pcall(App.State.shared.refreshCustomTps)
+            end
             for bk in pairs(ALLOWED_BIND_SCHEMA) do
                 if App.State.uiUpdaters["bind_" .. bk] then
                     local okRb, errRb = pcall(App.State.uiUpdaters["bind_" .. bk])
@@ -8884,6 +9088,7 @@ do
                 return
             end
             local toSave = { __timestamp = os.time(), __schemaVersion = SUPPORTED_SCHEMA_VERSION }
+            toSave.selectedCustomTp = App.State.shared.selectedCustomTp or ""
             for k, v in pairs(App.State.settings) do
                 if k == "binds" then
                     toSave.binds = {}
@@ -9016,6 +9221,7 @@ do
                 end
                 return
             end
+            persistLastSelectedConfig(cleanName)
             if mainExisted then
                 pendingUpdatedConfig = cleanName
                 pendingNewConfig = nil
@@ -9041,7 +9247,7 @@ do
     ConfigListWrapper.BackgroundTransparency = 1
 
     local ConfigList = Instance.new("ScrollingFrame", ConfigListWrapper)
-    ConfigList.Size = UDim2.new(1, -24, 1, -10)
+    ConfigList.Size = UDim2.new(1, -34, 1, -10)
     ConfigList.Position = UDim2.new(0, 12, 0, 5)
     ConfigList.BackgroundColor3 = App.UI.Theme.OffColor
     ConfigList.BorderSizePixel = 0
@@ -9282,6 +9488,7 @@ do
                     SelectBtn.MouseButton1Click:Connect(function()
                         if string.find(cfgName, "%[BROKEN%]") then return end
                         currentConfigName = realName
+                        persistLastSelectedConfig(realName)
                         if ConfigTextBox then ConfigTextBox.Text = realName end
                         for _, child in ipairs(ConfigList:GetChildren()) do
                             if child:IsA("Frame") then
@@ -9340,6 +9547,9 @@ do
                         if currentConfigName == cleanDel then
                             currentConfigName = "default"
                             if ConfigTextBox then ConfigTextBox.Text = "" end
+                        end
+                        if lastSelectedConfigName == cleanDel then
+                            clearLastSelectedConfig(cleanDel)
                         end
                         Item.ClipsDescendants = true
                         SelectBtn.Active = false
@@ -9638,7 +9848,7 @@ do
                         return aFav and not bFav
                     end)
                     if #validNames > 0 then
-                        currentConfigName = validNames[1]
+                        currentConfigName = chooseStartupConfig(validNames) or validNames[1]
                         if ConfigTextBox then ConfigTextBox.Text = currentConfigName end
                     end
                 end
@@ -9798,9 +10008,14 @@ do
         function()
             if App.State.LocalPlayer.Character and App.State.LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
                 local pos = App.State.LocalPlayer.Character.HumanoidRootPart.CFrame
-                local name = "TP_" .. tostring(math.random(1000,9999))
                 if not App.State.shared.customTps then App.State.shared.customTps = {} end
                 local isFirst = (next(App.State.shared.customTps) == nil)
+                local customIndex = 1
+                local name
+                repeat
+                    name = "Custom " .. tostring(customIndex)
+                    customIndex = customIndex + 1
+                until App.State.shared.customTps[name] == nil
                 App.State.shared.customTps[name] = {X = pos.X, Y = pos.Y, Z = pos.Z}
                 if isFirst or not App.State.shared.selectedCustomTp or not App.State.shared.customTps[App.State.shared.selectedCustomTp] then
                     App.State.shared.selectedCustomTp = name
