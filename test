@@ -1,4 +1,4 @@
--- v2.0 beta 3
+-- v2.0 beta 4
 local SCRIPT_VERSION = "v2.0 beta 2.13"
 local App = {
     SCRIPT_VERSION = SCRIPT_VERSION,
