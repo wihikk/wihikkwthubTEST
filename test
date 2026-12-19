@@ -1,4 +1,4 @@
-local SCRIPT_VERSION = "v2.0 beta 4"
+local SCRIPT_VERSION = "v2.0 beta 4.1"
 local App = {
     SCRIPT_VERSION = SCRIPT_VERSION,
     Services = {},
@@ -1675,13 +1675,13 @@ perfSetContext("startup", "module: core/state.lua")
 do
 App.State.settings = {
     aimbot = false, aimbotTarget = "Head", wallCheck = false, noAimbotOnFriends = false, fovEnabled = true, fov = 120, smoothness = 0,
-    predict = true, predictStrength = 5, autoPredict = false, autoPredictCalibration = 3100,
+    predict = false, predictStrength = 5, autoPredict = true, autoPredictCalibration = 3100,
     shootWhileSprinting = false, hitboxExpander = false, hitboxSize = 5, noFlash = false,
     esp = true, espBoxes = true, espHealth = true, espDist = true, espNames = true, espTeams = true, espTeamsWhite = false, weapon = true,
     tracers = false, chams = false, chamsPriority = "Character", espMaxDist = 1500, clickTp = false,
     vehicleEsp = false, vehicleEspTypes = { tank = true, plane = true, helicopter = true, boat = true, vehicle = true, hovercraft = true }, submarineEsp = App.State.isWarTycoon, uavEsp = App.State.isWarTycoon,
     ugvEsp = App.State.isWarTycoon, droneEsp = App.State.isWarTycoon, explosivesEsp = true, showTeamVehicles = false,
-    teamCheck = true, noclip = false, fly = false, vehicleFly = false, flySpeed = 250,
+    teamCheck = true, noclip = false, fly = false, vehicleFly = false, flySpeed = 250, vehicleFlySpeed = 250,
     infiniteJump = false, customWalkspeed = false, walkspeedValue = 100, freeCam = false, freeCamSpeed = 100, customFovToggle = false, customFovValue = 70, disableGunZoom = false, disableVehicleZoom = false, hideScriptInterface = false, collapseMenuOnLaunch = false, muteMusicUntilTeam = false,
     autoAirdrop = false, airdropTypes = { medal = true, research = true, money = true, oil = true },
     autoCrates = false, autoOil = false, autoMunitions = false, munitionsDestination = "money", cratesDestination = "money", oilDestination = "money",
@@ -1696,6 +1696,18 @@ App.State.settings = {
     ca_enabled = false, ca_type = "Dot", ca_colorR = 255, ca_colorG = 255, ca_colorB = 255, ca_size = 5,
     accentR = 255, accentG = 255, accentB = 255
 }
+
+-- Immutable baseline used by Misc -> Reset All Settings.
+local function cloneSettingsValue(value, seen)
+    if type(value) ~= "table" then return value end
+    seen = seen or {}
+    if seen[value] then return seen[value] end
+    local copy = {}
+    seen[value] = copy
+    for k, v in pairs(value) do copy[cloneSettingsValue(k, seen)] = cloneSettingsValue(v, seen) end
+    return copy
+end
+App.State.defaultSettings = cloneSettingsValue(App.State.settings)
 
 -- Equipped weapon registry. Utility/tools listed below are deliberately excluded.
 App.State.weaponTools = {}
@@ -9824,9 +9836,9 @@ do
         aimbot = "boolean", wallCheck = "boolean", noAimbotOnFriends = "boolean", teamCheck = "boolean", fovEnabled = "boolean",
         fov = { type = "number", min = 20, max = 350 }, smoothness = { type = "number", min = 0, max = 100 },
         predict = "boolean", predictStrength = { type = "number", min = 1, max = 100 },
-        autoPredict = "boolean", autoPredictCalibration = { type = "number", min = 2750, max = 3250 },
+        autoPredict = "boolean", autoPredictCalibration = { type = "number", min = 3000, max = 3200 },
         hitboxExpander = "boolean", hitboxSize = { type = "number", min = 2, max = 50 }, noFlash = "boolean", clickTp = "boolean",
-        fly = "boolean", vehicleFly = "boolean", flySpeed = { type = "number", min = 5, max = 1000 },
+        fly = "boolean", vehicleFly = "boolean", flySpeed = { type = "number", min = 5, max = 1000 }, vehicleFlySpeed = { type = "number", min = 5, max = 1000 },
         noclip = "boolean", infiniteJump = "boolean", customWalkspeed = "boolean",
         walkspeedValue = { type = "number", min = 16, max = 1000 }, freeCam = "boolean",
         freeCamSpeed = { type = "number", min = 5, max = 1000 }, customFovToggle = "boolean",
@@ -10412,6 +10424,39 @@ do
     local pendingUpdatedConfig = nil
     local pendingNewConfig = nil
     local queuedForceRefresh = false
+
+    -- Some executors expose isfile inconsistently (or omit it entirely), even
+    -- though listfiles can still enumerate configs. Detect an existing config
+    -- through both APIs so saving over it reliably produces the "Updated" tag.
+    local function configAlreadyExists(configPath, configName)
+        if type(isfile) == "function" then
+            local okExists, exists = pcall(isfile, configPath)
+            if okExists and exists == true then return true end
+        end
+
+        if type(listfiles) == "function" then
+            local okList, files = pcall(listfiles, "")
+            if okList and type(files) == "table" then
+                local expectedName = string.lower("PlayerCfg_" .. tostring(configName) .. ".json")
+                for _, entry in ipairs(files) do
+                    local normalized = string.gsub(tostring(entry), "\\", "/")
+                    local baseName = string.match(normalized, "([^/]+)$") or normalized
+                    if string.lower(baseName) == expectedName then
+                        return true
+                    end
+                end
+            end
+        end
+
+        -- Last-resort probe for executors whose listfiles implementation is
+        -- unavailable but whose readfile implementation can read existing files.
+        if type(readfile) == "function" then
+            local okRead, existingData = pcall(readfile, configPath)
+            if okRead and type(existingData) == "string" and existingData ~= "" then return true end
+        end
+        return false
+    end
+
     App.UI.Factories.createDualActionButtons("Save Config", "Load Config", ConfigGroup, 
         function()
             if isSavingConfig then return end
@@ -10446,7 +10491,6 @@ do
             end
             local hasWrite = (type(writefile) == "function")
             local hasRead = (type(readfile) == "function")
-            local hasIsFile = (type(isfile) == "function")
             local hasDel = (type(delfile) == "function")
             local hasRename = (type(renamefile) == "function")
             if not hasWrite or not hasRead then
@@ -10474,13 +10518,9 @@ do
             end
 
             -- Step 2: Back up existing main config if present
-            local mainExisted = false
+            local mainExisted = configAlreadyExists(savePath, cleanName)
             local prevData = nil
             local hasBackup = false
-            if hasIsFile then
-                local okEx, ex = pcall(isfile, savePath)
-                if okEx and ex then mainExisted = true end
-            end
             if mainExisted then
                 local okPrev, readPrev = pcall(readfile, savePath)
                 if not okPrev or type(readPrev) ~= "string" then
@@ -10603,6 +10643,57 @@ do
     CListLayout.SortOrder = Enum.SortOrder.LayoutOrder
     CListLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
     CListLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function() ConfigList.CanvasSize = UDim2.new(0, 0, 0, CListLayout.AbsoluteContentSize.Y + 10) end)
+
+    App.UI.Factories.createActionButton("Reset All Settings", ConfigGroup, function()
+        local defaults = App.State.defaultSettings
+        if type(defaults) ~= "table" then
+            warn("[settings] default settings snapshot is unavailable")
+            if App.UI.sendBindNotification then App.UI.sendBindNotification("Reset failed: defaults unavailable", "red") end
+            return
+        end
+        App.State.isApplyingConfig = true
+        local function cloneResetValue(value, seen)
+            if type(value) ~= "table" then return value end
+            seen = seen or {}
+            if seen[value] then return seen[value] end
+            local copy = {}
+            seen[value] = copy
+            for k, v in pairs(value) do
+                copy[cloneResetValue(k, seen)] = cloneResetValue(v, seen)
+            end
+            return copy
+        end
+        local okReset, resetErr = xpcall(function()
+            -- Mutate the existing table so every module holding its reference stays valid.
+            for key in pairs(App.State.settings) do
+                if defaults[key] == nil then App.State.settings[key] = nil end
+            end
+            for key, value in pairs(defaults) do
+                App.State.settings[key] = cloneResetValue(value)
+            end
+            -- Force every registered control to repaint and run its state callback.
+            for key, value in pairs(defaults) do
+                local updater = App.State.uiUpdaters and App.State.uiUpdaters[key]
+                if type(updater) == "function" then
+                    local okUi, errUi = pcall(updater, value)
+                    if not okUi then warn(string.format("[settings] reset updater failed for %s: %s", tostring(key), tostring(errUi))) end
+                end
+            end
+        end, function(err)
+            return (debug and debug.traceback) and debug.traceback(tostring(err), 2) or tostring(err)
+        end)
+        App.State.isApplyingConfig = false
+        if not okReset then
+            warn("[settings] Reset All Settings failed: " .. tostring(resetErr))
+            if App.UI.sendBindNotification then App.UI.sendBindNotification("Reset failed; see executor console", "red") end
+            return
+        end
+        if App.Features and App.Features.syncAutoExecute then
+            pcall(App.Features.syncAutoExecute, App.State.settings.autoExecute)
+        end
+        if App.UI.sendBindNotification then App.UI.sendBindNotification("All settings restored to defaults", "green") end
+        print("[settings] Reset All Settings completed")
+    end)
 
     local lastConfigsHash = ""
     local lastRawFilesHash = ""
@@ -11316,15 +11407,6 @@ do
     App.UI.Factories.createToggle(App.State.isWarTycoon and "Aimbot & Silent Aim FOV" or "Aimbot FOV", g, "fovEnabled")
     App.UI.Factories.createSlider("FOV Size", g, 20, 350, App.State.settings.fov, 5, "fov")
     App.UI.Factories.createSlider("Smoothness", g, 0, 100, App.State.settings.smoothness, 1, "smoothness")
-    App.UI.Factories.createToggle("Predict", g, "predict", function(state)
-        if state then
-            App.State.settings.autoPredict = false
-            -- Reapply the OFF visual even when the setting was already false;
-            -- this also repairs any stale accent background left by a prior UI update.
-            if App.State.uiUpdaters.autoPredict then App.State.uiUpdaters.autoPredict(false) end
-        end
-    end)
-    App.UI.Factories.createSlider("Predict Strength", g, 1, 100, App.State.settings.predictStrength, 1, "predictStrength")
     App.UI.Factories.createToggle("Auto Predict", g, "autoPredict", function(state)
         if state then
             App.State.settings.predict = false
@@ -11332,7 +11414,7 @@ do
             if App.State.uiUpdaters.predict then App.State.uiUpdaters.predict(false) end
         end
     end)
-    App.UI.Factories.createSlider("Auto Predict Calibration", g, 2750, 3250, App.State.settings.autoPredictCalibration or 3100, 1, "autoPredictCalibration")
+    App.UI.Factories.createSlider("Auto Predict Calibration", g, 3000, 3200, App.State.settings.autoPredictCalibration or 3100, 1, "autoPredictCalibration")
 
     g = App.UI.Factories.createGroup(App.UI.Pages.PlayerRight)
     App.UI.Factories.createToggle("Noclip", g, "noclip")
@@ -11340,7 +11422,25 @@ do
     App.UI.Factories.createToggle("Click TP (LMB)", g, "clickTp")
     if App.State.isWarTycoon then
         App.UI.Factories.createToggle("No fall damage", g, "noFallDmg", function(state) App.Features.updateNoFallDmgState(state) end)
-        App.UI.Factories.createToggle("Shoot While Sprinting", g, "shootWhileSprinting")
+        App.UI.Factories.createToggle("Shoot While Sprinting", g, "shootWhileSprinting", function(state)
+            local character = App.State.LocalPlayer and App.State.LocalPlayer.Character
+            local stances = character and character:FindFirstChild("Saude") and character.Saude:FindFirstChild("Stances")
+            local sprintValue = stances and stances:FindFirstChild("Correndo")
+            if sprintValue then
+                local shiftHeld = App.Services.UserInputService:IsKeyDown(Enum.KeyCode.LeftShift)
+                if state then
+                    -- Apply immediately even when Shift was already held before the toggle.
+                    -- The Changed connection in bindSprint keeps the game from restoring
+                    -- Correndo on the next frame.
+                    if sprintValue.Value == true then sprintValue.Value = false end
+                    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+                    if shiftHeld and humanoid then humanoid.WalkSpeed = 16 end
+                else
+                    -- Restore the game's sprint flag immediately when disabling the feature.
+                    sprintValue.Value = shiftHeld
+                end
+            end
+        end)
     end
 
     g = App.UI.Factories.createGroup(App.UI.Pages.PlayerRight)
@@ -11350,7 +11450,22 @@ do
             local character = App.State.LocalPlayer and App.State.LocalPlayer.Character
             local root = character and character:FindFirstChild("HumanoidRootPart")
             if selectedName and pos and root then
-                root.CFrame = CFrame.new(pos)
+                local targetPosition = typeof(pos) == "Vector3" and pos or Vector3.new(pos.X, pos.Y, pos.Z)
+                local function performCustomTeleport()
+                    local currentCharacter = App.State.LocalPlayer and App.State.LocalPlayer.Character
+                    local currentRoot = currentCharacter and currentCharacter:FindFirstChild("HumanoidRootPart")
+                    if not currentRoot then return false end
+                    currentRoot.CFrame = CFrame.new(targetPosition)
+                    currentRoot.AssemblyLinearVelocity = Vector3.zero
+                    return true
+                end
+                -- Check the destination before every saved/custom teleport. If a player is
+                -- nearby, require explicit confirmation instead of silently teleporting.
+                if App.Features.isPlayerNearby(targetPosition, 200, App.State.LocalPlayer, false, nil) then
+                    App.UI.showTeleportConfirm("There are players nearby. Are you sure?", performCustomTeleport)
+                else
+                    performCustomTeleport()
+                end
             elseif App.UI.sendBindNotification then
                 App.UI.sendBindNotification("No valid Custom TP selected", "red")
             end
@@ -12556,10 +12671,11 @@ do
     -- App: App.UI.FlyContainer
     g = App.UI.Factories.createGroup(App.UI.Pages.PlayerLeft)
     App.UI.FlyContainer = App.UI.Factories.createToggle("Fly", g, "fly")
+    App.UI.Factories.createSlider("Fly Speed", g, 5, 1000, App.State.settings.flySpeed, 5, "flySpeed")
     App.UI.Factories.createToggle("Vehicle Fly", g, "vehicleFly", function(state)
         if not state and App.Features.restoreVehicleFly then App.Features.restoreVehicleFly() end
     end)
-    App.UI.Factories.createSlider("Fly Speed", g, 5, 1000, App.State.settings.flySpeed, 5, "flySpeed")
+    App.UI.Factories.createSlider("Vehicle Fly Speed", g, 5, 1000, App.State.settings.vehicleFlySpeed or 250, 5, "vehicleFlySpeed")
     
 
     App.UI.Factories.createInfoModal({
@@ -12637,7 +12753,16 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
             if cam then ensureFovAnimation(cam.FieldOfView, 0.3) end
         end
     end)
-    App.UI.Factories.createToggle("Disable Gun Zoom", FovGroup, "disableGunZoom")
+    App.UI.Factories.createToggle("Disable Gun Zoom", FovGroup, "disableGunZoom", function(state)
+        if not state then
+            -- Drop the blocker context immediately; the game's next camera update
+            -- must be allowed to apply its native weapon-scope FOV.
+            if App.State.fovRestore then App.State.fovRestore.fovWasCustom = App.State.settings.customFovToggle == true end
+            if App.Features and App.Features.releaseNativeGunZoom then
+                pcall(App.Features.releaseNativeGunZoom)
+            end
+        end
+    end)
     App.UI.Factories.createToggle("Disable Vehicle Zoom", FovGroup, "disableVehicleZoom")
 
     local fovUpdateId = "FovUpdate_" .. App.Services.HttpService:GenerateGUID(false)
@@ -12667,6 +12792,15 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
     vehicleWheelGraceUntil = 0
     local lastSeatPart = nil
     local fovWatcherSeatPart = nil
+    App.Features.releaseNativeGunZoom = function()
+        zoomBlockerContext = "normal"
+        zoomBlockerBaseFov = nil
+        zoomBlockerCamera = nil
+        currentFovAllowZoom = true
+        nativeZoomLatchUntil = 0
+        fovAnimEnd = 0
+        fovAnimFrom = nil
+    end
     local seatTransitionUntil = 0
     local BOMBER_NAMES = {
         ["b-29 superfortress"] = true,
@@ -13277,7 +13411,7 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
 
             local canVehicleZoom = inVehicle and not App.State.settings.disableVehicleZoom
             local canGunZoom = holdingWeapon and not App.State.settings.disableGunZoom
-            currentFovAllowZoom = (canVehicleZoom or canGunZoom)
+            currentFovAllowZoom = (canVehicleZoom or canGunZoom or (holdingWeapon and not App.State.settings.disableGunZoom))
 
             -- Bomber sight detection (only when Custom FOV ON & Disable Vehicle Zoom OFF)
             local inBomber = canVehicleZoom and isBomberSeat(seatPart)
@@ -13426,7 +13560,16 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
 
             -- In vehicles, any FOV below 70 is treated as an intentional sight zoom.
             -- Outside vehicles, retain the stricter threshold to avoid false zoom detection.
-            local zoomThreshold = inVehicle and 69.99 or (math.min(targetFov, 70) - 1.5)
+            -- With Custom FOV above 70, some weapons zoom only to ~70 rather
+            -- than below 68.5. Detect a genuine reduction from our configured
+            -- baseline while a weapon is equipped; when Disable Gun Zoom is OFF,
+            -- the native weapon camera owns that reduced FOV until aiming ends.
+            local zoomThreshold
+            if holdingWeapon and not App.State.settings.disableGunZoom then
+                zoomThreshold = math.max(5, targetFov - 1.5)
+            else
+                zoomThreshold = inVehicle and 69.99 or (math.min(targetFov, 70) - 1.5)
+            end
             local gameIsActuallyZooming = (curFov < zoomThreshold)
             if gameIsActuallyZooming and (canVehicleZoom or canGunZoom) then
                 nativeZoomLatchUntil = now + 0.35
@@ -13609,7 +13752,7 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
                 if App.UI.sendBindNotification then App.UI.sendBindNotification("Spawn not found yet (respawn once to capture)") end
                 return false
             end
-            if App.Features.isPlayerNearby(spawnCF.Position, 200, nil, true, nil) then
+            if App.Features.isPlayerNearby(spawnCF.Position, 200, App.State.LocalPlayer, false, nil) then
                 App.UI.showTeleportConfirm("There are players nearby. Are you sure?", performTpToBase)
                 return false
             end
@@ -13629,7 +13772,7 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
                     if hrp and hrp.Parent and App.State.isScriptActive then hrp.Anchored = false end
                 end)
             end
-            if App.Features.isPlayerNearby(capturePosition, 200, nil, true, nil) then
+            if App.Features.isPlayerNearby(capturePosition, 200, App.State.LocalPlayer, false, nil) then
                 App.UI.showTeleportConfirm("There are players nearby. Are you sure?", performCaptureTeleport)
             else
                 performCaptureTeleport()
@@ -14860,8 +15003,18 @@ do
             end
             local srcName = scriptSourceFile
             if type(srcName) ~= "string" and debug and type(debug.info) == "function" then
-                local okSrc, s = pcall(debug.info, 1, "s")
-                if okSrc and type(s) == "string" then srcName = s end
+                for level = 2, 8 do
+                    local okSrc, sourceValue = pcall(debug.info, level, "s")
+                    if okSrc and type(sourceValue) == "string" and sourceValue ~= "=[C]" then
+                        if string.find(sourceValue, "^https?://") then srcName = sourceValue; break end
+                        local upperSource = string.upper(sourceValue)
+                        if string.find(upperSource, "WTHUBTEST", 1, true) or string.find(upperSource, "TEST", 1, true) then
+                            srcName = sourceValue; break
+                        elseif string.find(upperSource, "WTHUBMAIN", 1, true) or string.find(upperSource, "MAIN", 1, true) then
+                            srcName = sourceValue; break
+                        end
+                    end
+                end
             end
             if type(srcName) == "string" then
                 if string.find(srcName, "^https?://") then
@@ -14898,8 +15051,23 @@ do
         local function getQueueOnTeleport()
             if type(queue_on_teleport) == "function" then return queue_on_teleport end
             if type(queueonteleport) == "function" then return queueonteleport end
+            if type(queue_on_tp) == "function" then return queue_on_tp end
+            if type(queueonteleport) == "function" then return queueonteleport end
             if type(syn) == "table" and type(syn.queue_on_teleport) == "function" then return syn.queue_on_teleport end
             if type(fluxus) == "table" and type(fluxus.queue_on_teleport) == "function" then return fluxus.queue_on_teleport end
+            if type(krnl) == "table" and type(krnl.queue_on_teleport) == "function" then return krnl.queue_on_teleport end
+            if type(electron) == "table" and type(electron.queue_on_teleport) == "function" then return electron.queue_on_teleport end
+            local env = (type(sharedEnv) == "table" and sharedEnv) or (type(getgenv) == "function" and getgenv()) or _G
+            if type(env) == "table" then
+                if type(env.queue_on_teleport) == "function" then return env.queue_on_teleport end
+                if type(env.queueonteleport) == "function" then return env.queueonteleport end
+                if type(env.queue_on_tp) == "function" then return env.queue_on_tp end
+                if type(env.queue_on_teleport) ~= "function" and type(env.QueueOnTeleport) == "function" then return env.QueueOnTeleport end
+                if type(env.syn) == "table" and type(env.syn.queue_on_teleport) == "function" then return env.syn.queue_on_teleport end
+                if type(env.fluxus) == "table" and type(env.fluxus.queue_on_teleport) == "function" then return env.fluxus.queue_on_teleport end
+                if type(env.krnl) == "table" and type(env.krnl.queue_on_teleport) == "function" then return env.krnl.queue_on_teleport end
+                if type(env.electron) == "table" and type(env.electron.queue_on_teleport) == "function" then return env.electron.queue_on_teleport end
+            end
             return nil
         end
 
@@ -14973,8 +15141,19 @@ do
             if state == true and type(code) == "string" and #code > 0 then
                 local qot = (not fromConfig) and getQueueOnTeleport() or nil
                 if qot and not queuedOnThisTeleport then
-                    queuedOnThisTeleport = true
-                    pcall(qot, code)
+                    local okQueue, queueErr = pcall(qot, code)
+                    queuedOnThisTeleport = okQueue
+                    if not okQueue then
+                        warn("[autoexec] queue_on_teleport failed: " .. tostring(queueErr))
+                        if App.UI and App.UI.sendBindNotification then App.UI.sendBindNotification("Auto Execute: queue failed; see executor console", "red") end
+                    elseif App.UI and App.UI.sendBindNotification then
+                        App.UI.sendBindNotification("Auto Execute: TEST script queued for next teleport", "green")
+                    end
+                elseif not qot and not fromConfig then
+                    warn("[autoexec] executor exposes no supported queue_on_teleport function")
+                    if App.UI and App.UI.sendBindNotification then
+                        App.UI.sendBindNotification("Auto Execute: executor has no teleport-queue API", "red")
+                    end
                 end
             else
                 queuedOnThisTeleport = false
@@ -14992,8 +15171,15 @@ do
                     if type(code) == "string" and #code > 0 then
                         local qot = getQueueOnTeleport()
                         if qot and not queuedOnThisTeleport then
-                            queuedOnThisTeleport = true
-                            pcall(qot, code)
+                            local okQueue, queueErr = pcall(qot, code)
+                            queuedOnThisTeleport = okQueue
+                            if not okQueue then
+                                warn("[autoexec] teleport queue failed: " .. tostring(queueErr))
+                                if App.UI and App.UI.sendBindNotification then App.UI.sendBindNotification("Auto Execute: queue failed during teleport", "red") end
+                            end
+                        elseif not qot then
+                            warn("[autoexec] teleport started but no supported queue_on_teleport API is available")
+                            if App.UI and App.UI.sendBindNotification then App.UI.sendBindNotification("Auto Execute cannot run: executor lacks teleport queue", "red") end
                         end
                     end
                 end
@@ -15899,9 +16085,11 @@ App.Features.checkVisibility = function(targetChar, targetPart)
     local aimPart = (targetPart and targetPart.Parent) and targetPart or targetChar:FindFirstChild("Head") or targetChar:FindFirstChild("HumanoidRootPart")
     if not aimPart then return false end
     local localChar = App.State.LocalPlayer and App.State.LocalPlayer.Character
-    visRaycastParams.FilterDescendantsInstances = localChar and {localChar, targetChar} or {targetChar}
-    local camPos = App.State.Camera.CFrame.Position
-    return not workspace:Raycast(camPos, aimPart.Position - camPos, visRaycastParams)
+    local localHead = localChar and (localChar:FindFirstChild("Head") or localChar:FindFirstChild("HumanoidRootPart"))
+    if not localHead then return false end
+    visRaycastParams.FilterDescendantsInstances = {localChar, targetChar}
+    local origin = localHead.Position
+    return not workspace:Raycast(origin, aimPart.Position - origin, visRaycastParams)
 end
 
 
@@ -16105,8 +16293,19 @@ local function bindSprint(char)
     table.insert(App.Features.sprintConns, correndo:GetPropertyChangedSignal("Value"):Connect(function()
         if App.State.settings.shootWhileSprinting and correndo.Value == true then correndo.Value = false end
     end))
-    if App.State.settings.shootWhileSprinting and correndo.Value then correndo.Value = false end
+    if App.State.settings.shootWhileSprinting then
+        if correndo.Value then correndo.Value = false end
+        if App.Services.UserInputService:IsKeyDown(Enum.KeyCode.LeftShift) then
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            if hum then hum.WalkSpeed = 16 end
+        end
+    end
 
+    table.insert(App.Features.sprintConns, App.Services.UserInputService.InputBegan:Connect(function(input, gpe)
+        if not gpe and input.KeyCode == Enum.KeyCode.LeftShift and App.State.settings.shootWhileSprinting then
+            if correndo.Value then correndo.Value = false end
+        end
+    end))
     table.insert(App.Features.sprintConns, App.Services.UserInputService.InputEnded:Connect(function(input, gpe)
         if not gpe and input.KeyCode == Enum.KeyCode.LeftShift and App.State.settings.shootWhileSprinting then
             local hum = char:FindFirstChild("Humanoid")
@@ -17180,8 +17379,7 @@ modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
                     hrp.AssemblyLinearVelocity = Vector3.zero
                 end
                 
-                local camY = math.atan2(-cam.CFrame.LookVector.X, -cam.CFrame.LookVector.Z)
-                ao.CFrame = CFrame.new(hrp.Position) * CFrame.Angles(0, camY, 0)
+                ao.CFrame = cam.CFrame.Rotation
 
             elseif App.State.wasFlying then
                 App.Features.restoreFly()
@@ -17269,7 +17467,7 @@ modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
                             local mobileMove = hum.MoveDirection
                             moveDir += Vector3.new(mobileMove.X, 0, mobileMove.Z)
                         end
-                        local speed = tonumber(App.State.settings.flySpeed) or 250
+                        local speed = tonumber(App.State.settings.vehicleFlySpeed) or 250
                         if input:IsKeyDown(Enum.KeyCode.LeftControl) or input:IsKeyDown(Enum.KeyCode.RightControl) then
                             speed *= 5
                         end
@@ -19473,8 +19671,8 @@ App.Modules.run("features/autofarm", function(modScope)
     end
 
     -- auto crates / auto oil carry timers
-    local COLLECTIBLE_SAFE_WAIT_SECONDS = 20
-    local OIL_SAFE_WAIT_SECONDS = 30
+    local COLLECTIBLE_SAFE_WAIT_SECONDS = 40
+    local OIL_SAFE_WAIT_SECONDS = 40
 
     local function getModeState(name)
         local m = App.State.farm.modes[name]
@@ -20896,7 +21094,7 @@ local function getConfiguredCollectibleDestination(modeKey)
         if App.State.settings then App.State.settings.cratesDestination = "money" end
         return "money"
     end
-    local settingKey = modeKey == "autoOil" and "oilDestination" or "cratesDestination"
+    local settingKey = (modeKey == "autoOil" or modeKey == "autoAirdrop") and "oilDestination" or "cratesDestination"
     local value = App.State.settings and App.State.settings[settingKey]
     if value == "parts" or value == "money" then return value end
     return "money"
@@ -21012,6 +21210,14 @@ end)
 
 local function teleportToSafeSpawn(hrp, modeKey)
     if not hrp or not hrp.Parent then return false end
+    local modeState = modeKey and getModeState(modeKey) or nil
+    local now = os.clock()
+    if modeState and modeState.safeSpawnBurstUntil and now > modeState.safeSpawnBurstUntil
+        and modeState.safeSpawnTeleported == true then
+        -- Keep the player staged at Safe Spawn, but stop repeatedly snapping them
+        -- back after the initial three-second stabilization window.
+        return true
+    end
     local destination = getSafeSpawnCFrame()
     if not destination then
         App.Diagnostics.record("warn", "autofarm", "Safe Spawn unavailable: base spawn is not resolved", {
@@ -21032,6 +21238,10 @@ local function teleportToSafeSpawn(hrp, modeKey)
     hrp.AssemblyLinearVelocity = Vector3.zero
     hrp.AssemblyAngularVelocity = Vector3.zero
     registerSafeTeleportYGuard(hrp, currentDestination, "Safe Spawn:" .. tostring(modeKey or "autofarm"))
+    if modeState then
+        modeState.safeSpawnBurstUntil = modeState.safeSpawnBurstUntil or (now + 3.0)
+        modeState.safeSpawnTeleported = true
+    end
     local farmState = App.State.farm
     if farmState then farmState.atTarget = false end
     return true
@@ -21118,6 +21328,7 @@ function Farm.stopMode(name, reason)
         -- On re-enable always re-enter the shared safe zone before completing delivery.
         m.safeZoneTeleported = false
         m.safeSpawnTeleported = false
+        m.safeSpawnBurstUntil = nil
         m.safeZoneNextScanAt = 0
         m.dropAttempted = false
         m.resumeCarryCheckRequired = true
@@ -21923,15 +22134,30 @@ deliverCarriedCollectible = function(ownerKey, mode, hrp, char, preferredDestina
                 attempts = attempts + 1
                 continue
             end
-            -- Instant final approach after the delivery zone has passed the threat check.
+            -- Oil, crates and oil airdrops fly from Safe Spawn to the selected
+            -- payout station at a fixed 100 studs/s instead of snapping instantly.
+            local shouldTweenDelivery = ownerKey == "autoOil" or ownerKey == "autoCrates" or ownerKey == "autoAirdrop"
             if (hrp.Position - destination.Position).Magnitude > 0.75 then
-                clearSafeTeleportYGuard("collectible_delivery_teleport")
-                local okTeleport = pcall(function()
-                    hrp.CFrame = CFrame.new(destination.Position) * hrp.CFrame.Rotation
-                    hrp.AssemblyLinearVelocity = Vector3.zero
-                    hrp.AssemblyAngularVelocity = Vector3.zero
-                end)
-                if not okTeleport then return false end
+                local moved = false
+                if shouldTweenDelivery and Farm and type(Farm.tweenTo) == "function" then
+                    local function keepDeliveryTweening()
+                        return shouldContinue() and hrp.Parent ~= nil and char.Parent ~= nil
+                            and isModeCarryingCollectible(char, mode)
+                    end
+                    moved = Farm.tweenTo(hrp, destination.Position, 100, keepDeliveryTweening) == true
+                else
+                    clearSafeTeleportYGuard("collectible_delivery_teleport")
+                    moved = pcall(function()
+                        hrp.CFrame = CFrame.new(destination.Position) * hrp.CFrame.Rotation
+                        hrp.AssemblyLinearVelocity = Vector3.zero
+                        hrp.AssemblyAngularVelocity = Vector3.zero
+                    end)
+                end
+                if not moved then
+                    task.wait(0.2)
+                    attempts = attempts + 1
+                    continue
+                end
             end
             local used, done, interrupted = interactWithResourceCollection(
                 hrp, char, ownerKey,
@@ -23080,19 +23306,25 @@ Farm.workerFns.autoBuild = function()
                                         m.hasMoved = true
                                     end
                                 end
-                                if cashTeleportReady and hrp.Parent then
-                                    if teleportToSpawnNext and typeof(spawnCF) == "CFrame" then
-                                        setHRPPositionPreserveRotation(hrp, spawnCF.Position)
-                                    elseif cashPart and cashPart.Parent and cashPart:IsDescendantOf(workspace) then
-                                        -- Touch the cash pad at its actual position; alternate with
-                                        -- the spawn instead of embedding the root below the pad.
-                                        setHRPPositionPreserveRotation(hrp, cashPart.Position)
-                                    elseif typeof(spawnCF) == "CFrame" then
-                                        setHRPPositionPreserveRotation(hrp, spawnCF.Position)
+                                -- Cash collection is the lowest-priority Auto Build phase.
+                                -- Acquire movement only for each short teleport, then hand the
+                                -- round-robin turn to the other enabled Auto workers while cash accrues.
+                                if not Arb.blocked("buildCollect") and Arb.take("buildCollect") then
+                                    if cashTeleportReady and hrp.Parent then
+                                        if teleportToSpawnNext and typeof(spawnCF) == "CFrame" then
+                                            setHRPPositionPreserveRotation(hrp, spawnCF.Position)
+                                        elseif cashPart and cashPart.Parent and cashPart:IsDescendantOf(workspace) then
+                                            -- Touch the cash pad at its actual position; alternate with
+                                            -- the spawn instead of embedding the root below the pad.
+                                            setHRPPositionPreserveRotation(hrp, cashPart.Position)
+                                        elseif typeof(spawnCF) == "CFrame" then
+                                            setHRPPositionPreserveRotation(hrp, spawnCF.Position)
+                                        end
+                                        teleportToSpawnNext = not teleportToSpawnNext
                                     end
-                                    teleportToSpawnNext = not teleportToSpawnNext
+                                    Arb.release("buildCollect", "yield-during-cash-collection")
+                                    Arb.done("buildCollect")
                                 end
-                                Arb.renew(role)
                                 task.wait(0.25)
                             end
                         end
@@ -23805,8 +24037,8 @@ resolveCollectibleDeliveryTarget = function(mode, forceRescan, ownerKey)
     if mode then mode.collectFor = targetKey end
 
     local part, prompt
-    if ownerKey == "autoOil" or ownerKey == "autoCrates" then
-        -- Auto Crates and Auto Oil use the exact own-base DepotStation1 depot prompts.
+    if ownerKey == "autoOil" or ownerKey == "autoCrates" or ownerKey == "autoAirdrop" then
+        -- Auto Crates, Auto Oil and oil airdrops use the exact own-base DepotStation1 depot prompts.
         -- For crates, targetKey is always "money", i.e. CashCollectibleDepot/DepositPrompt.
         part, prompt = findOilDepotDeliveryPrompt(targetKey, forceRescan == true)
     else
@@ -23861,22 +24093,26 @@ local function runCollectibleMode(cfg)
         if not hrp.Parent then return false end
 
         captureOriginOnce(key, hrp)
-        -- Instant teleport as requested. Keep the character's current facing
-        -- direction while moving to the configured Auto Drones safe-zone point.
-        local safePosition = OIL_SAFE_WAIT_CFRAME.Position
-        local safeCF = CFrame.new(safePosition) * hrp.CFrame.Rotation
-        if (hrp.Position - safePosition).Magnitude > 0.75 then
-            local okTeleport = pcall(function()
-                hrp.CFrame = safeCF
-            end)
-            if not okTeleport then return false end
+        local useSafeSpawnWait = key == "autoOil" or key == "autoCrates" or key == "autoAirdrop"
+        local safeCF
+        if useSafeSpawnWait then
+            safeCF = getSafeSpawnCFrame()
+            if not safeCF or not teleportToSafeSpawn(hrp, key) then return false end
+        else
+            -- Other collectible modes retain their existing shared safe-zone staging.
+            local safePosition = OIL_SAFE_WAIT_CFRAME.Position
+            safeCF = CFrame.new(safePosition) * hrp.CFrame.Rotation
+            if (hrp.Position - safePosition).Magnitude > 0.75 then
+                local okTeleport = pcall(function() hrp.CFrame = safeCF end)
+                if not okTeleport then return false end
+            end
+            hrp.AssemblyLinearVelocity = Vector3.zero
+            hrp.AssemblyAngularVelocity = Vector3.zero
+            registerSafeTeleportYGuard(hrp, safeCF, tostring(key) .. " safe zone")
         end
-        hrp.AssemblyLinearVelocity = Vector3.zero
-        hrp.AssemblyAngularVelocity = Vector3.zero
-        registerSafeTeleportYGuard(hrp, safeCF, tostring(key) .. " safe zone")
         clearCollectibleDeliveryCacheForStage()
-        m.safeZoneTeleported = true
-        m.safeSpawnTeleported = false
+        m.safeZoneTeleported = not useSafeSpawnWait
+        m.safeSpawnTeleported = useSafeSpawnWait
         markCollectibleSafeStage()
         return true
     end
@@ -24428,7 +24664,7 @@ local function runCollectibleMode(cfg)
                                                 if destCF and waitForOnFootBeforeAutoTeleport(key, nil, "the collection point", function()
                                                     return getTurnInCFrame() ~= nil
                                                 end) then
-                                                    if cfg.tweenTurnIn and m.pickedFromOutside then
+                                                    if (key == "autoOil" or key == "autoCrates") or (cfg.tweenTurnIn and m.pickedFromOutside) then
                                                     -- 1) tween down/up to the turn-in height, 2) tween-fly to the turn-in at constant speed (then wait out the 20s carry timer if still early)
                                                     local nearPos = getTurnInApproachCFrame(destCF).Position
                                                     local function keepFlying()
@@ -24440,8 +24676,8 @@ local function runCollectibleMode(cfg)
                                                             and hum.Health > 0 and (m.pickupConfirmed == true or isCarryingCollectible(char))
                                                     end
                                                     local curPos = hrp.Position
-                                                    if Farm.tweenTo(hrp, Vector3.new(curPos.X, nearPos.Y, curPos.Z), Farm.TWEEN_SPEED, keepFlying) then
-                                                        if Farm.tweenTo(hrp, nearPos, Farm.TWEEN_SPEED, keepFlying) then
+                                                    if Farm.tweenTo(hrp, Vector3.new(curPos.X, nearPos.Y, curPos.Z), 100, keepFlying) then
+                                                        if Farm.tweenTo(hrp, nearPos, 100, keepFlying) then
                                                             m.tweenArrived = true
                                                         end
                                                     end
@@ -24978,7 +25214,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
     end
 
     -- auto airdrop
-    local AIRDROP_OIL_SAFE_WAIT_SECONDS = 30
+    local AIRDROP_OIL_SAFE_WAIT_SECONDS = 40
     Farm.workerFns.autoAirdrop = function()
         local m = getModeState("autoAirdrop")
         local function isAirdropTypeAllowed(objName)
@@ -25273,6 +25509,17 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                             captureOriginOnce("autoAirdrop", hrp)
                             m.hasMoved = true
                             if isOilAirdrop then
+                                local oilPickupThreatDetected = false
+                                local function abortOilPickupForNearbyPlayer()
+                                    oilPickupThreatDetected = true
+                                    ignoreAirdropGroup(targetObj, collectibles)
+                                    releaseFarmKeys()
+                                    pcall(function() App.Services.VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game) end)
+                                    local escapeFn = App.Features.triggerFarmSafetyEscape
+                                    if type(escapeFn) == "function" then pcall(escapeFn, "nearby", hum) end
+                                    teleportToSafeSpawn(hrp, "autoAirdrop")
+                                    stepBackAfterAirdrop(hrp, true)
+                                end
                                 clearSafeTeleportYGuard("another_teleport")
                                 hrp.CFrame = CFrame.new(mainPartForTarget.Position + Vector3.new(0, 6, 0))
                                 hrp.AssemblyLinearVelocity = Vector3.zero
@@ -25281,9 +25528,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
 
                                 if isPlayerNearby(mainPartForTarget.Position, 200, App.State.LocalPlayer, true, targetObj) then
                                     if App.UI.sendBindNotification then App.UI.sendBindNotification("Oil was skipped, other players was nearby") end
-                                    local escapeFn = App.Features.triggerFarmSafetyEscape
-                                    if type(escapeFn) == "function" then pcall(escapeFn, "nearby", hum) end
-                                    stepBackAfterAirdrop(hrp, true)
+                                    abortOilPickupForNearbyPlayer()
                                 elseif App.State.settings.autoAirdrop and isCurrentGen() then
                                     local oPrompt = targetObj:FindFirstChildWhichIsA("ProximityPrompt", true)
                                     if App.State.execState and App.State.execState.markAntiAfkSyntheticKey then
@@ -25302,16 +25547,13 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                         if isPlayerNearby(mainPartForTarget.Position, 200, App.State.LocalPlayer, true, targetObj) then
                                             interrupted = true
                                             if App.UI.sendBindNotification then App.UI.sendBindNotification("Oil was skipped, other players was nearby") end
-                                            pcall(function() App.Services.VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game) end)
-                                            local escapeFn = App.Features.triggerFarmSafetyEscape
-                                            if type(escapeFn) == "function" then pcall(escapeFn, "nearby", hum) end
-                                            stepBackAfterAirdrop(hrp, true)
+                                            abortOilPickupForNearbyPlayer()
                                             break
                                         end
                                         task.wait(0.1)
                                     end
                                     pcall(function() App.Services.VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game) end)
-                                    local pickedUp = not interrupted and (isCarryingCollectible(char)
+                                    local pickedUp = not interrupted and not oilPickupThreatDetected and (isCarryingCollectible(char)
                                         or not targetObj.Parent or (oPrompt and (not oPrompt.Parent or not oPrompt.Enabled)))
                                     if pickedUp and App.State.settings.autoAirdrop and isCurrentGen() then
                                         ignoreAirdropGroup(targetObj, collectibles)
@@ -25322,6 +25564,8 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                         m.fails[targetObj] = 0
                                         m.lastTarget = nil
                                         m.pickupConfirmed = true
+                                        m.safeSpawnTeleported = false
+                                        m.safeSpawnBurstUntil = nil
                                         m.carriedTarget = targetObj
                                         m.pickupGraceUntil = os.clock() + 6
                                         m.pickupSawWeld = isCarryingCollectible(char)
@@ -25332,8 +25576,8 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                         m.oilAirdropDeliveryPending = true
 
                                         local currentTeamName = App.State.getMyBaseTeamName and App.State.getMyBaseTeamName()
-                                        local turnPart, turnPrompt, isResourceCollection = findCollectorPromptPart(true)
-                                        local deliveryCF = (turnPart and (isResourceCollection or turnPrompt)) and getTurnInCFrame() or nil
+                                        m.collectFor = getConfiguredCollectibleDestination("autoAirdrop")
+                                        local deliveryCF, turnPart, turnPrompt = resolveCollectibleDeliveryTarget(m, true, "autoAirdrop")
                                         if deliveryCF then
                                             m.deliveryCFrame = deliveryCF
                                             m.deliveryTeamName = currentTeamName
@@ -25341,21 +25585,14 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                             m.deliveryPrompt = turnPrompt
                                             m.oilDropCFrame = deliveryCF
                                             m.oilDropTeamName = currentTeamName
-                                            m.oilDropUsesResourceCollection = true
+                                            m.oilDropUsesResourceCollection = false
                                             m.oilDropPart = turnPart
                                             m.oilDropPrompt = turnPrompt
                                         end
 
-                                        -- Use the ordinary safe zone when the payout marker is known;
-                                        -- otherwise stage at Safe Spawn while delivery discovery retries.
-                                        if deliveryCF then
-                                            hrp.CFrame = OIL_SAFE_WAIT_CFRAME
-                                            hrp.AssemblyLinearVelocity = Vector3.zero
-                                            hrp.AssemblyAngularVelocity = Vector3.zero
-                                            registerSafeTeleportYGuard(hrp, OIL_SAFE_WAIT_CFRAME, "Auto Airdrop safe zone")
-                                        else
-                                            teleportToSafeSpawn(hrp, "autoAirdrop")
-                                        end
+                                        -- Stage at Safe Spawn during the timer, then use the same
+                                        -- selected Oil drop-off (Money / Parts) as Auto Oil.
+                                        teleportToSafeSpawn(hrp, "autoAirdrop")
                                         requestCollectorStreamAsync(turnPart and turnPart.Position or nil)
                                         m.carryUntil = os.clock() + AIRDROP_OIL_SAFE_WAIT_SECONDS
                                         m.notificationUntil = m.carryUntil
@@ -25373,6 +25610,17 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
 
                                         if App.State.settings.autoAirdrop and App.State.isScriptActive and isCurrentGen()
                                             and isModeCarryingCollectible(char, m) then
+                                            -- The own-base depot can finish streaming after pickup. Re-resolve
+                                            -- the selected Oil destination at timer completion before delivery.
+                                            if not (m.deliveryCFrame and m.deliveryPart and m.deliveryPart.Parent
+                                                and m.deliveryPart:IsDescendantOf(workspace)) then
+                                                m.collectFor = getConfiguredCollectibleDestination("autoAirdrop")
+                                                local retryCF, retryPart, retryPrompt = resolveCollectibleDeliveryTarget(m, true, "autoAirdrop")
+                                                if retryCF then
+                                                    m.deliveryCFrame, m.deliveryPart, m.deliveryPrompt = retryCF, retryPart, retryPrompt
+                                                    m.oilDropCFrame, m.oilDropPart, m.oilDropPrompt = retryCF, retryPart, retryPrompt
+                                                end
+                                            end
                                             local delivered = deliverCarriedCollectible(
                                                 "autoAirdrop", m, hrp, char,
                                                 m.deliveryCFrame, m.deliveryPart, m.deliveryPrompt, false
@@ -26345,6 +26593,13 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
             return true
         end
 
+        local function hasMunitionsBackpackInCollectibles()
+            local gameSystems = workspace:FindFirstChild("Game Systems")
+            local collectiblesWorkspace = gameSystems and gameSystems:FindFirstChild("Collectibles Workspace")
+            return collectiblesWorkspace ~= nil
+                and collectiblesWorkspace:FindFirstChild("MunitionBackpack") ~= nil
+        end
+
         local function isHoldingMunitions(char)
             if not char then return false end
             for _, node in ipairs(char:GetDescendants()) do
@@ -26487,7 +26742,27 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                 local ownTycoon = getOwnTycoonForMunitions()
                 local characterReady = hrp and hrp.Parent and hum and hum.Health > 0
                 if characterReady then applyPendingOriginCapture("autoMunitions", hrp, hum) end
-                local physicallyHoldingMunitions = characterReady and isHoldingMunitions(char) or false
+                -- The collectible backpack is the authoritative world-side signal that
+                -- this player still carries the stolen munitions. If it disappears, clear
+                -- the stale delivery transaction instead of looping forever at drop-off.
+                local munitionsBackpackPresent = characterReady and hasMunitionsBackpackInCollectibles() or false
+                if characterReady and not munitionsBackpackPresent
+                    and (m.hasMunitions == true or App.State.activeCollectibleOwner == "autoMunitions") then
+                    m.hasMunitions = false
+                    m.munitionsSafeZone = false
+                    m.munitionsSafeSpawn = false
+                    m.munitionsCurrentSourceBaseName = nil
+                    m.munitionsCurrentSourcePromptPath = nil
+                    if App.State.activeCollectibleOwner == "autoMunitions" then
+                        App.State.activeCollectibleOwner = nil
+                    end
+                    App.Features.Arbiter.release("autoMunitions", "munitions-backpack-missing-reset-progress")
+                    App.Features.Arbiter.done("autoMunitions")
+                    App.Diagnostics.record("info", "munitions", "MunitionBackpack missing; carried progress reset", nil,
+                        "munitions-backpack-missing", 2)
+                end
+                local physicallyHoldingMunitions = characterReady and munitionsBackpackPresent
+                    and isHoldingMunitions(char) or false
                 local pendingMunitionsDelivery = m.hasMunitions == true or physicallyHoldingMunitions
                 if characterReady and pendingMunitionsDelivery and App.State.autofarmOwner == nil then
                     -- A carried item takes priority over starting a new pickup. Without this,
@@ -27442,10 +27717,10 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
             "record=" .. type(App.Diagnostics.record) .. ", dump=" .. type(App.Diagnostics.dump))
         local arbiterOk, arbiterMessage = App.Features.Arbiter.selfTest()
         add("Arbiter role order unique", arbiterOk, arbiterMessage)
-        add("Oil carry wait is 30 seconds", OIL_SAFE_WAIT_SECONDS == 30, OIL_SAFE_WAIT_SECONDS)
-        add("Crate carry wait is 20 seconds", COLLECTIBLE_SAFE_WAIT_SECONDS == 20, COLLECTIBLE_SAFE_WAIT_SECONDS)
+        add("Oil carry wait is 40 seconds", OIL_SAFE_WAIT_SECONDS == 40, OIL_SAFE_WAIT_SECONDS)
+        add("Crate carry wait is 40 seconds", COLLECTIBLE_SAFE_WAIT_SECONDS == 40, COLLECTIBLE_SAFE_WAIT_SECONDS)
         add("Munitions nearby-base ignore is 60 seconds", MUNITIONS_BASE_IGNORE_SECONDS == 60, MUNITIONS_BASE_IGNORE_SECONDS)
-        add("Airdrop oil timer remains separate", AIRDROP_OIL_SAFE_WAIT_SECONDS == 30, AIRDROP_OIL_SAFE_WAIT_SECONDS)
+        add("Airdrop oil carry wait is 40 seconds", AIRDROP_OIL_SAFE_WAIT_SECONDS == 40, AIRDROP_OIL_SAFE_WAIT_SECONDS)
         add("Munitions worker has unique ID", MODE_TO_WORKER.autoMunitions == "autofarm#7"
             and WORKER_SPECS["autofarm#7"] ~= nil and WORKER_SPECS["autofarm#6"] ~= nil, MODE_TO_WORKER.autoMunitions)
         add("Munitions default destination constant is money", DEFAULT_MUNITIONS_DESTINATION == "money", DEFAULT_MUNITIONS_DESTINATION)
