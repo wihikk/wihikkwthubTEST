@@ -1,4 +1,4 @@
-local SCRIPT_VERSION = "v2.0 beta 4.1"
+local SCRIPT_VERSION = "v2.0 beta 4.2"
 local App = {
     SCRIPT_VERSION = SCRIPT_VERSION,
     Services = {},
@@ -13058,13 +13058,21 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
                 fovWatcherSeatPart = watcherSeat
                 seatTransitionUntil = math.max(seatTransitionUntil, watcherNow + 0.95)
             end
-            if fovAnimFrom ~= nil then return end
-            if wasNativeFovControl or bomberSightActive then return end
-            -- Do not snap FOV back while the game initializes a vehicle camera or
-            -- processes the first wheel input. The first native zoom step must land first.
-            if watcherNow < nativeZoomLatchUntil or watcherNow < seatTransitionUntil or watcherNow < vehicleWheelGraceUntil then return end
             local watcherTarget = watcherSeat and 120
                 or math.clamp(tonumber(App.State.settings.customFovValue) or 70, 5, 120)
+            -- Vehicle entry commonly makes the game write 70 FOV. That is a neutral
+            -- camera reset, not a sight zoom: immediately restore the Custom FOV value.
+            -- Genuine vehicle zoom remains available below 70 FOV.
+            if watcherSeat and not bomberSightActive and cam.FieldOfView >= 69.99 then
+                lastScriptFov = watcherTarget
+                setCameraFovSafe(cam, watcherTarget)
+                return
+            end
+            if fovAnimFrom ~= nil then return end
+            if wasNativeFovControl or bomberSightActive then return end
+            -- During vehicle initialization, preserve genuine native zoom steps below 70,
+            -- while the neutral 70+ camera reset is handled by the lock above.
+            if watcherNow < nativeZoomLatchUntil or watcherNow < seatTransitionUntil or watcherNow < vehicleWheelGraceUntil then return end
             local target = lastScriptFov or watcherTarget
             local cur = cam.FieldOfView
             local zoomFloor = watcherSeat and 69.99 or 69.5
@@ -13554,7 +13562,15 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
             -- wheel movement before Custom FOV resumes. This prevents the first scope
             -- zoom from being immediately overwritten by the configured FOV.
             if inVehicle and not inBomber and (inSeatTransition or now < vehicleWheelGraceUntil) then
-                fovDbg(inSeatTransition and "vehicle_seat_transition_grace" or "vehicle_wheel_grace", cam, targetFov, seatPart)
+                -- Keep the configured vehicle FOV even during the game's seat reset.
+                -- Only values below 70 are allowed through as genuine native sight zoom.
+                if curFov >= 69.99 and math.abs(curFov - targetFov) > 0.25 then
+                    setCameraFovSafe(cam, targetFov)
+                    lastScriptFov = targetFov
+                    fovDbg("vehicle_neutral_fov_lock", cam, targetFov, seatPart)
+                else
+                    fovDbg(inSeatTransition and "vehicle_seat_transition_grace" or "vehicle_wheel_grace", cam, targetFov, seatPart)
+                end
                 return
             end
 
@@ -16985,6 +17001,277 @@ App.Features.restoreVehicleFly = function()
     end
 end
 
+-- Vehicle Fly surface guard. This does not try to edit server-owned health or
+-- disable game scripts: it prevents the local vehicle assembly from reaching
+-- dangerous ground/water surfaces while Vehicle Fly is actively controlling it.
+local VEHICLE_FLY_WORKSPACE_KIND = {
+    ["helicopter workspace"] = "helicopter",
+    ["boat workspace"] = "boat",
+    ["tank workspace"] = "land",
+    ["vehicle workspace"] = "land",
+    ["hovercraft workspace"] = "land",
+}
+
+local function resolveVehicleFlyProtection(seat)
+    if not seat then return nil, nil end
+
+    local kind = nil
+    local topModel = seat:FindFirstAncestorOfClass("Model")
+    local current = seat
+    while current and current ~= workspace do
+        local name = string.lower(tostring(current.Name or ""))
+        local folderKind = VEHICLE_FLY_WORKSPACE_KIND[name]
+        if folderKind then kind = folderKind end
+        if current:IsA("Model") then topModel = current end
+        current = current.Parent
+    end
+
+    -- Reuse the game's vehicle-ESP category cache when available; it is not
+    -- required to be enabled for Vehicle Fly to work.
+    if not kind then
+        local categories = App.State.vehicleCategories
+        local category = categories and categories[seat]
+        if category == "helicopter" then
+            kind = "helicopter"
+        elseif category == "boat" then
+            kind = "boat"
+        elseif category == "tank" or category == "vehicle" or category == "hovercraft" then
+            kind = "land"
+        end
+    end
+
+    -- Last-resort model/path names for servers that wrap the workspace folders.
+    if not kind then
+        local fullName = string.lower(tostring(seat:GetFullName()))
+        if string.find(fullName, "helicopter workspace", 1, true)
+            or string.find(fullName, "helicopter", 1, true)
+            or string.find(fullName, "heli", 1, true) then
+            kind = "helicopter"
+        elseif string.find(fullName, "boat workspace", 1, true)
+            or string.find(fullName, "boat", 1, true)
+            or string.find(fullName, "ship", 1, true) then
+            kind = "boat"
+        elseif string.find(fullName, "tank workspace", 1, true)
+            or string.find(fullName, "vehicle workspace", 1, true)
+            or string.find(fullName, "tank", 1, true) then
+            kind = "land"
+        end
+    end
+
+    return kind, topModel or seat:FindFirstAncestorOfClass("Model")
+end
+
+local function isVehicleFlyWaterHit(hit)
+    if not hit then return false end
+    if hit.Material == Enum.Material.Water then return true end
+    local inst = hit.Instance
+    if not inst or not inst:IsA("BasePart") then return false end
+
+    local okAttr, attr = pcall(function()
+        return inst:GetAttribute("IsWater") or inst:GetAttribute("WaterSurface")
+    end)
+    if okAttr and attr == true then return true end
+
+    local name = string.lower(tostring(inst.Name or ""))
+    return string.find(name, "water", 1, true) ~= nil
+        or string.find(name, "ocean", 1, true) ~= nil
+        or string.find(name, "sea", 1, true) ~= nil
+end
+
+local function vehicleFlyRaycast(origin, direction, params, filter)
+    local ok, result = pcall(function()
+        return workspace:Raycast(origin, direction, params)
+    end)
+    if ok then return result end
+
+    -- Legacy fallback for executors that expose the old ray API more reliably.
+    local okLegacy, part, position, normal, material = pcall(function()
+        return workspace:FindPartOnRayWithIgnoreList(Ray.new(origin, direction), filter, false, true)
+    end)
+    if okLegacy and part and position then
+        return { Instance = part, Position = position, Normal = normal, Material = material }
+    end
+    return nil
+end
+
+local function vehicleFlyIsCollidableHit(hit)
+    if not hit or not hit.Instance then return false end
+    if hit.Instance == workspace.Terrain then return true end
+    if hit.Instance:IsA("BasePart") then
+        local ok, canCollide = pcall(function() return hit.Instance.CanCollide end)
+        return ok and canCollide == true
+    end
+    return false
+end
+
+local function vehicleFlyFindRelevantSurface(origin, direction, kind, params, baseFilter)
+    local excluded = {}
+    for _, item in ipairs(baseFilter) do
+        if item then table.insert(excluded, item) end
+    end
+
+    for _ = 1, 8 do
+        params.FilterDescendantsInstances = excluded
+        local hit = vehicleFlyRaycast(origin, direction, params, excluded)
+        if not hit then return nil end
+
+        local isWater = isVehicleFlyWaterHit(hit)
+        if kind == "land" then
+            -- Land vehicles only need the water surface. A solid ground hit
+            -- ends this sample; water below solid terrain is not relevant.
+            if isWater then return hit.Position.Y end
+            if hit.Instance == workspace.Terrain then return nil end
+            if vehicleFlyIsCollidableHit(hit) then return nil end
+        elseif kind == "boat" then
+            -- Ignore water, but keep searching past non-collidable decorations
+            -- until the actual shore/seabed is reached.
+            if not isWater and vehicleFlyIsCollidableHit(hit) then return hit.Position.Y end
+        else
+            if isWater or vehicleFlyIsCollidableHit(hit) then return hit.Position.Y end
+        end
+
+        if hit.Instance then
+            table.insert(excluded, hit.Instance)
+        else
+            return nil
+        end
+    end
+    return nil
+end
+
+local function applyVehicleFlySurfaceGuard(state, root, commandedVelocity, dt, character)
+    local kind = state and state.protectionKind
+    if kind ~= "helicopter" and kind ~= "boat" and kind ~= "land" then
+        return commandedVelocity
+    end
+    if not root or not root.Parent then return commandedVelocity end
+
+    local boxCf, boxSize = root.CFrame, root.Size
+    local model = state.protectionModel
+    if model and model.Parent and model:IsA("Model") then
+        local okBox, cf, size = pcall(function() return model:GetBoundingBox() end)
+        if okBox and typeof(cf) == "CFrame" and typeof(size) == "Vector3" then
+            boxCf, boxSize = cf, size
+        end
+    end
+
+    local right, up, look = boxCf.RightVector, boxCf.UpVector, boxCf.LookVector
+    local verticalHalf = math.abs(right.Y) * boxSize.X * 0.5
+        + math.abs(up.Y) * boxSize.Y * 0.5
+        + math.abs(look.Y) * boxSize.Z * 0.5
+    local bottomY = boxCf.Position.Y - verticalHalf
+    local rootToBottom = root.Position.Y - bottomY
+    if rootToBottom ~= rootToBottom or math.abs(rootToBottom) > 1000 then
+        boxCf, boxSize = root.CFrame, root.Size
+        verticalHalf = boxSize.Y * 0.5
+        bottomY = root.Position.Y - verticalHalf
+        rootToBottom = verticalHalf
+    end
+
+    local params = state.protectionRayParams
+    if not params then
+        local okParams, newParams = pcall(function()
+            local p = RaycastParams.new()
+            p.FilterType = Enum.RaycastFilterType.Exclude
+            p.IgnoreWater = kind == "boat"
+            return p
+        end)
+        if not okParams or not newParams then return commandedVelocity end
+        params = newParams
+        state.protectionRayParams = params
+    end
+    pcall(function() params.IgnoreWater = kind == "boat" end)
+
+    local filter = {}
+    if model and model.Parent then table.insert(filter, model) end
+    if state.seat and state.seat.Parent then table.insert(filter, state.seat) end
+    if root and root.Parent then table.insert(filter, root) end
+    if character and character.Parent then table.insert(filter, character) end
+
+    local halfX = math.max(1, boxSize.X * 0.43)
+    local halfZ = math.max(1, boxSize.Z * 0.43)
+    local edgeX, edgeZ = halfX * 0.5, halfZ * 0.5
+    local samples = {
+        Vector3.zero,
+        Vector3.new(halfX, 0, halfZ), Vector3.new(halfX, 0, -halfZ),
+        Vector3.new(-halfX, 0, halfZ), Vector3.new(-halfX, 0, -halfZ),
+        Vector3.new(edgeX, 0, 0), Vector3.new(-edgeX, 0, 0),
+        Vector3.new(0, 0, edgeZ), Vector3.new(0, 0, -edgeZ),
+    }
+
+    local frameDt = math.clamp(tonumber(dt) or (1 / 60), 1 / 240, 1 / 15)
+    local speedY = commandedVelocity and commandedVelocity.Y or 0
+    local descentLead = math.min(12, math.max(0, -speedY) * frameDt * 2 + 3)
+    local originY
+    if kind == "land" then
+        -- Start above the chassis so the water boundary is still found when
+        -- the vehicle has already dipped part-way into the water.
+        originY = root.Position.Y + math.max(30, verticalHalf + 20)
+    else
+        originY = bottomY + math.max(10, descentLead + 7)
+    end
+    local fallHeight = -500
+    pcall(function() fallHeight = workspace.FallenPartsDestroyHeight end)
+    local rayLength = math.max(250, math.min(1200, root.Position.Y - fallHeight + 100))
+    local highestRelevantSurface = nil
+
+    for _, offset in ipairs(samples) do
+        local sampleWorld = boxCf:PointToWorldSpace(Vector3.new(offset.X, -verticalHalf + 0.15, offset.Z))
+        local origin = Vector3.new(sampleWorld.X, originY, sampleWorld.Z)
+        local surfaceY = vehicleFlyFindRelevantSurface(
+            origin,
+            Vector3.new(0, -rayLength, 0),
+            kind,
+            params,
+            filter
+        )
+        if surfaceY and (highestRelevantSurface == nil or surfaceY > highestRelevantSurface) then
+            highestRelevantSurface = surfaceY
+        end
+    end
+
+    if highestRelevantSurface ~= nil then
+        local clearance = kind == "helicopter" and 6 or (kind == "boat" and 4.5 or 5)
+        local safeRootY = highestRelevantSurface + rootToBottom + clearance
+        local distanceAboveSafe = root.Position.Y - safeRootY
+        if distanceAboveSafe < 0 then
+            local lift = math.min(150, -distanceAboveSafe + 0.35)
+            pcall(function() root.CFrame = root.CFrame + Vector3.new(0, lift, 0) end)
+        end
+        -- Start braking before contact instead of waiting until the hull/rotor
+        -- has already intersected the surface.
+        local brakingDistance = clearance + descentLead + 1.5
+        if distanceAboveSafe <= brakingDistance and speedY < 0 then
+            commandedVelocity = Vector3.new(commandedVelocity.X, 0, commandedVelocity.Z)
+        end
+    end
+
+    -- A swept bounding-box test also blocks side/front impacts (cliffs, shore
+    -- edges and walls), which a downward-only ray cannot catch. Remove only
+    -- the component pushing into the obstacle, so the vehicle can slide along it.
+    local velocityMagnitude = commandedVelocity and commandedVelocity.Magnitude or 0
+    if velocityMagnitude > 0.1 then
+        local castDistance = math.min(30, math.max(2, velocityMagnitude * frameDt * 1.5 + 2))
+        local direction = commandedVelocity.Unit * castDistance
+        local castSize = Vector3.new(
+            math.max(1, boxSize.X * 0.92),
+            math.max(1, boxSize.Y * 0.92),
+            math.max(1, boxSize.Z * 0.92)
+        )
+        local okCast, hit = pcall(function()
+            return workspace:Blockcast(boxCf, castSize, direction, params)
+        end)
+        if okCast and hit and hit.Normal then
+            local intoSurface = commandedVelocity:Dot(hit.Normal)
+            if intoSurface < 0 then
+                commandedVelocity = commandedVelocity - hit.Normal * intoSurface
+            end
+        end
+    end
+
+    return commandedVelocity
+end
+
 App.Features.restoreFly = function()
     local wasFlying = App.State.wasFlying
     App.State.wasFlying = false
@@ -17430,7 +17717,17 @@ modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
                         align.RigidityEnabled = false
                         align.Parent = vehicleRoot
 
-                        state = { root = vehicleRoot, seat = vehicleSeat, attachment = attachment, velocity = velocity, align = align }
+                        local protectionKind, protectionModel = resolveVehicleFlyProtection(vehicleSeat)
+                        state = {
+                            root = vehicleRoot,
+                            seat = vehicleSeat,
+                            attachment = attachment,
+                            velocity = velocity,
+                            align = align,
+                            protectionKind = protectionKind,
+                            protectionModel = protectionModel,
+                            protectionNextResolve = os.clock() + 0.35,
+                        }
                         App.State.vehicleFlyState = state
                     end
 
@@ -17473,6 +17770,35 @@ modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
                         end
                         if moveDir.Magnitude > 1 then moveDir = moveDir.Unit end
                         local velocity = moveDir * speed
+                        local protectionNow = os.clock()
+                        if protectionNow >= (state.protectionNextResolve or 0) then
+                            local refreshedKind, refreshedModel = resolveVehicleFlyProtection(vehicleSeat)
+                            if refreshedKind then
+                                state.protectionKind = refreshedKind
+                                warnOnce(
+                                    "vehiclefly_surface_kind_" .. refreshedKind,
+                                    "[Vehicle Fly] Surface protection detected vehicle type: " .. refreshedKind
+                                )
+                            end
+                            if refreshedModel and refreshedModel.Parent then state.protectionModel = refreshedModel end
+                            state.protectionNextResolve = protectionNow + (state.protectionKind and 1.0 or 0.25)
+                            if not state.protectionKind then
+                                warnOnce("vehiclefly_surface_unclassified", "[Vehicle Fly] Surface protection could not identify this vehicle type; check its Game Systems workspace folder.")
+                            end
+                        end
+                        local guardOk, guardedVelocity = pcall(
+                            applyVehicleFlySurfaceGuard,
+                            state,
+                            vehicleRoot,
+                            velocity,
+                            dt,
+                            App.State.LocalPlayer.Character
+                        )
+                        if guardOk and typeof(guardedVelocity) == "Vector3" then
+                            velocity = guardedVelocity
+                        elseif not guardOk then
+                            warnOnce("vehiclefly_surface_guard_error", "[Vehicle Fly] Surface guard error: " .. tostring(guardedVelocity))
+                        end
                         state.velocity.VectorVelocity = velocity
                         -- Match the complete camera rotation, not only its yaw, so the
                         -- vehicle nose pitches up/down with the view as well.
@@ -19671,8 +19997,9 @@ App.Modules.run("features/autofarm", function(modScope)
     end
 
     -- auto crates / auto oil carry timers
-    local COLLECTIBLE_SAFE_WAIT_SECONDS = 40
-    local OIL_SAFE_WAIT_SECONDS = 40
+    local COLLECTIBLE_SAFE_WAIT_SECONDS = 30
+    local OIL_SAFE_WAIT_SECONDS = 30
+    local AIRDROP_OIL_SAFE_WAIT_SECONDS = 30
 
     local function getModeState(name)
         local m = App.State.farm.modes[name]
@@ -19688,6 +20015,8 @@ App.Modules.run("features/autofarm", function(modScope)
                 carriedTarget = nil,
                 turnInWaitStarted = false,
                 hasMoved = false,
+                dropAwaitingRepick = false,
+                oilRepickedAwaitingSale = false,
                 deliveryCFrame = nil,
                 deliveryTeamName = nil,
                 deliveryPart = nil,
@@ -19718,6 +20047,8 @@ App.Modules.run("features/autofarm", function(modScope)
                 munitionsCurrentSourceBaseName = nil,
                 munitionsCurrentSourcePromptPath = nil,
                 safeSpawnTeleported = false,
+                safeSpawnStagedForDelivery = false,
+                restartOilTimerAfterRepick = false,
                 closedNotified = setmetatable({}, {__mode = "k"}),
             }
             App.State.farm.modes[name] = m
@@ -19756,11 +20087,19 @@ App.Modules.run("features/autofarm", function(modScope)
         mode.carriedTarget = nil
         mode.turnInWaitStarted = false
         mode.carryUntil = 0
+        mode.deliveryRetryUntil = nil
+        mode.deliveryEscapeSeq = nil
+        mode.deliveryCycleActive = false
+        mode.safeSpawnBurstUntil = nil
         -- Keep notificationUntil alive when a user disables the Auto during its countdown.
         mode.dropStarted = false
         mode.dropAtResourceCollection = false
         mode.dropAttempted = false
+        mode.dropAwaitingRepick = false
+        mode.oilRepickedAwaitingSale = false
+        mode.restartOilTimerAfterRepick = false
         mode.safeWaitActive = false
+        mode.safeSpawnStagedForDelivery = false
         mode.noDeliveryPoint = false
         mode.safeZoneTeleported = false
         mode.safeSpawnTeleported = false
@@ -21145,7 +21484,7 @@ clearSafeTeleportYGuard = function(reason)
     return true
 end
 
-local function registerSafeTeleportYGuard(hrp, destination, reason)
+local function registerSafeTeleportYGuard(hrp, destination, reason, maxRetries)
     if not hrp or not hrp.Parent or typeof(destination) ~= "CFrame" then return false end
     clearSafeTeleportYGuard("replaced_by_new_safe_teleport")
     safeTeleportYGuardSerial += 1
@@ -21156,6 +21495,8 @@ local function registerSafeTeleportYGuard(hrp, destination, reason)
         destination = destination,
         expectedY = destination.Position.Y,
         nextRetryAt = 0,
+        retryCount = 0,
+        maxRetries = tonumber(maxRetries),
         label = tostring(reason or "safe_location"),
     }
     safeTeleportYGuard = guard
@@ -21180,6 +21521,10 @@ local function registerSafeTeleportYGuard(hrp, destination, reason)
             -- terrain/streaming can still pull the character down afterward.
             if position.Y < guard.expectedY - SAFE_TELEPORT_Y_DROP_EPSILON
                 and os.clock() >= guard.nextRetryAt then
+                if guard.maxRetries ~= nil and guard.retryCount >= math.max(0, math.floor(guard.maxRetries)) then
+                    clearSafeTeleportYGuard("retry_limit_reached")
+                    break
+                end
                 local okRetry = pcall(function()
                     hrp.CFrame = destination
                     hrp.AssemblyLinearVelocity = Vector3.zero
@@ -21189,6 +21534,7 @@ local function registerSafeTeleportYGuard(hrp, destination, reason)
                     clearSafeTeleportYGuard("repeat_teleport_failed")
                     break
                 end
+                guard.retryCount += 1
                 guard.expectedY = destination.Position.Y
                 guard.nextRetryAt = os.clock() + SAFE_TELEPORT_Y_RETRY_COOLDOWN
                 App.Diagnostics.record("warn", "autofarm", "character fell below safe location; repeated safe teleport", {
@@ -21237,7 +21583,9 @@ local function teleportToSafeSpawn(hrp, modeKey)
     end
     hrp.AssemblyLinearVelocity = Vector3.zero
     hrp.AssemblyAngularVelocity = Vector3.zero
-    registerSafeTeleportYGuard(hrp, currentDestination, "Safe Spawn:" .. tostring(modeKey or "autofarm"))
+    -- Safe Spawn is a one-shot staging teleport. Allow at most one corrective
+    -- retry if streaming immediately drops the character, not an endless snap-back.
+    registerSafeTeleportYGuard(hrp, currentDestination, "Safe Spawn:" .. tostring(modeKey or "autofarm"), 1)
     if modeState then
         modeState.safeSpawnBurstUntil = modeState.safeSpawnBurstUntil or (now + 3.0)
         modeState.safeSpawnTeleported = true
@@ -22042,7 +22390,7 @@ end
                     interactionForceUntil = os.clock() + math.max((tonumber(prompt.HoldDuration) or 0) + 1.4, 3.2)
                 end
                 local okDone, wasInterrupted = triggerAutofarmPrompt(
-                    hrp, prompt, part.Position, enabled, done, interrupted, renewFn, nil, true, 10
+                    hrp, prompt, part.Position, enabled, done, interrupted, renewFn, false, true, 10
                 )
                 task.wait(0.25)
                 return true, okDone or done(), wasInterrupted == true
@@ -22076,8 +22424,891 @@ end
 
 -- Retry the collection interaction until the collectible is actually detached from
 -- the character. Never press X as a fallback: X drops the item instead of selling it.
+-- Keep Oil Airdrop instances excluded from Auto Oil even after X drops/reparents them.
+local airdropOilTargetRefs = setmetatable({}, { __mode = "k" })
+
+local function isOilAirdropCollectible(candidate, collectiblesRoot)
+    if not candidate then return false end
+    local airdropAttributeNames = {
+        "IsAirdrop", "IsAirDrop", "Airdrop", "AirDrop",
+        "AirdropType", "DropType", "CollectibleType", "Source", "Origin", "Category", "Type",
+    }
+    local node = candidate
+    while node do
+        local lowerName = string.lower(tostring(node.Name or ""))
+        if string.find(lowerName, "airdrop", 1, true)
+            or string.find(lowerName, "air drop", 1, true)
+            or string.find(lowerName, "air_drop", 1, true) then
+            return true
+        end
+        for _, attributeName in ipairs(airdropAttributeNames) do
+            local okAttribute, value = pcall(function() return node:GetAttribute(attributeName) end)
+            if okAttribute then
+                if value == true then return true end
+                if type(value) == "string" then
+                    local lowerValue = string.lower(value)
+                    if string.find(lowerValue, "airdrop", 1, true)
+                        or string.find(lowerValue, "air drop", 1, true)
+                        or string.find(lowerValue, "air_drop", 1, true) then
+                        return true
+                    end
+                end
+            end
+        end
+        if collectiblesRoot and node == collectiblesRoot then break end
+        node = node.Parent
+    end
+    return airdropOilTargetRefs[candidate] == true
+end
+
 deliverCarriedCollectible = function(ownerKey, mode, hrp, char, preferredDestination, preferredPart, preferredPrompt, allowWhenStopped)
     mode = mode or {}
+    local function shouldContinue()
+        return App.State.isScriptActive and isCurrentGen()
+            and (allowWhenStopped == true or App.State.settings[ownerKey] == true)
+    end
+
+    -- Auto Oil and Oil Airdrop stage briefly at Safe Spawn, then do the full
+    -- countdown, X-drop, E-repick and sale at the actual payout station.
+    local isOilDropRepickMode = ownerKey == "autoOil"
+        or (ownerKey == "autoAirdrop" and mode.oilAirdropDeliveryPending == true)
+    if isOilDropRepickMode then
+        local waitSeconds = ownerKey == "autoOil" and OIL_SAFE_WAIT_SECONDS or AIRDROP_OIL_SAFE_WAIT_SECONDS
+        local lastEscapeSeq = tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+        local function currentEscapeSeq()
+            return tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0
+        end
+
+        local function renewOwner()
+            if App.Features and App.Features.Arbiter and App.Features.Arbiter.renew then
+                pcall(App.Features.Arbiter.renew, ownerKey)
+            end
+        end
+
+        local function physicallyHeld()
+            if isCarryingCollectible(char) then return true end
+            local target = mode.carriedTarget
+            if target and char then
+                local okHeld, held = pcall(function() return target:IsDescendantOf(char) end)
+                if okHeld and held then return true end
+            end
+            return false
+        end
+
+        local function clearCountdown()
+            mode.carryUntil = 0
+            mode.notificationUntil = 0
+            mode.deliveryRetryUntil = nil
+        end
+
+        local function waitAfterEscape()
+            clearCountdown()
+            mode.safeWaitActive = true
+            mode.safeSpawnStagedForDelivery = false
+            mode.safeSpawnTeleported = false
+            mode.safeSpawnBurstUntil = nil
+            if hrp and hrp.Parent then
+                if teleportToSafeSpawn(hrp, ownerKey) then
+                    mode.safeSpawnTeleported = true
+                    mode.safeSpawnStagedForDelivery = true
+                end
+            end
+            local retryAt = os.clock() + 15
+            mode.deliveryRetryUntil = retryAt
+            while shouldContinue() and hrp and hrp.Parent and char and char.Parent do
+                local seq = currentEscapeSeq()
+                if seq ~= lastEscapeSeq then
+                    lastEscapeSeq = seq
+                    retryAt = os.clock() + 15
+                    mode.deliveryRetryUntil = retryAt
+                end
+                if os.clock() >= retryAt then break end
+                renewOwner()
+                task.wait(0.1)
+            end
+            mode.deliveryRetryUntil = nil
+            lastEscapeSeq = currentEscapeSeq()
+            return shouldContinue() and hrp ~= nil and hrp.Parent ~= nil and char ~= nil and char.Parent ~= nil
+        end
+
+        local function hasNearbyThreat(part)
+            if not part or not part.Parent then return false end
+            return isPlayerNearby(part.Position, 200, App.State.LocalPlayer, true, part:FindFirstAncestorOfClass("Model"))
+        end
+
+        local function findPickupPart(candidate)
+            if not candidate or not candidate.Parent then return nil end
+            if candidate:IsA("BasePart") then return candidate end
+            local part = candidate:FindFirstChild("MainPart", true)
+                or candidate:FindFirstChild("mainpart", true)
+                or candidate.PrimaryPart
+                or candidate:FindFirstChildWhichIsA("BasePart", true)
+            return part and part:IsA("BasePart") and part or nil
+        end
+
+        local function isOilNamed(candidate)
+            if not candidate then return false end
+            local lowerName = string.lower(tostring(candidate.Name or ""))
+            if string.find(lowerName, "oil", 1, true) or string.find(lowerName, "barrel", 1, true) then
+                return true
+            end
+            for _, attributeName in ipairs({ "Type", "CollectibleType", "AirdropType", "DropType" }) do
+                local okAttribute, value = pcall(function() return candidate:GetAttribute(attributeName) end)
+                if okAttribute and type(value) == "string" then
+                    local lowerValue = string.lower(value)
+                    if string.find(lowerValue, "oil", 1, true) or string.find(lowerValue, "barrel", 1, true) then
+                        return true
+                    end
+                end
+            end
+            return false
+        end
+
+        local function findDroppedBarrel()
+            local original = mode.carriedTarget
+            local gameSystems = workspace:FindFirstChild("Game Systems")
+            local collectibles = gameSystems and gameSystems:FindFirstChild("Collectibles Workspace")
+            local oilFolder = collectibles and (collectibles:FindFirstChild("OilBarrel")
+                or collectibles:FindFirstChild("oilbarrel"))
+            local bestTarget, bestPart, bestPrompt, bestScore = nil, nil, nil, math.huge
+
+            local function consider(candidate, exact)
+                if not candidate or not candidate.Parent or candidate:IsDescendantOf(char)
+                    or not candidate:IsDescendantOf(workspace) then return end
+                local isAirdropOil = isOilAirdropCollectible(candidate, collectibles)
+                if ownerKey == "autoOil" and isAirdropOil then return end
+                if ownerKey == "autoAirdrop" and not exact and not (isAirdropOil and isOilNamed(candidate)) then return end
+                local part = findPickupPart(candidate)
+                local prompt = candidate:FindFirstChildWhichIsA("ProximityPrompt", true)
+                if not part or not prompt or not prompt.Parent then return end
+                local distance = (part.Position - hrp.Position).Magnitude
+                if distance > 80 then return end
+                local score = distance + (exact and -1000 or 0)
+                if score < bestScore then
+                    bestScore = score
+                    bestTarget, bestPart, bestPrompt = candidate, part, prompt
+                end
+            end
+
+            if original then
+                consider(original, true)
+                if bestTarget then return bestTarget, bestPart, bestPrompt end
+            end
+
+            if ownerKey == "autoOil" and oilFolder then
+                for _, candidate in ipairs(oilFolder:GetChildren()) do
+                    if candidate:IsA("Model") or candidate:IsA("BasePart") then
+                        consider(candidate, false)
+                    end
+                end
+            elseif ownerKey == "autoAirdrop" and collectibles then
+                for _, candidate in ipairs(collectibles:GetChildren()) do
+                    consider(candidate, false)
+                    if candidate:IsA("Folder") or candidate:IsA("Model") then
+                        for _, nested in ipairs(candidate:GetChildren()) do
+                            consider(nested, false)
+                        end
+                    end
+                end
+            end
+            return bestTarget, bestPart, bestPrompt
+        end
+
+        local function pressDropX()
+            local vim = App.Services and App.Services.VirtualInputManager
+            if not vim then return false end
+            if App.State.execState and App.State.execState.markAntiAfkSyntheticKey then
+                pcall(App.State.execState.markAntiAfkSyntheticKey, Enum.KeyCode.X)
+            end
+            local sent = pcall(function() vim:SendKeyEvent(true, Enum.KeyCode.X, false, game) end)
+            if sent then task.wait(0.12) end
+            pcall(function() vim:SendKeyEvent(false, Enum.KeyCode.X, false, game) end)
+            return sent
+        end
+
+        local function markReleased()
+            mode.pickupConfirmed = false
+            mode.pickupGraceUntil = 0
+            mode.pickupSawWeld = false
+            mode.carriedTarget = nil
+            mode.turnInWaitStarted = false
+            mode.dropStarted = false
+            mode.dropAtResourceCollection = false
+            mode.dropAttempted = false
+            mode.dropAwaitingRepick = false
+            mode.oilRepickedAwaitingSale = false
+            mode.restartOilTimerAfterRepick = false
+            mode.safeWaitActive = false
+            mode.safeSpawnStagedForDelivery = false
+            mode.safeSpawnTeleported = false
+            mode.safeSpawnBurstUntil = nil
+            mode.carryUntil = 0
+            mode.notificationUntil = 0
+            mode.deliveryRetryUntil = nil
+            mode.deliveryCycleActive = false
+            return true
+        end
+
+        local function stageSafeSpawn()
+            if mode.safeSpawnStagedForDelivery == true then return true end
+            mode.safeSpawnTeleported = false
+            mode.safeSpawnBurstUntil = nil
+            local teleported = teleportToSafeSpawn(hrp, ownerKey) == true
+            mode.safeSpawnTeleported = teleported
+            -- Mark the one-shot attempt even if Safe Spawn is temporarily unavailable;
+            -- destination discovery must continue instead of deadlocking delivery.
+            mode.safeSpawnStagedForDelivery = true
+            local stageUntil = os.clock() + (teleported and 0.25 or 0.1)
+            while os.clock() < stageUntil and shouldContinue() do
+                renewOwner()
+                task.wait(0.05)
+            end
+            return shouldContinue()
+        end
+
+        local function resolveAndTeleportToStation()
+            local lastStreamRequest = 0
+            while shouldContinue() and hrp and hrp.Parent and char and char.Parent do
+                if not stageSafeSpawn() then
+                    task.wait(0.2)
+                    continue
+                end
+                local destination, part, prompt
+                if resolveCollectibleDeliveryTarget then
+                    destination, part, prompt = resolveCollectibleDeliveryTarget(mode, false, ownerKey)
+                end
+                if typeof(destination) == "CFrame" and part and part.Parent
+                    and part:IsA("BasePart") and part:IsDescendantOf(workspace) then
+                    if hasNearbyThreat(part) then
+                        mode.oilRepickedAwaitingSale = false
+                        if not waitAfterEscape() then return nil, nil, nil end
+                        continue
+                    end
+                    if (hrp.Position - destination.Position).Magnitude > 10 then
+                        clearSafeTeleportYGuard("oil_delivery_station_direct_teleport")
+                        local moved = pcall(function()
+                            hrp.CFrame = CFrame.new(destination.Position) * hrp.CFrame.Rotation
+                            hrp.AssemblyLinearVelocity = Vector3.zero
+                            hrp.AssemblyAngularVelocity = Vector3.zero
+                        end)
+                        if not moved then task.wait(0.2); continue end
+                        task.wait(0.1)
+                    end
+                    local seq = currentEscapeSeq()
+                    if seq ~= lastEscapeSeq
+                        or (App.State.farm and App.State.farm.damageEscapePending == true) then
+                        lastEscapeSeq = seq
+                        mode.oilRepickedAwaitingSale = false
+                        if not waitAfterEscape() then return nil, nil, nil end
+                        continue
+                    end
+                    return destination, part, prompt
+                end
+                if os.clock() - lastStreamRequest >= 0.8 then
+                    requestCollectorStreamAsync(nil)
+                    lastStreamRequest = os.clock()
+                end
+                renewOwner()
+                task.wait(0.35)
+            end
+            return nil, nil, nil
+        end
+
+        local function waitOnStation(part)
+            local deadline = os.clock() + waitSeconds
+            mode.carryUntil = deadline
+            mode.notificationUntil = deadline
+            mode.deliveryEscapeSeq = lastEscapeSeq
+            mode.pickupGraceUntil = math.max(tonumber(mode.pickupGraceUntil) or 0, deadline + 90)
+            showTurnInCountdown(ownerKey, "oil", function() return mode.notificationUntil end)
+            while os.clock() < deadline and shouldContinue() and hrp.Parent and char.Parent and physicallyHeld() do
+                local seq = currentEscapeSeq()
+                if seq ~= lastEscapeSeq
+                    or (App.State.farm and App.State.farm.damageEscapePending == true) then
+                    lastEscapeSeq = seq
+                    clearCountdown()
+                    return "escaped"
+                end
+
+                -- Check the local character's live position throughout the countdown,
+                -- not just the depot. isPlayerNearby applies the ignoreFriendsNearby
+                -- setting, so friends are exempt only when that option is enabled.
+                if isPlayerNearby(hrp.Position, 200, App.State.LocalPlayer, true, nil) then
+                    clearCountdown()
+                    return "nearby"
+                end
+
+                renewOwner()
+                task.wait(0.1)
+            end
+            clearCountdown()
+            if not shouldContinue() or not physicallyHeld() then return "released" end
+            return "done"
+        end
+
+        while shouldContinue() and hrp and hrp.Parent and char and char.Parent do
+            renewOwner()
+            mode.dropStarted = true
+            mode.dropAtResourceCollection = true
+            mode.safeWaitActive = true
+            mode.deliveryCycleActive = true
+
+            local destination, part, prompt = resolveAndTeleportToStation()
+            if not destination or not part then
+                mode.deliveryCycleActive = false
+                return false
+            end
+
+            -- If an emergency happened after X, resume the dropped barrel first.
+            -- Once it is back in hand, restart the full 30-second station timer.
+            if mode.dropAwaitingRepick == true then
+                local repickDeadline = os.clock() + 18
+                local repicked = false
+                while shouldContinue() and hrp.Parent and char.Parent do
+                    if physicallyHeld() then repicked = true; break end
+                    if os.clock() >= repickDeadline then break end
+                    local target, targetPart, targetPrompt = findDroppedBarrel()
+                    if target and targetPart and targetPrompt then
+                        local _, wasInterrupted = triggerAutofarmPrompt(
+                            hrp, targetPrompt, targetPart.Position, shouldContinue,
+                            function() return physicallyHeld() end,
+                            function()
+                                if currentEscapeSeq() ~= lastEscapeSeq
+                                    or (App.State.farm and App.State.farm.damageEscapePending == true) then
+                                    return true, "damage"
+                                end
+                                return false
+                            end, renewOwner, false, false
+                        )
+                        task.wait(0.12)
+                        if physicallyHeld() then
+                            repicked = true
+                            mode.carriedTarget = target
+                            break
+                        end
+                        if wasInterrupted or currentEscapeSeq() ~= lastEscapeSeq
+                            or (App.State.farm and App.State.farm.damageEscapePending == true) then
+                            mode.restartOilTimerAfterRepick = true
+                            if not waitAfterEscape() then return false end
+                            destination, part, prompt = resolveAndTeleportToStation()
+                            if not destination or not part then return false end
+                            repickDeadline = os.clock() + 18
+                        end
+                    end
+                    renewOwner()
+                    task.wait(0.1)
+                end
+                if not repicked then
+                    requestCollectorStreamAsync(part.Position)
+                    mode.deliveryCycleActive = false
+                    task.wait(0.25)
+                    return false
+                end
+                mode.dropAwaitingRepick = false
+                mode.pickupConfirmed = true
+                mode.pickupSawWeld = true
+                mode.pickupLastSeenAt = os.clock()
+                mode.pickupGraceUntil = os.clock() + 12
+                mode.safeWaitActive = false
+                mode.oilRepickedAwaitingSale = false
+                mode.carryUntil = 0
+                mode.notificationUntil = 0
+                if mode.restartOilTimerAfterRepick == true then
+                    mode.restartOilTimerAfterRepick = false
+                    continue
+                end
+            end
+
+            -- Normal cycle: wait at the depot, drop with X, pick the same barrel
+            -- back up with E, then sell at this very same depot.
+            if mode.oilRepickedAwaitingSale ~= true then
+                if not physicallyHeld() then return markReleased() end
+                local waitResult = waitOnStation(part)
+                if waitResult == "escaped" or waitResult == "nearby" then
+                    mode.oilRepickedAwaitingSale = false
+                    if waitResult == "nearby" and App.Features and type(App.Features.triggerFarmSafetyEscape) == "function" then
+                        pcall(App.Features.triggerFarmSafetyEscape, "nearby", hum)
+                    end
+                    if not waitAfterEscape() then return false end
+                    continue
+                elseif waitResult == "released" then
+                    return markReleased()
+                end
+
+                local dropped = false
+                local dropInterrupted = false
+                for dropTry = 1, 3 do
+                    if not physicallyHeld() then dropped = true; break end
+                    if not pressDropX() then break end
+                    local dropDeadline = os.clock() + 1.8
+                    while os.clock() < dropDeadline and shouldContinue() do
+                        if not physicallyHeld() then dropped = true; break end
+                        local seq = currentEscapeSeq()
+                        if seq ~= lastEscapeSeq
+                            or (App.State.farm and App.State.farm.damageEscapePending == true)
+                            or hasNearbyThreat(part) then
+                            lastEscapeSeq = seq
+                            dropInterrupted = true
+                            break
+                        end
+                        renewOwner()
+                        task.wait(0.05)
+                    end
+                    if dropped or dropInterrupted then break end
+                    task.wait(0.2)
+                end
+
+                if dropInterrupted then
+                    mode.dropAwaitingRepick = not physicallyHeld()
+                    mode.oilRepickedAwaitingSale = false
+                    if not waitAfterEscape() then return false end
+                    continue
+                end
+                if not dropped then
+                    mode.deliveryCycleActive = false
+                    task.wait(0.35)
+                    return false
+                end
+
+                mode.dropAwaitingRepick = true
+                mode.pickupConfirmed = true
+                mode.pickupSawWeld = true
+                mode.pickupLastSeenAt = 0
+                mode.carryUntil = 0
+                mode.notificationUntil = 0
+
+                local repickDeadline = os.clock() + 18
+                local repicked = false
+                local repickTarget = nil
+                while shouldContinue() and hrp.Parent and char.Parent and os.clock() < repickDeadline do
+                    if physicallyHeld() then
+                        repicked = true
+                        repickTarget = mode.carriedTarget
+                        break
+                    end
+                    local target, targetPart, targetPrompt = findDroppedBarrel()
+                    if target and targetPart and targetPrompt then
+                        local promptDeadline = os.clock() + 1.0
+                        while targetPrompt.Parent and not targetPrompt.Enabled and os.clock() < promptDeadline
+                            and shouldContinue() do
+                            renewOwner()
+                            task.wait(0.05)
+                        end
+                        if targetPrompt.Parent and targetPrompt.Enabled and shouldContinue() then
+                            local _, wasInterrupted = triggerAutofarmPrompt(
+                                hrp, targetPrompt, targetPart.Position, shouldContinue,
+                                function() return physicallyHeld() end,
+                                function()
+                                    if currentEscapeSeq() ~= lastEscapeSeq
+                                        or (App.State.farm and App.State.farm.damageEscapePending == true) then
+                                        return true, "damage"
+                                    end
+                                    return false
+                                end, renewOwner, false, false
+                            )
+                            task.wait(0.12)
+                            if physicallyHeld() then
+                                repicked = true
+                                repickTarget = target
+                                break
+                            end
+                            if wasInterrupted or currentEscapeSeq() ~= lastEscapeSeq
+                                or (App.State.farm and App.State.farm.damageEscapePending == true) then
+                                mode.restartOilTimerAfterRepick = true
+                                if not waitAfterEscape() then return false end
+                                destination, part, prompt = resolveAndTeleportToStation()
+                                if not destination or not part then return false end
+                                repickDeadline = os.clock() + 18
+                            end
+                        end
+                    end
+                    if hasNearbyThreat(part) then
+                        mode.restartOilTimerAfterRepick = true
+                        if not waitAfterEscape() then return false end
+                        destination, part, prompt = resolveAndTeleportToStation()
+                        if not destination or not part then return false end
+                        repickDeadline = os.clock() + 18
+                    end
+                    renewOwner()
+                    task.wait(0.1)
+                end
+
+                if not repicked then
+                    mode.deliveryCycleActive = false
+                    requestCollectorStreamAsync(part.Position)
+                    task.wait(0.25)
+                    return false
+                end
+
+                mode.dropAwaitingRepick = false
+                mode.oilRepickedAwaitingSale = true
+                mode.pickupConfirmed = true
+                mode.pickupSawWeld = true
+                mode.pickupLastSeenAt = os.clock()
+                mode.pickupGraceUntil = os.clock() + 12
+                mode.carriedTarget = repickTarget or mode.carriedTarget
+                mode.safeWaitActive = false
+                mode.carryUntil = 0
+                mode.notificationUntil = 0
+                if mode.restartOilTimerAfterRepick == true then
+                    mode.restartOilTimerAfterRepick = false
+                    mode.oilRepickedAwaitingSale = false
+                    continue
+                end
+            end
+
+            -- Re-resolve the live depot and sell immediately after the E repick.
+            destination, part, prompt = resolveAndTeleportToStation()
+            if not destination or not part then return false end
+            if hasNearbyThreat(part) then
+                mode.oilRepickedAwaitingSale = false
+                if App.Features and type(App.Features.triggerFarmSafetyEscape) == "function" then
+                    pcall(App.Features.triggerFarmSafetyEscape, "nearby", hum)
+                end
+                if not waitAfterEscape() then return false end
+                continue
+            end
+            local soldOrReleased = false
+            for saleTry = 1, 3 do
+                if not shouldContinue() then break end
+                if not physicallyHeld() then soldOrReleased = true; break end
+                local used, _, interrupted = interactWithResourceCollection(
+                    hrp, char, ownerKey, renewOwner, mode,
+                    destination, part, prompt, allowWhenStopped == true
+                )
+                task.wait(0.35)
+                if not physicallyHeld() then
+                    soldOrReleased = true
+                    break
+                end
+                local seqAfterSale = currentEscapeSeq()
+                if interrupted or seqAfterSale ~= lastEscapeSeq
+                    or (App.State.farm and App.State.farm.damageEscapePending == true)
+                    or hasNearbyThreat(part) then
+                    lastEscapeSeq = seqAfterSale
+                    mode.oilRepickedAwaitingSale = false
+                    if not waitAfterEscape() then return false end
+                    break
+                end
+                if not used then task.wait(0.25) else task.wait(0.35) end
+            end
+
+            if soldOrReleased or not physicallyHeld() then
+                return markReleased()
+            end
+            if mode.oilRepickedAwaitingSale == false then
+                continue
+            end
+            mode.deliveryCycleActive = false
+            task.wait(0.25)
+            return false
+        end
+
+        clearCountdown()
+        mode.deliveryCycleActive = false
+        return false
+    end
+
+    -- Auto Crates alone waits at the actual payout station. Its timer starts
+    -- after direct arrival; oil modes use the Safe Spawn drop/re-pick flow above.
+    local isStationWaitMode = ownerKey == "autoCrates"
+    if isStationWaitMode then
+        local waitSeconds = ownerKey == "autoCrates" and COLLECTIBLE_SAFE_WAIT_SECONDS
+            or (ownerKey == "autoOil" and OIL_SAFE_WAIT_SECONDS or AIRDROP_OIL_SAFE_WAIT_SECONDS)
+        local displayWord = ownerKey == "autoCrates" and "crate" or "oil"
+        local farmState = App.State.farm
+        local lastEscapeSeq = tonumber(mode.deliveryEscapeSeq)
+        if lastEscapeSeq == nil then
+            lastEscapeSeq = tonumber(farmState and farmState.damageEscapeSeq) or 0
+        end
+        local lastCollectorStreamAt = 0
+        local searchStagedAtSafeSpawn = false
+
+        local function renewOwner()
+            if App.Features and App.Features.Arbiter then
+                pcall(App.Features.Arbiter.renew, ownerKey)
+            end
+        end
+
+        local function stillHeld()
+            if isModeCarryingCollectible(char, mode) then return true end
+            local target = mode.carriedTarget
+            if target and char then
+                local okHeld, held = pcall(function() return target:IsDescendantOf(char) end)
+                if okHeld and held then return true end
+            end
+            return false
+        end
+
+        local function isPhysicallyStillHeld()
+            if isCarryingCollectible(char) then return true end
+            local target = mode.carriedTarget
+            if target and char then
+                local okHeld, held = pcall(function() return target:IsDescendantOf(char) end)
+                if okHeld and held then return true end
+            end
+            return false
+        end
+
+        local function currentEscapeSeq()
+            return tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0
+        end
+
+        local function clearDeliveryCountdown()
+            mode.carryUntil = 0
+            mode.notificationUntil = 0
+            mode.deliveryRetryUntil = nil
+        end
+
+        local function waitForRetryWindow()
+            clearDeliveryCountdown()
+            local retryAt = os.clock() + 15
+            mode.deliveryRetryUntil = retryAt
+            mode.pickupGraceUntil = math.max(tonumber(mode.pickupGraceUntil) or 0, retryAt + waitSeconds + 90)
+            if App.Features and App.Features.Arbiter and App.Features.Arbiter.release then
+                pcall(App.Features.Arbiter.release, ownerKey, "delivery_retry_wait")
+            end
+            while shouldContinue() and stillHeld() do
+                local seq = currentEscapeSeq()
+                if seq ~= lastEscapeSeq then
+                    lastEscapeSeq = seq
+                    retryAt = os.clock() + 15
+                    mode.deliveryRetryUntil = retryAt
+                    mode.pickupGraceUntil = math.max(tonumber(mode.pickupGraceUntil) or 0, retryAt + waitSeconds + 90)
+                end
+                if os.clock() >= retryAt then break end
+                task.wait(0.1)
+            end
+            mode.deliveryRetryUntil = nil
+            return shouldContinue() and stillHeld()
+        end
+
+        local function resolveTarget()
+            local destination, part, prompt
+            if resolveCollectibleDeliveryTarget then
+                destination, part, prompt = resolveCollectibleDeliveryTarget(mode, false, ownerKey)
+            end
+            if not (destination and part and part.Parent and part:IsDescendantOf(workspace))
+                and preferredPart and preferredPart.Parent and preferredPart:IsDescendantOf(workspace) then
+                part = preferredPart
+                prompt = (preferredPrompt and preferredPrompt.Parent and preferredPrompt:IsDescendantOf(workspace))
+                    and preferredPrompt or preferredPart:FindFirstChildWhichIsA("ProximityPrompt", true)
+                destination = preferredDestination or getResourceCollectionCFrame(part, prompt)
+            end
+            if not (typeof(destination) == "CFrame" and part and part.Parent
+                and part:IsA("BasePart") and part:IsDescendantOf(workspace)) then
+                return nil, nil, nil
+            end
+            return destination, part, prompt
+        end
+
+        local function requestTargetStreaming()
+            if (os.clock() - lastCollectorStreamAt) < 0.8 then return end
+            local streamPart
+            local streamKey = mode.collectFor == "parts" and "parts" or "money"
+            if ownerKey == "autoCrates" or ownerKey == "autoOil" then
+                streamPart = select(1, findOilDepotDeliveryPrompt(ownerKey == "autoCrates" and "money" or streamKey, false))
+            else
+                local _, resolvedPart = resolveTarget()
+                streamPart = resolvedPart
+                if not streamPart then
+                    streamPart = select(1, findNamedCollectibleDropoff(streamKey, false))
+                end
+            end
+            requestCollectorStreamAsync(streamPart and streamPart.Position or nil)
+            lastCollectorStreamAt = os.clock()
+        end
+
+        local function markReleased()
+            mode.pickupConfirmed = false
+            mode.carriedTarget = nil
+            mode.turnInWaitStarted = false
+            mode.safeWaitActive = false
+            mode.dropStarted = false
+            mode.carryUntil = 0
+            mode.notificationUntil = 0
+            mode.deliveryRetryUntil = nil
+            mode.deliveryCycleActive = false
+            return true
+        end
+
+        while shouldContinue() and stillHeld() do
+            mode.pickupGraceUntil = math.max(tonumber(mode.pickupGraceUntil) or 0, os.clock() + waitSeconds + 90)
+            if not hrp or not hrp.Parent or not char or not char.Parent then
+                clearDeliveryCountdown()
+                return false
+            end
+            renewOwner()
+
+            local seqNow = currentEscapeSeq()
+            local escapePending = App.State.farm and App.State.farm.damageEscapePending == true
+            if seqNow ~= lastEscapeSeq or escapePending then
+                lastEscapeSeq = seqNow
+                if not waitForRetryWindow() then break end
+            else
+                local destination, part, prompt = resolveTarget()
+                if not destination or not part then
+                    clearDeliveryCountdown()
+                    if not searchStagedAtSafeSpawn then
+                        mode.safeSpawnTeleported = false
+                        mode.safeSpawnBurstUntil = nil
+                        if teleportToSafeSpawn(hrp, ownerKey) then
+                            searchStagedAtSafeSpawn = true
+                            mode.safeSpawnTeleported = true
+                        end
+                    end
+                    requestTargetStreaming()
+                    task.wait(0.35)
+                else
+                    searchStagedAtSafeSpawn = false
+                    local deliveryModel = part:FindFirstAncestorOfClass("Model")
+                    if isPlayerNearby(part.Position, 200, App.State.LocalPlayer, true, deliveryModel) then
+                        mode.safeSpawnTeleported = false
+                        mode.safeSpawnBurstUntil = nil
+                        teleportToSafeSpawn(hrp, ownerKey)
+                        if not waitForRetryWindow() then break end
+                    else
+                        if App.Features and App.Features.Arbiter and App.Features.Arbiter.take then
+                            local okTake, took = pcall(App.Features.Arbiter.take, ownerKey)
+                            if not okTake or took == false then
+                                task.wait(0.2)
+                                continue
+                            end
+                        end
+                        -- Force a fresh one-shot Safe Spawn stage for every delivery cycle.
+                        mode.safeSpawnTeleported = false
+                        mode.safeSpawnBurstUntil = nil
+                        if not teleportToSafeSpawn(hrp, ownerKey) then
+                            task.wait(0.35)
+                            continue
+                        end
+                        mode.deliveryCycleActive = true
+                        local stageStarted = os.clock()
+                        local stageInterrupted = false
+                        while os.clock() - stageStarted < 0.3 and shouldContinue() and stillHeld() do
+                            local stageSeq = currentEscapeSeq()
+                            if stageSeq ~= lastEscapeSeq
+                                or (App.State.farm and App.State.farm.damageEscapePending == true) then
+                                lastEscapeSeq = stageSeq
+                                stageInterrupted = true
+                                break
+                            end
+                            renewOwner()
+                            task.wait(0.05)
+                        end
+                        if stageInterrupted then
+                            if not waitForRetryWindow() then break end
+                        elseif shouldContinue() and stillHeld() and part.Parent and part:IsDescendantOf(workspace) then
+                            -- No Tween TP: deliver directly to the selected Money / Parts station.
+                            clearSafeTeleportYGuard("collectible_delivery_direct_teleport")
+                            local moved = pcall(function()
+                                hrp.CFrame = CFrame.new(destination.Position) * hrp.CFrame.Rotation
+                                hrp.AssemblyLinearVelocity = Vector3.zero
+                                hrp.AssemblyAngularVelocity = Vector3.zero
+                            end)
+                            if not moved then
+                                clearDeliveryCountdown()
+                                task.wait(0.35)
+                                continue
+                            end
+                            task.wait(0.1)
+                            local afterTeleportSeq = currentEscapeSeq()
+                            if afterTeleportSeq ~= lastEscapeSeq
+                                or (App.State.farm and App.State.farm.damageEscapePending == true) then
+                                lastEscapeSeq = afterTeleportSeq
+                                if not waitForRetryWindow() then break end
+                            else
+                                -- Countdown begins only after the direct teleport has completed.
+                                local deadline = os.clock() + waitSeconds
+                                mode.carryUntil = deadline
+                                mode.notificationUntil = deadline
+                                mode.pickupGraceUntil = math.max(tonumber(mode.pickupGraceUntil) or 0, deadline + 90)
+                                mode.deliveryEscapeSeq = lastEscapeSeq
+                                mode.deliveryCycleActive = true
+                                showTurnInCountdown(ownerKey, displayWord, function() return mode.notificationUntil end)
+
+                                local countdownInterrupted = false
+                                while os.clock() < deadline and shouldContinue() and stillHeld() do
+                                    local timerSeq = currentEscapeSeq()
+                                    if timerSeq ~= lastEscapeSeq
+                                        or (App.State.farm and App.State.farm.damageEscapePending == true) then
+                                        lastEscapeSeq = timerSeq
+                                        countdownInterrupted = true
+                                        break
+                                    end
+                                    renewOwner()
+                                    task.wait(0.1)
+                                end
+
+                                if countdownInterrupted then
+                                    if not waitForRetryWindow() then break end
+                                elseif shouldContinue() and stillHeld() then
+                                    -- Re-resolve the live station after waiting in case the configured
+                                    -- payout target changed while the countdown was running.
+                                    local latestDestination, latestPart, latestPrompt = resolveTarget()
+                                    if latestDestination and latestPart then
+                                        destination, part, prompt = latestDestination, latestPart, latestPrompt
+                                    end
+                                    deliveryModel = part and part:FindFirstAncestorOfClass("Model")
+                                    if not part or not part.Parent
+                                        or isPlayerNearby(part.Position, 200, App.State.LocalPlayer, true, deliveryModel) then
+                                        mode.safeSpawnTeleported = false
+                                        mode.safeSpawnBurstUntil = nil
+                                        teleportToSafeSpawn(hrp, ownerKey)
+                                        if not waitForRetryWindow() then break end
+                                    else
+                                        -- Let the interaction's nearby-player safety path perform a real
+                                        -- Safe Spawn teleport instead of hitting the one-shot guard.
+                                        mode.safeSpawnTeleported = false
+                                        mode.safeSpawnBurstUntil = nil
+                                        local used, done, interrupted = interactWithResourceCollection(
+                                            hrp, char, ownerKey, renewOwner, mode,
+                                            destination, part, prompt, allowWhenStopped == true
+                                        )
+                                        local seqAfterInteraction = currentEscapeSeq()
+                                        local escapedDuringInteraction = seqAfterInteraction ~= lastEscapeSeq
+                                            or (App.State.farm and App.State.farm.damageEscapePending == true)
+                                        if escapedDuringInteraction then lastEscapeSeq = seqAfterInteraction end
+                                        if interrupted or escapedDuringInteraction then
+                                            if not waitForRetryWindow() then break end
+                                        else
+                                            task.wait(0.35)
+                                            if not isPhysicallyStillHeld() then
+                                                task.wait(0.45)
+                                                if not isPhysicallyStillHeld() then return markReleased() end
+                                            end
+                                            if used and done then
+                                                task.wait(0.35)
+                                                if not isPhysicallyStillHeld() then return markReleased() end
+                                            end
+                                            if stillHeld() then
+                                                -- A failed/partial payout starts a fresh station cycle rather
+                                                -- than falling back to Tween TP or a Safe Spawn timer.
+                                                clearDeliveryCountdown()
+                                                mode.deliveryCycleActive = false
+                                                task.wait(0.75)
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        else
+                            clearDeliveryCountdown()
+                            task.wait(0.2)
+                        end
+                    end
+                end
+            end
+        end
+
+        if not stillHeld() then return markReleased() end
+        clearDeliveryCountdown()
+        mode.deliveryCycleActive = false
+        return false
+    end
+
     local function shouldContinue()
         return App.State.isScriptActive and isCurrentGen()
             and (allowWhenStopped == true or App.State.settings[ownerKey] == true)
@@ -22134,25 +23365,13 @@ deliverCarriedCollectible = function(ownerKey, mode, hrp, char, preferredDestina
                 attempts = attempts + 1
                 continue
             end
-            -- Oil, crates and oil airdrops fly from Safe Spawn to the selected
-            -- payout station at a fixed 100 studs/s instead of snapping instantly.
-            local shouldTweenDelivery = ownerKey == "autoOil" or ownerKey == "autoCrates" or ownerKey == "autoAirdrop"
             if (hrp.Position - destination.Position).Magnitude > 0.75 then
-                local moved = false
-                if shouldTweenDelivery and Farm and type(Farm.tweenTo) == "function" then
-                    local function keepDeliveryTweening()
-                        return shouldContinue() and hrp.Parent ~= nil and char.Parent ~= nil
-                            and isModeCarryingCollectible(char, mode)
-                    end
-                    moved = Farm.tweenTo(hrp, destination.Position, 100, keepDeliveryTweening) == true
-                else
-                    clearSafeTeleportYGuard("collectible_delivery_teleport")
-                    moved = pcall(function()
-                        hrp.CFrame = CFrame.new(destination.Position) * hrp.CFrame.Rotation
-                        hrp.AssemblyLinearVelocity = Vector3.zero
-                        hrp.AssemblyAngularVelocity = Vector3.zero
-                    end)
-                end
+                clearSafeTeleportYGuard("collectible_delivery_teleport")
+                local moved = pcall(function()
+                    hrp.CFrame = CFrame.new(destination.Position) * hrp.CFrame.Rotation
+                    hrp.AssemblyLinearVelocity = Vector3.zero
+                    hrp.AssemblyAngularVelocity = Vector3.zero
+                end)
                 if not moved then
                     task.wait(0.2)
                     attempts = attempts + 1
@@ -24061,85 +25280,6 @@ end
 local function runCollectibleMode(cfg)
     local key = cfg.key
     local m = getModeState(key)
-    local function clearCollectibleDeliveryCacheForStage()
-        m.deliveryCFrame = nil
-        m.deliveryTeamName = nil
-        m.deliveryPart = nil
-        m.deliveryPrompt = nil
-        m.oilDropCFrame = nil
-        m.oilDropTeamName = nil
-        m.oilDropUsesResourceCollection = false
-        m.oilDropPart = nil
-        m.oilDropPrompt = nil
-        m.noDeliveryPoint = false
-    end
-
-    local function markCollectibleSafeStage()
-        m.safeWaitActive = true
-        m.hasMoved = true
-        local farmState = App.State.farm
-        if farmState then farmState.atTarget = false end
-        releaseAutoFarmMovementLockSafe()
-    end
-
-    local function moveCarriedCollectibleToSafeZone(hrp, char, forceScan)
-        if m.safeZoneTeleported then return true end
-        if not hrp or not hrp.Parent or not char or not char.Parent then return false end
-        if not waitForOnFootBeforeAutoTeleport(key, nil, "the safe zone", function()
-            return OIL_SAFE_WAIT_CFRAME ~= nil
-        end) then
-            return false
-        end
-        if not hrp.Parent then return false end
-
-        captureOriginOnce(key, hrp)
-        local useSafeSpawnWait = key == "autoOil" or key == "autoCrates" or key == "autoAirdrop"
-        local safeCF
-        if useSafeSpawnWait then
-            safeCF = getSafeSpawnCFrame()
-            if not safeCF or not teleportToSafeSpawn(hrp, key) then return false end
-        else
-            -- Other collectible modes retain their existing shared safe-zone staging.
-            local safePosition = OIL_SAFE_WAIT_CFRAME.Position
-            safeCF = CFrame.new(safePosition) * hrp.CFrame.Rotation
-            if (hrp.Position - safePosition).Magnitude > 0.75 then
-                local okTeleport = pcall(function() hrp.CFrame = safeCF end)
-                if not okTeleport then return false end
-            end
-            hrp.AssemblyLinearVelocity = Vector3.zero
-            hrp.AssemblyAngularVelocity = Vector3.zero
-            registerSafeTeleportYGuard(hrp, safeCF, tostring(key) .. " safe zone")
-        end
-        clearCollectibleDeliveryCacheForStage()
-        m.safeZoneTeleported = not useSafeSpawnWait
-        m.safeSpawnTeleported = useSafeSpawnWait
-        markCollectibleSafeStage()
-        return true
-    end
-
-    -- When the payout station has not streamed yet, wait at Safe Spawn rather
-    -- than the ordinary safe-zone point. Delivery discovery continues in parallel.
-    local function moveCarriedCollectibleToSafeSpawn(hrp, char)
-        if m.safeSpawnTeleported then return true end
-        if not hrp or not hrp.Parent or not char or not char.Parent then return false end
-        captureOriginOnce(key, hrp)
-        if not teleportToSafeSpawn(hrp, key) then return false end
-        clearCollectibleDeliveryCacheForStage()
-        m.safeZoneTeleported = false
-        m.safeSpawnTeleported = true
-        markCollectibleSafeStage()
-        requestCollectorStreamAsync(nil)
-        return true
-    end
-
-    local function moveCarriedCollectibleToDeliveryStage(hrp, char)
-        local destination, part = resolveCollectibleDeliveryTarget(m, false, key)
-        if destination and part and part.Parent and part:IsDescendantOf(workspace) then
-            return moveCarriedCollectibleToSafeZone(hrp, char, false)
-        end
-        return moveCarriedCollectibleToSafeSpawn(hrp, char)
-    end
-
     local function isPhysicallyHoldingCurrentItem(char)
         if isCarryingCollectible(char) then return true end
         local target = m.carriedTarget
@@ -24174,8 +25314,12 @@ local function runCollectibleMode(cfg)
         end
         if hrp and hrp.Parent then
             if m.collectFor ~= "parts" and m.collectFor ~= "money" then m.collectFor = getConfiguredCollectibleDestination(key) end
-            moveCarriedCollectibleToDeliveryStage(hrp, char)
-            m.safeZoneNextScanAt = os.clock() + 1.0
+            -- Do not stage a resumed item early; the delivery helper performs the
+            -- brief Safe Spawn teleport immediately before going to the payout pad.
+            m.safeZoneTeleported = false
+            m.safeSpawnTeleported = false
+            m.safeSpawnBurstUntil = nil
+            m.safeZoneNextScanAt = 0
             requestCollectorStreamAsync(nil)
             if key == "autoCrates" then
                 findOilDepotDeliveryPrompt("money", false)
@@ -24188,8 +25332,8 @@ local function runCollectibleMode(cfg)
         return true, true
     end
 
-    -- Carried collectibles are never dropped; if the delivery station is missing,
-    -- Safe Spawn is used only as a temporary staging point while discovery retries.
+    -- Crates stay attached during delivery. Oil barrels use the dedicated
+    -- Safe Spawn wait / X-drop / E-repick transaction in deliverCarriedCollectible.
 
     while isCurrentGen() do
         updateFarmWorkerHeartbeat(key, m.dropStarted and "carry-delivery" or "target-search",
@@ -24280,60 +25424,42 @@ local function runCollectibleMode(cfg)
                             end
                             if not m.dropStarted then
                                 captureOriginOnce(key, hrp)
-                                local safeWaitUntil = tonumber(m.carryUntil) or 0
-                                if safeWaitUntil <= os.clock() then
-                                    safeWaitUntil = os.clock() + (tonumber(cfg.safeWaitSeconds) or COLLECTIBLE_SAFE_WAIT_SECONDS)
-                                end
-                                m.carryUntil = safeWaitUntil
+                                m.carryUntil = 0
                                 m.collectFor = getConfiguredCollectibleDestination(key)
                                 m.dropAtResourceCollection = true
-                                m.notificationUntil = safeWaitUntil
+                                m.notificationUntil = 0
+                                m.deliveryEscapeSeq = tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0
+                                m.deliveryRetryUntil = nil
+                                m.deliveryCycleActive = false
                                 m.dropStarted = true
                                 m.safeZoneTeleported = false
+                                m.safeSpawnTeleported = false
+                                m.safeSpawnBurstUntil = nil
                                 m.safeZoneNextScanAt = 0
                                 m.nextDeliveryDiscoveryAt = 0
-                                showTurnInCountdown(key, cfg.labelWord, function() return m.notificationUntil end)
                             end
                             if m.dropStarted then
-                                if not m.safeZoneTeleported and not m.safeSpawnTeleported then
-                                    local stagedSafely = moveCarriedCollectibleToDeliveryStage(hrp, char)
-                                    if not stagedSafely then
-                                        App.Diagnostics.record("warn", key, "carried item is confirmed but safe staging teleport failed; retrying", nil,
-                                            tostring(key) .. "-safe-stage-teleport-retry", 3)
+                                if m.resumeCarryCheckRequired then
+                                    local stillHeld = validateResumedCarry(char, hrp)
+                                    if not stillHeld then
+                                        task.wait(0.1)
+                                        continue
                                     end
-                                    m.safeZoneNextScanAt = os.clock() + 0.35
                                 end
-                                while os.clock() < (tonumber(m.carryUntil) or 0) and App.State.settings[key]
-                                    and App.State.isScriptActive and isCurrentGen()
-                                    and isModeCarryingCollectible(char, m) do
-                                    if m.resumeCarryCheckRequired then
-                                        local stillHeld = validateResumedCarry(char, hrp)
-                                        if not stillHeld then break end
+                                App.Features.Arbiter.renew(key)
+                                if os.clock() >= (tonumber(m.nextDeliveryDiscoveryAt) or 0) then
+                                    if key == "autoCrates" then
+                                        findOilDepotDeliveryPrompt("money", false)
+                                    else
+                                        findNamedCollectibleDropoff("money", false)
+                                        findNamedCollectibleDropoff("parts", false)
                                     end
-                                    App.Features.Arbiter.renew(key)
-                                    if not m.safeZoneTeleported and not m.safeSpawnTeleported
-                                        and os.clock() >= (tonumber(m.safeZoneNextScanAt) or 0) then
-                                        moveCarriedCollectibleToDeliveryStage(hrp, char)
-                                        m.safeZoneNextScanAt = os.clock() + 1.0
-                                    end
-                                    if os.clock() >= (tonumber(m.nextDeliveryDiscoveryAt) or 0) then
-                                        if key == "autoCrates" then
-                                            findOilDepotDeliveryPrompt("money", false)
-                                        else
-                                            findNamedCollectibleDropoff("money", false)
-                                            findNamedCollectibleDropoff("parts", false)
-                                        end
-                                        m.nextDeliveryDiscoveryAt = os.clock() + 2.0
-                                    end
-                                    -- Do not zero velocity each frame here. The timer belongs
-                                    -- to the carried item, not to a frozen player; users and
-                                    -- flight features remain free to move during the wait.
-                                    task.wait(0.1)
+                                    requestCollectorStreamAsync(nil)
+                                    m.nextDeliveryDiscoveryAt = os.clock() + 2.0
                                 end
-                                if not App.State.settings[key] or not App.State.isScriptActive or not isCurrentGen() then
-                                    -- Keep the worker alive so a quick re-enable can resume the saved pickup timer.
-                                    continue
-                                end
+                            if not App.State.settings[key] or not App.State.isScriptActive or not isCurrentGen() then
+                                continue
+                            end
                                 if not isModeCarryingCollectible(char, m) then
                                     m.dropStarted = false
                                     m.safeWaitActive = false
@@ -24346,8 +25472,8 @@ local function runCollectibleMode(cfg)
                                     if farmState then farmState.atTarget = false end
                                     releaseAutoFarmMovementLockSafe()
                                     local currentTeamName = App.State.getMyBaseTeamName and App.State.getMyBaseTeamName()
-                                    -- Resolve the selected payout target after the safe-zone timer. Auto Oil uses the exact
-                                    -- CashCollectibleDepot / UpgradeCollectibleDepot prompts on the cached own base.
+                                    -- Resolve the selected payout target for the oil drop/re-pick flow.
+                                    -- Auto Oil uses the exact CashCollectibleDepot / UpgradeCollectibleDepot prompts.
                                     local deliveryCF, deliveryPart, deliveryPrompt = resolveCollectibleDeliveryTarget(m, false, key)
                                     if deliveryCF and deliveryPart then
                                         m.noDeliveryPoint = false
@@ -24450,6 +25576,9 @@ local function runCollectibleMode(cfg)
                                             m.carriedTarget = nil
                                             m.collectFor = nil
                                             m.notificationUntil = 0
+                                            m.deliveryRetryUntil = nil
+                                            m.deliveryEscapeSeq = nil
+                                            m.deliveryCycleActive = false
                                             m.noDeliveryPoint = false
                                             if App.State.activeCollectibleOwner == key then App.State.activeCollectibleOwner = nil end
                                             App.Features.Arbiter.release(key, "collectible_sale_confirmed")
@@ -24519,7 +25648,20 @@ local function runCollectibleMode(cfg)
                     if cacheFresh then
                         targetObj, targetOutside = scanCache.object, scanCache.outside
                     else
-                        targetObj, targetOutside = cfg.findTarget(hrp, getTurnInCFrame(), m)
+                        local turnInCFForScan = nil
+                        if key == "autoCrates" or key == "autoOil" then
+                            -- Do not block the very first pickup teleport on the expensive
+                            -- full-tree collector/marker scan. A previously resolved station
+                            -- remains a cheap optional hint for later target prioritization.
+                            if typeof(m.deliveryCFrame) == "CFrame" then
+                                turnInCFForScan = m.deliveryCFrame
+                            elseif typeof(m.oilDropCFrame) == "CFrame" then
+                                turnInCFForScan = m.oilDropCFrame
+                            end
+                        else
+                            turnInCFForScan = getTurnInCFrame()
+                        end
+                        targetObj, targetOutside = cfg.findTarget(hrp, turnInCFForScan, m)
                         m.targetScanCache = { at = nowScan, object = targetObj, outside = targetOutside }
                     end
                     if targetObj then
@@ -24605,10 +25747,12 @@ local function runCollectibleMode(cfg)
                                             m.ignored[targetObj] = os.clock()
                                             m.fails[targetObj] = 0
                                         end
-                                        m.carryUntil = cfg.dropAtSpawn
-                                            and (os.clock() + (tonumber(cfg.safeWaitSeconds) or COLLECTIBLE_SAFE_WAIT_SECONDS))
+                                        m.carryUntil = cfg.dropAtSpawn and 0
                                             or (m.pickedFromOutside and (os.clock() + 20) or 0)
                                         m.notificationUntil = m.carryUntil
+                                        m.deliveryEscapeSeq = tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0
+                                        m.deliveryRetryUntil = nil
+                                        m.deliveryCycleActive = false
                                         m.turnInWaitStarted = false
                                         -- The pickup signal can arrive before its weld is replicated.
                                         -- Keep a confirmed crate in the delivery state until turn-in finishes.
@@ -24625,31 +25769,25 @@ local function runCollectibleMode(cfg)
                                         App.Features.Arbiter.take(key)
                                         if App.State.settings[key] and isCurrentGen() then
                                             if cfg.dropAtSpawn then
-                                                local safeWaitUntil = tonumber(m.carryUntil) or 0
-                                                if safeWaitUntil <= os.clock() then
-                                                    safeWaitUntil = os.clock() + (tonumber(cfg.safeWaitSeconds) or COLLECTIBLE_SAFE_WAIT_SECONDS)
-                                                end
-                                                m.carryUntil = safeWaitUntil
-                                                m.notificationUntil = safeWaitUntil
-                                                m.pickupGraceUntil = math.max(tonumber(m.pickupGraceUntil) or 0, m.carryUntil + 90)
+                                                -- Do not start the carry timer at pickup or while staged.
+                                                -- The delivery helper starts it only after reaching the payout station.
+                                                m.carryUntil = 0
+                                                m.notificationUntil = 0
+                                                m.pickupGraceUntil = math.max(tonumber(m.pickupGraceUntil) or 0,
+                                                    os.clock() + (tonumber(cfg.safeWaitSeconds) or COLLECTIBLE_SAFE_WAIT_SECONDS) + 90)
+                                                m.deliveryEscapeSeq = tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0
+                                                m.deliveryRetryUntil = nil
+                                                m.deliveryCycleActive = false
                                                 m.collectFor = getConfiguredCollectibleDestination(key)
                                                 m.dropAtResourceCollection = true
                                                 m.dropStarted = true
                                                 m.safeZoneTeleported = false
                                                 m.safeSpawnTeleported = false
+                                                m.safeSpawnBurstUntil = nil
                                                 m.safeZoneNextScanAt = 0
                                                 m.nextDeliveryDiscoveryAt = 0
                                                 m.safeWaitActive = true
                                                 m.hasMoved = true
-                                                local enteredSafeZone = moveCarriedCollectibleToSafeZone(hrp, char, true)
-                                                if not enteredSafeZone then
-                                                    App.Diagnostics.record("warn", key, "pickup confirmed but safe-zone teleport did not complete; worker will retry", {
-                                                        position = hrp and tostring(hrp.Position) or nil,
-                                                    }, tostring(key) .. "-safe-zone-teleport-retry", 3)
-                                                end
-                                                m.safeZoneNextScanAt = os.clock() + 0.35
-                                                -- Stream and discover both possible stations while the configured carry timer runs.
-                                                showTurnInCountdown(key, cfg.labelWord, function() return m.notificationUntil end)
                                                 requestCollectorStreamAsync(nil)
                                                 if key == "autoCrates" then
                                                     findOilDepotDeliveryPrompt("money", false)
@@ -24852,7 +25990,7 @@ local function ensureCrateCandidateCache(folder)
         local node = stack[#stack]
         stack[#stack] = nil
         visited += 1
-        if visited % 128 == 0 then
+        if visited % 2048 == 0 then
             if not App.State.isScriptActive or not isCurrentGen() or not folder.Parent then
                 scanComplete = false
                 break
@@ -25083,7 +26221,7 @@ Farm.workerFns.autoOil = function()
             if oilFolder then
                 for _, item in ipairs(oilFolder:GetChildren()) do
                     processedOilCandidates += 1
-                    if processedOilCandidates % 32 == 0 then
+                    if processedOilCandidates % 256 == 0 then
                         task.wait()
                         if not App.State.settings.autoOil or not App.State.isScriptActive or not isCurrentGen()
                             or not oilFolder.Parent then return nil, false end
@@ -25091,6 +26229,8 @@ Farm.workerFns.autoOil = function()
                             and App.Features.createNearbyCheckContext(App.State.LocalPlayer) or nearbyContext
                     end
                     if item:IsA("Model") and not item:GetAttribute("Disabled")
+                        and not airdropOilTargetRefs[item]
+                        and not isOilAirdropCollectible(item, col)
                         and not (modeState and modeState.droppedTargets and modeState.droppedTargets[item]) then
                         local owner = item:GetAttribute("Owner")
                         local team = item:GetAttribute("Team")
@@ -25214,7 +26354,6 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
     end
 
     -- auto airdrop
-    local AIRDROP_OIL_SAFE_WAIT_SECONDS = 40
     Farm.workerFns.autoAirdrop = function()
         local m = getModeState("autoAirdrop")
         local function isAirdropTypeAllowed(objName)
@@ -25299,12 +26438,59 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                     if not m.wasActive then m.wasActive = true end
 
                     local carrying = isCarryingCollectible(char)
+                    local pendingOilDelivery = m.oilAirdropDeliveryPending == true and m.dropStarted == true
+                    -- An Oil Airdrop barrel is temporarily not welded to the character
+                    -- between X-drop and E-pickup. Keep its transaction alive instead
+                    -- of treating that short detach as a finished pickup.
+                    if pendingOilDelivery then carrying = true end
                     if not carrying and App.State.activeCollectibleOwner == "autoAirdrop" then
                         App.State.activeCollectibleOwner = nil
                         App.Features.Arbiter.release("autoAirdrop", "no_longer_carrying")
                     end
 
                     if carrying then
+                        if pendingOilDelivery then
+                            if not App.Features.Arbiter.take("autoAirdrop") then
+                                App.Features.Arbiter.done("autoAirdrop")
+                                task.wait(0.1)
+                                continue
+                            end
+                            local delivered = deliverCarriedCollectible(
+                                "autoAirdrop", m, hrp, char,
+                                m.deliveryCFrame, m.deliveryPart, m.deliveryPrompt, false
+                            )
+                            if delivered then
+                                m.dropStarted = false
+                                m.safeWaitActive = false
+                                m.pickupConfirmed = false
+                                m.pickupGraceUntil = 0
+                                m.pickupSawWeld = false
+                                m.carriedTarget = nil
+                                m.notificationUntil = 0
+                                m.deliveryRetryUntil = nil
+                                m.deliveryEscapeSeq = nil
+                                m.deliveryCycleActive = false
+                                stepBackAfterAirdrop(hrp)
+                                m.dropAtResourceCollection = false
+                                m.dropAttempted = false
+                                m.dropAwaitingRepick = false
+                                m.oilAirdropDeliveryPending = false
+                                m.deliveryCFrame = nil
+                                m.deliveryTeamName = nil
+                                m.deliveryPart = nil
+                                m.deliveryPrompt = nil
+                                m.oilDropCFrame = nil
+                                m.oilDropTeamName = nil
+                                m.oilDropPart = nil
+                                m.oilDropPrompt = nil
+                                if App.State.activeCollectibleOwner == "autoAirdrop" then
+                                    App.State.activeCollectibleOwner = nil
+                                end
+                            else
+                                App.Features.Arbiter.renew("autoAirdrop")
+                                task.wait(0.1)
+                            end
+                        else
                         local part, turnPrompt, isResourceCollection = findCollectorPromptPart(true)
                         local resolvedTurnIn = (part and part.Parent and (isResourceCollection or turnPrompt))
                             and getTurnInCFrame() or nil
@@ -25382,7 +26568,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                                 return false
                                             end,
                                             function() App.Features.Arbiter.renew("autoAirdrop") end,
-                                            nil,
+                                            false,
                                             true,
                                             10
                                         )
@@ -25403,6 +26589,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                 App.Features.Arbiter.release("autoAirdrop", "tween_aborted")
                             end
                         end
+                        end -- pending Oil Airdrop vs regular collectible delivery
                     else
                         local targetObj = nil
                         local mainPartForTarget = nil
@@ -25509,6 +26696,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                             captureOriginOnce("autoAirdrop", hrp)
                             m.hasMoved = true
                             if isOilAirdrop then
+                                airdropOilTargetRefs[targetObj] = true
                                 local oilPickupThreatDetected = false
                                 local function abortOilPickupForNearbyPlayer()
                                     oilPickupThreatDetected = true
@@ -25590,28 +26778,21 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                             m.oilDropPrompt = turnPrompt
                                         end
 
-                                        -- Stage at Safe Spawn during the timer, then use the same
-                                        -- selected Oil drop-off (Money / Parts) as Auto Oil.
-                                        teleportToSafeSpawn(hrp, "autoAirdrop")
+                                        -- The shared oil delivery helper briefly stages at Safe Spawn,
+                                        -- then waits, drops with X, re-picks with E and sells at the depot.
                                         requestCollectorStreamAsync(turnPart and turnPart.Position or nil)
-                                        m.carryUntil = os.clock() + AIRDROP_OIL_SAFE_WAIT_SECONDS
-                                        m.notificationUntil = m.carryUntil
-                                        m.pickupGraceUntil = math.max(tonumber(m.pickupGraceUntil) or 0, m.carryUntil + 90)
-                                        showTurnInCountdown("autoAirdrop", "oil", function() return m.notificationUntil end)
-
-                                        while App.State.settings.autoAirdrop and App.State.isScriptActive and isCurrentGen()
-                                            and os.clock() < (tonumber(m.carryUntil) or 0)
-                                            and isModeCarryingCollectible(char, m) do
-                                            App.Features.Arbiter.renew("autoAirdrop")
-                                            hrp.AssemblyLinearVelocity = Vector3.zero
-                                            hrp.AssemblyAngularVelocity = Vector3.zero
-                                            task.wait(0.1)
-                                        end
+                                        m.carryUntil = 0
+                                        m.notificationUntil = 0
+                                        m.deliveryEscapeSeq = tonumber(App.State.farm and App.State.farm.damageEscapeSeq) or 0
+                                        m.deliveryRetryUntil = nil
+                                        m.deliveryCycleActive = false
+                                        m.pickupGraceUntil = math.max(tonumber(m.pickupGraceUntil) or 0,
+                                            os.clock() + AIRDROP_OIL_SAFE_WAIT_SECONDS + 90)
 
                                         if App.State.settings.autoAirdrop and App.State.isScriptActive and isCurrentGen()
                                             and isModeCarryingCollectible(char, m) then
                                             -- The own-base depot can finish streaming after pickup. Re-resolve
-                                            -- the selected Oil destination at timer completion before delivery.
+                                            -- the selected Oil destination before beginning the delivery cycle.
                                             if not (m.deliveryCFrame and m.deliveryPart and m.deliveryPart.Parent
                                                 and m.deliveryPart:IsDescendantOf(workspace)) then
                                                 m.collectFor = getConfiguredCollectibleDestination("autoAirdrop")
@@ -25636,6 +26817,9 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                                 m.pickupSawWeld = false
                                                 m.carriedTarget = nil
                                                 m.notificationUntil = 0
+                                                m.deliveryRetryUntil = nil
+                                                m.deliveryEscapeSeq = nil
+                                                m.deliveryCycleActive = false
                                                 stepBackAfterAirdrop(hrp)
                                                 m.dropAtResourceCollection = false
                                                 m.oilAirdropDeliveryPending = false
@@ -26289,7 +27473,9 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
             m.munitionsCurrentSourcePromptPath = nil
             m.munitionsSafeZone = false
             m.munitionsSafeSpawn = false
+            m.munitionsBackpackMissingSince = nil
             m.safeSpawnTeleported = false
+            m.safeSpawnBurstUntil = nil
 
             local player = App.State.LocalPlayer
             local character = hrp.Parent
@@ -26497,7 +27683,21 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
         end
 
         local function moveMunitionsToSafeSpawn(hrp)
-            if not teleportToSafeSpawn(hrp, "autoMunitions") then return false end
+            if not hrp or not hrp.Parent then return false end
+            local safeSpawn = getSafeSpawnCFrame()
+            if not safeSpawn then return false end
+            -- Several delivery retries can happen while waiting for the own-base
+            -- prompt. Do not teleport again while already staged at Safe Spawn.
+            -- If the character has left it (for example, after approaching a prompt),
+            -- start a fresh one-shot staging teleport.
+            local alreadyAtSafeSpawn = (hrp.Position - safeSpawn.Position).Magnitude <= 10
+            if alreadyAtSafeSpawn then
+                m.safeSpawnTeleported = true
+            else
+                m.safeSpawnTeleported = false
+                m.safeSpawnBurstUntil = nil
+                if not teleportToSafeSpawn(hrp, "autoMunitions") then return false end
+            end
             m.munitionsSafeZone = false
             m.munitionsSafeSpawn = true
             m.hasMoved = false
@@ -26593,11 +27793,149 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
             return true
         end
 
-        local function hasMunitionsBackpackInCollectibles()
+        local function hasMunitionsBackpackOnPlayer(char, hrp)
+            local player = App.State.LocalPlayer
+            if not player or not char or not char.Parent then return false end
+            hrp = hrp or char:FindFirstChild("HumanoidRootPart")
+
+            -- Some game versions parent the carried model directly to the character.
+            local characterBackpack = char:FindFirstChild("MunitionBackpack", true)
+            if characterBackpack then return true end
+
             local gameSystems = workspace:FindFirstChild("Game Systems")
             local collectiblesWorkspace = gameSystems and gameSystems:FindFirstChild("Collectibles Workspace")
-            return collectiblesWorkspace ~= nil
-                and collectiblesWorkspace:FindFirstChild("MunitionBackpack") ~= nil
+            if not collectiblesWorkspace then return false end
+
+            local function matchesLocalPlayer(value)
+                if typeof(value) == "Instance" then
+                    if value == player or value == char then return true end
+                    local okDescendant, isDescendant = pcall(function() return value:IsDescendantOf(char) end)
+                    return okDescendant and isDescendant == true
+                end
+                local userId = tonumber(player.UserId)
+                if type(value) == "number" then return userId ~= nil and value == userId end
+                if type(value) == "string" then
+                    local normalized = string.lower(value)
+                    return normalized == string.lower(tostring(player.Name))
+                        or normalized == string.lower(tostring(player.DisplayName))
+                        or (userId ~= nil and normalized == tostring(userId))
+                end
+                return false
+            end
+
+            local ownerKeys = {
+                "OwnerUserId", "OwnerId", "PlayerUserId", "PlayerId", "UserId", "HolderUserId", "HolderId",
+                "OwnerName", "PlayerName", "HolderName", "Owner", "Player", "Holder", "CarriedBy", "Carrier",
+            }
+            local objectValueNames = {
+                owner = true, player = true, holder = true, carriedby = true, carrier = true,
+            }
+
+            local function hasLocalOwnershipMetadata(backpack)
+                local nodes = { backpack }
+                local ancestor = backpack.Parent
+                while ancestor and ancestor ~= collectiblesWorkspace do
+                    nodes[#nodes + 1] = ancestor
+                    ancestor = ancestor.Parent
+                end
+                for _, node in ipairs(backpack:GetDescendants()) do
+                    nodes[#nodes + 1] = node
+                end
+                for _, node in ipairs(nodes) do
+                    for _, key in ipairs(ownerKeys) do
+                        local okAttribute, attributeValue = pcall(function() return node:GetAttribute(key) end)
+                        if okAttribute and attributeValue ~= nil and matchesLocalPlayer(attributeValue) then
+                            return true
+                        end
+                    end
+                    if node:IsA("ObjectValue") and objectValueNames[string.lower(node.Name)] then
+                        local okValue, objectValue = pcall(function() return node.Value end)
+                        if okValue and objectValue ~= nil and matchesLocalPlayer(objectValue) then
+                            return true
+                        end
+                    elseif (node:IsA("StringValue") or node:IsA("IntValue") or node:IsA("NumberValue"))
+                        and objectValueNames[string.lower(node.Name)] then
+                        local okValue, value = pcall(function() return node.Value end)
+                        if okValue and value ~= nil and matchesLocalPlayer(value) then
+                            return true
+                        end
+                    end
+                end
+                return false
+            end
+
+            local function isNearCharacter(backpack)
+                if not hrp or not hrp.Parent then return false end
+                local function isNear(part)
+                    if not part or not part:IsA("BasePart") then return false end
+                    return (part.Position - hrp.Position).Magnitude <= 15
+                end
+                if backpack:IsA("BasePart") and isNear(backpack) then return true end
+                for _, node in ipairs(backpack:GetDescendants()) do
+                    if node:IsA("BasePart") and isNear(node) then return true end
+                end
+                if backpack:IsA("Model") then
+                    local okPivot, pivot = pcall(function() return backpack:GetPivot() end)
+                    if okPivot and (pivot.Position - hrp.Position).Magnitude <= 15 then return true end
+                end
+                return false
+            end
+
+            local function isConnectedToCharacter(backpack)
+                local function belongsToBackpack(part)
+                    if not part then return false end
+                    if part == backpack then return true end
+                    local ok, result = pcall(function() return part:IsDescendantOf(backpack) end)
+                    return ok and result == true
+                end
+                local function belongsToCharacter(part)
+                    if not part then return false end
+                    local ok, result = pcall(function() return part:IsDescendantOf(char) end)
+                    return ok and result == true
+                end
+                local checked = {}
+                local function inspect(root)
+                    for _, node in ipairs(root:GetDescendants()) do
+                        if not checked[node] then
+                            checked[node] = true
+                            if node:IsA("Weld") or node:IsA("WeldConstraint") or node:IsA("Motor6D") then
+                                local okParts, part0, part1 = pcall(function() return node.Part0, node.Part1 end)
+                                if okParts and ((belongsToCharacter(part0) and belongsToBackpack(part1))
+                                    or (belongsToCharacter(part1) and belongsToBackpack(part0))) then
+                                    return true
+                                end
+                            end
+                            local okAttachments, attachment0, attachment1 = pcall(function()
+                                return node.Attachment0, node.Attachment1
+                            end)
+                            if okAttachments and attachment0 and attachment1 then
+                                local a0Char = belongsToCharacter(attachment0.Parent)
+                                local a1Char = belongsToCharacter(attachment1.Parent)
+                                local a0Backpack = belongsToBackpack(attachment0.Parent)
+                                local a1Backpack = belongsToBackpack(attachment1.Parent)
+                                if (a0Char and a1Backpack) or (a1Char and a0Backpack) then
+                                    return true
+                                end
+                            end
+                        end
+                    end
+                    return false
+                end
+                return inspect(backpack) or inspect(char)
+            end
+
+            -- The folder is shared by all players. Its mere existence does not mean
+            -- this client is carrying it: require local ownership or a physical link
+            -- from the backpack model to this character.
+            for _, node in ipairs(collectiblesWorkspace:GetDescendants()) do
+                if node.Name == "MunitionBackpack" then
+                    if isConnectedToCharacter(node)
+                        or (hasLocalOwnershipMetadata(node) and isNearCharacter(node)) then
+                        return true
+                    end
+                end
+            end
+            return false
         end
 
         local function isHoldingMunitions(char)
@@ -26676,11 +28014,16 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                     break
                 end
                 if not prompt.Parent or prompt.Enabled == false then
+                    -- A prompt disappearing before its full HoldDuration is not a
+                    -- completed steal. It can be a cancelled/partial interaction.
                     promptCompleted = true
+                    if (os.clock() - holdStarted) < (holdDuration - 0.03) then
+                        interrupted = true
+                    end
                     break
                 end
                 App.Features.Arbiter.renew("autoMunitions")
-                task.wait(0.08)
+                task.wait(0.03)
             end
 
             local elapsed = os.clock() - holdStarted
@@ -26707,11 +28050,11 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                 task.wait(0.08)
             end
             if triggerConnection then pcall(function() triggerConnection:Disconnect() end) end
-            -- Preserve 3.33's working hold completion rule: reaching the required
-            -- hold duration is an interaction completion signal even if the game
-            -- leaves the prompt enabled and does not replicate a named weld.
-            -- The diagnostic still records whether a stronger confirmation arrived.
-            local completed = not interrupted and (promptCompleted or elapsed >= holdDuration)
+            -- The pickup is accepted only after E has remained held for the full
+            -- configured HoldDuration. A prompt disappearing early, a weld appearing
+            -- early, or a Triggered signal alone must not start the delivery phase.
+            local fullHoldReached = elapsed >= (holdDuration - 0.03)
+            local completed = not interrupted and fullHoldReached
                 and App.State.settings.autoMunitions and App.State.isScriptActive and isCurrentGen()
             farmLog("munitions steal hold finished (completed=%s, confirmed=%s, triggered=%s, elapsed=%.2f, required=%.2f, promptEnabled=%s)",
                 tostring(completed), tostring(confirmed), tostring(serverTriggered), elapsed, holdDuration, tostring(prompt.Parent and prompt.Enabled or false))
@@ -26745,24 +28088,42 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                 -- The collectible backpack is the authoritative world-side signal that
                 -- this player still carries the stolen munitions. If it disappears, clear
                 -- the stale delivery transaction instead of looping forever at drop-off.
-                local munitionsBackpackPresent = characterReady and hasMunitionsBackpackInCollectibles() or false
-                if characterReady and not munitionsBackpackPresent
-                    and (m.hasMunitions == true or App.State.activeCollectibleOwner == "autoMunitions") then
-                    m.hasMunitions = false
-                    m.munitionsSafeZone = false
-                    m.munitionsSafeSpawn = false
-                    m.munitionsCurrentSourceBaseName = nil
-                    m.munitionsCurrentSourcePromptPath = nil
-                    if App.State.activeCollectibleOwner == "autoMunitions" then
-                        App.State.activeCollectibleOwner = nil
+                local expectedMunitionsCarry = m.hasMunitions == true
+                    or m.munitionsSafeZone == true or m.munitionsSafeSpawn == true
+                local munitionsBackpackPresent = characterReady and expectedMunitionsCarry
+                    and hasMunitionsBackpackOnPlayer(char, hrp) or false
+                if not expectedMunitionsCarry then
+                    m.munitionsBackpackMissingSince = nil
+                elseif munitionsBackpackPresent then
+                    m.munitionsBackpackMissingSince = nil
+                elseif characterReady then
+                    -- Give the replicated backpack a short window to appear after
+                    -- completing the steal prompt before discarding the carry state.
+                    m.munitionsBackpackMissingSince = m.munitionsBackpackMissingSince or os.clock()
+                    if os.clock() - m.munitionsBackpackMissingSince >= 1.5 then
+                        m.hasMunitions = false
+                        m.munitionsSafeZone = false
+                        m.munitionsSafeSpawn = false
+                        m.munitionsCurrentSourceBaseName = nil
+                        m.munitionsCurrentSourcePromptPath = nil
+                        m.munitionsBackpackMissingSince = nil
+                        m.safeSpawnTeleported = false
+                        m.safeSpawnBurstUntil = nil
+                        m.hasMoved = false
+                        if App.State.activeCollectibleOwner == "autoMunitions" then
+                            App.State.activeCollectibleOwner = nil
+                        end
+                        App.Features.Arbiter.release("autoMunitions", "munitions-backpack-missing-reset-progress")
+                        App.Features.Arbiter.done("autoMunitions")
+                        releaseAutoFarmMovementLockSafe()
+                        App.Diagnostics.record("info", "munitions", "local MunitionBackpack missing; carried progress reset", {
+                            graceSeconds = 1.5,
+                        }, "munitions-backpack-missing", 2)
                     end
-                    App.Features.Arbiter.release("autoMunitions", "munitions-backpack-missing-reset-progress")
-                    App.Features.Arbiter.done("autoMunitions")
-                    App.Diagnostics.record("info", "munitions", "MunitionBackpack missing; carried progress reset", nil,
-                        "munitions-backpack-missing", 2)
                 end
-                local physicallyHoldingMunitions = characterReady and munitionsBackpackPresent
-                    and isHoldingMunitions(char) or false
+                -- A backpack accepted here has already been tied to this character
+                -- (or explicitly tagged with the local player's ownership metadata).
+                local physicallyHoldingMunitions = munitionsBackpackPresent
                 local pendingMunitionsDelivery = m.hasMunitions == true or physicallyHoldingMunitions
                 if characterReady and pendingMunitionsDelivery and App.State.autofarmOwner == nil then
                     -- A carried item takes priority over starting a new pickup. Without this,
@@ -26873,6 +28234,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                             m.hasMunitions = false
                                             m.munitionsSafeZone = false
                                             m.munitionsSafeSpawn = false
+                                            m.munitionsBackpackMissingSince = nil
                                             nextDestinationAttemptAt = 0
                                             if App.State.activeCollectibleOwner == "autoMunitions" then
                                                 App.State.activeCollectibleOwner = nil
@@ -26957,7 +28319,10 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                         if sourcePart and sourcePart.Parent
                             and teleportToPrompt(stealPrompt, "Steal Munitions", hrp, hum, false, true) then
                             local completed, interrupted = holdStealMunitionsPrompt(stealPrompt, char)
-                            local carryConfirmed = (completed and not interrupted) or isHoldingMunitions(char)
+                            -- Do not let an early weld/attachment or an interrupted
+                            -- prompt masquerade as a successful pickup. Delivery starts
+                            -- only after the complete E hold has finished uninterrupted.
+                            local carryConfirmed = completed == true and interrupted ~= true
                             if carryConfirmed then
                                 -- A carried payload is a live transaction. Keep ownership while
                                 -- waiting for the own-base collector; otherwise another Auto mode
@@ -26985,11 +28350,26 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                     destinationEnabled = freshDestination and freshDestination.Enabled == true or false,
                                 }, "munitions-carry-acquired", 1)
                             else
+                                -- An interrupted/short E hold is still a source pickup,
+                                -- never a delivery transaction. Clear any tentative carry
+                                -- flags and resume the prepared-point search quickly.
+                                m.hasMunitions = false
+                                m.munitionsSafeZone = false
+                                m.munitionsSafeSpawn = false
+                                m.munitionsBackpackMissingSince = nil
+                                m.safeSpawnTeleported = false
+                                m.safeSpawnBurstUntil = nil
                                 m.munitionsCurrentSourceBaseName = nil
                                 m.munitionsCurrentSourcePromptPath = nil
-                                nextSourceAttemptAt = os.clock() + 2
-                                App.Features.Arbiter.release("autoMunitions", "munitions_steal_not_confirmed")
+                                nextSourceAttemptAt = os.clock() + (interrupted and 0.25 or 0.75)
+                                App.Features.Arbiter.release("autoMunitions", interrupted
+                                    and "munitions_steal_hold_interrupted_resume_source"
+                                    or "munitions_steal_not_fully_held_resume_source")
                                 App.Features.Arbiter.done("autoMunitions")
+                                App.Diagnostics.record("warn", "munitions", "pickup was not fully held; delivery skipped and source search will resume", {
+                                    completed = completed == true, interrupted = interrupted == true,
+                                    promptStillAvailable = stealPrompt.Parent ~= nil and stealPrompt.Enabled == true,
+                                }, "munitions-pickup-resume-source", 1.5)
                             end
                         else
                             m.munitionsCurrentSourceBaseName = nil
@@ -27717,10 +29097,10 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
             "record=" .. type(App.Diagnostics.record) .. ", dump=" .. type(App.Diagnostics.dump))
         local arbiterOk, arbiterMessage = App.Features.Arbiter.selfTest()
         add("Arbiter role order unique", arbiterOk, arbiterMessage)
-        add("Oil carry wait is 40 seconds", OIL_SAFE_WAIT_SECONDS == 40, OIL_SAFE_WAIT_SECONDS)
-        add("Crate carry wait is 40 seconds", COLLECTIBLE_SAFE_WAIT_SECONDS == 40, COLLECTIBLE_SAFE_WAIT_SECONDS)
+        add("Oil station wait is 30 seconds", OIL_SAFE_WAIT_SECONDS == 30, OIL_SAFE_WAIT_SECONDS)
+        add("Crate carry wait is 30 seconds", COLLECTIBLE_SAFE_WAIT_SECONDS == 30, COLLECTIBLE_SAFE_WAIT_SECONDS)
         add("Munitions nearby-base ignore is 60 seconds", MUNITIONS_BASE_IGNORE_SECONDS == 60, MUNITIONS_BASE_IGNORE_SECONDS)
-        add("Airdrop oil carry wait is 40 seconds", AIRDROP_OIL_SAFE_WAIT_SECONDS == 40, AIRDROP_OIL_SAFE_WAIT_SECONDS)
+        add("Airdrop oil station wait is 30 seconds", AIRDROP_OIL_SAFE_WAIT_SECONDS == 30, AIRDROP_OIL_SAFE_WAIT_SECONDS)
         add("Munitions worker has unique ID", MODE_TO_WORKER.autoMunitions == "autofarm#7"
             and WORKER_SPECS["autofarm#7"] ~= nil and WORKER_SPECS["autofarm#6"] ~= nil, MODE_TO_WORKER.autoMunitions)
         add("Munitions default destination constant is money", DEFAULT_MUNITIONS_DESTINATION == "money", DEFAULT_MUNITIONS_DESTINATION)
