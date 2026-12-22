@@ -1,5 +1,5 @@
--- v2.1 beta 2
-local SCRIPT_VERSION = "v2.1 beta 2"
+-- v2.1 beta 6
+local SCRIPT_VERSION = "v2.1 beta 6"
 local App = {
     SCRIPT_VERSION = SCRIPT_VERSION,
     Services = {},
@@ -22,44 +22,106 @@ function App.Utilities.scanDescendantsCooperative(root, onNode, options)
     options = options or {}
     local batchSize = math.clamp(tonumber(options.batchSize) or 128, 16, 512)
     local maxNodes = math.max(batchSize, tonumber(options.maxNodes) or 30000)
+    local maxSliceSeconds = math.clamp(tonumber(options.maxSliceMs) or 6, 1, 16) / 1000
+    local checkEvery = math.clamp(tonumber(options.checkEvery) or math.min(batchSize, 32), 1, batchSize)
     local shouldContinue = options.shouldContinue
+    local shouldDescend = options.shouldDescend
     local stack = { root }
     local visited = 0
     local batches = 0
     local startedAt = os.clock()
+    local sliceStartedAt = startedAt
+    local workMs, maxSliceMsObserved, yieldWaitMs, yields = 0, 0, 0, 0
+    local nodesSinceYield = 0
+
+    local function makeStats()
+        local tailMs = math.max(0, os.clock() - sliceStartedAt) * 1000
+        local totalWork = workMs + tailMs
+        return {
+            visited = visited,
+            batches = batches,
+            elapsedMs = math.max(0, os.clock() - startedAt) * 1000,
+            workMs = totalWork,
+            maxSliceMs = math.max(maxSliceMsObserved, tailMs),
+            yieldWaitMs = yieldWaitMs,
+            yields = yields,
+        }
+    end
+
+    local function yieldSlice()
+        local sliceMs = math.max(0, os.clock() - sliceStartedAt) * 1000
+        workMs = workMs + sliceMs
+        if sliceMs > maxSliceMsObserved then maxSliceMsObserved = sliceMs end
+
+        if type(shouldContinue) == "function" then
+            local okContinue, keepScanning = pcall(shouldContinue)
+            if not okContinue or keepScanning ~= true then
+                return false, "cancelled"
+            end
+        end
+        if type(options.onBatch) == "function" then pcall(options.onBatch, visited) end
+        batches += 1
+
+        local waitStartedAt = os.clock()
+        local waitOk = pcall(function() task.wait() end)
+        yieldWaitMs = yieldWaitMs + math.max(0, os.clock() - waitStartedAt) * 1000
+        yields += 1
+        if not waitOk then return false, "yield_failed" end
+
+        sliceStartedAt = os.clock()
+        nodesSinceYield = 0
+        return true
+    end
+
     while #stack > 0 do
         local current = stack[#stack]
         stack[#stack] = nil
         local okChildren, children = pcall(function() return current:GetChildren() end)
         if okChildren and type(children) == "table" then
+            -- GetChildren() itself can be expensive on unusually large folders.
+            -- Yield immediately after it returns instead of adding another full batch.
+            if visited > 0 and (os.clock() - sliceStartedAt) >= maxSliceSeconds then
+                local didYield, yieldReason = yieldSlice()
+                if not didYield then return false, yieldReason, makeStats() end
+            end
+
             for _, child in ipairs(children) do
                 visited += 1
                 if visited > maxNodes then
-                    return false, "node_limit_exceeded", { visited = visited, batches = batches, elapsedMs = (os.clock() - startedAt) * 1000 }
+                    return false, "node_limit_exceeded", makeStats()
                 end
+
                 local okNode, keepGoing = pcall(onNode, child)
                 if not okNode then
-                    return false, tostring(keepGoing), { visited = visited, batches = batches, elapsedMs = (os.clock() - startedAt) * 1000 }
+                    return false, tostring(keepGoing), makeStats()
                 end
                 if keepGoing == false then
-                    return false, "cancelled_by_callback", { visited = visited, batches = batches, elapsedMs = (os.clock() - startedAt) * 1000 }
+                    return false, "cancelled_by_callback", makeStats()
                 end
-                stack[#stack + 1] = child
-                if visited % batchSize == 0 then
-                    if type(shouldContinue) == "function" then
-                        local okContinue, keepScanning = pcall(shouldContinue)
-                        if not okContinue or keepScanning ~= true then
-                            return false, "cancelled", { visited = visited, batches = batches, elapsedMs = (os.clock() - startedAt) * 1000 }
-                        end
+
+                local descend = true
+                if type(shouldDescend) == "function" then
+                    local okDescend, shouldVisitChildren = pcall(shouldDescend, child)
+                    if not okDescend then
+                        return false, tostring(shouldVisitChildren), makeStats()
                     end
-                    if type(options.onBatch) == "function" then pcall(options.onBatch, visited) end
-                    batches += 1
-                    task.wait()
+                    descend = shouldVisitChildren ~= false
+                end
+                if descend then stack[#stack + 1] = child end
+
+                nodesSinceYield += 1
+                if nodesSinceYield >= checkEvery then
+                    local sliceElapsed = os.clock() - sliceStartedAt
+                    if sliceElapsed >= maxSliceSeconds or nodesSinceYield >= batchSize then
+                        local didYield, yieldReason = yieldSlice()
+                        if not didYield then return false, yieldReason, makeStats() end
+                    end
                 end
             end
         end
     end
-    return true, visited, { visited = visited, batches = batches, elapsedMs = (os.clock() - startedAt) * 1000 }
+
+    return true, visited, makeStats()
 end
 
 local diagnosticsSharedEnv = nil
@@ -1069,15 +1131,31 @@ do
     App.State.Mouse = App.State.LocalPlayer:GetMouse()
 end
 
-App.State.isWarTycoon = false
+-- Prefer the known War Tycoon PlaceId; product metadata can fail or return a generic name
+-- in some executors, which previously caused the War Tycoon-specific ESP path to be skipped.
+App.State.isWarTycoon = (game.PlaceId == 4639625707)
 do
-    local okInfo, info = pcall(function()
-        local _ms: any = App.Services.MarketplaceService; return (type(_ms.GetProductInfoAsync) == "function" and _ms:GetProductInfoAsync(game.PlaceId) or _ms["GetProductInfo"](_ms, game.PlaceId))
-    end)
-    local gameName = (okInfo and type(info) == "table" and info.Name) or game.Name or ""
-    if string.find(string.lower(gameName), "war tycoon", 1, true) then
-        App.State.isWarTycoon = true
+    if not App.State.isWarTycoon then
+        local okInfo, info = pcall(function()
+            local _ms: any = App.Services.MarketplaceService; return (type(_ms.GetProductInfoAsync) == "function" and _ms:GetProductInfoAsync(game.PlaceId) or _ms["GetProductInfo"](_ms, game.PlaceId))
+        end)
+        local gameName = (okInfo and type(info) == "table" and info.Name) or game.Name or ""
+        if string.find(string.lower(gameName), "war tycoon", 1, true) then
+            App.State.isWarTycoon = true
+        end
     end
+end
+
+-- Shared across combat, ESP and rage modules. Keep this on App.Utilities:
+-- the lifecycle module is scoped inside `do`, so a local helper here would not
+-- be visible to feature modules declared later in the chunk.
+App.Utilities.shouldApplyCombatTeamCheck = function()
+    local state = App.State
+    local settings = state and state.settings
+    return state ~= nil
+        and state.isWarTycoon ~= true
+        and settings ~= nil
+        and settings.teamCheck == true
 end
 
 local function detectExecutorName()
@@ -1690,7 +1768,6 @@ App.State.settings = {
     antiAfk = false, autoExecute = false, quietVehicleEngine = true,
     binds = { aimbot = nil, fly = nil, vehicleFly = nil, noclip = nil, clickTp = nil, customTp = nil, freeCam = nil, tpBase = nil, collectCash = nil, menuKey = Enum.KeyCode.K },
     whitelist = {},
-    crateWhitelist = {},
     hitSound = "none",
     hitSoundVolume = 3,
     ca_enabled = false, ca_alwaysShow = false, ca_type = "Dot", ca_colorR = 255, ca_colorG = 255, ca_colorB = 255, ca_size = 5,
@@ -2710,6 +2787,7 @@ end
     }
 
     do
+        local hideLoadingProgressCard = true -- Temporary: keep the progress API, but do not show the top overlay.
         local activeCard, activeLbl, activeFill, activeStroke = nil, nil, nil, nil
         local activeLabelPrefix = "Loading..."
         local loadGen = 0
@@ -2733,6 +2811,10 @@ end
             local st = activeStroke
             activeCard, activeLbl, activeFill, activeStroke = nil, nil, nil, nil
             if not card or not card.Parent then return end
+            if hideLoadingProgressCard then
+                pcall(function() card:Destroy() end)
+                return
+            end
             local twOut = App.Services.TweenService:Create(card, TweenInfo.new(0.35, Enum.EasingStyle.Quart, Enum.EasingDirection.In), {
                 Position = UDim2.new(0.5, 0, 0, -56),
                 BackgroundTransparency = 1
@@ -2835,6 +2917,10 @@ end
             Instance.new("UICorner", fill).CornerRadius = UDim.new(0, 3)
 
             activeCard, activeLbl, activeFill, activeStroke = loadCard, loadLbl, fill, loadStroke
+            if hideLoadingProgressCard then
+                loadCard.Visible = false
+                return true
+            end
             ensureStepConn(loadGen)
 
             local loadTwIn = App.Services.TweenService:Create(loadCard, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
@@ -2855,18 +2941,28 @@ end
         App.UI.setLoadingProgress = function(pct, yieldFrame, labelPrefix)
             perfMark("load_" .. tostring(pct), lastPerfClock)
             lastPerfClock = os.clock()
-            if not activeCard or not activeCard.Parent then return end
-            if labelPrefix then
-                activeLabelPrefix = tostring(labelPrefix)
-                if activeLbl then
-                    activeLbl.Text = string.format("%s %d%%", activeLabelPrefix, displayedPctInt)
-                end
-            end
+            if labelPrefix then activeLabelPrefix = tostring(labelPrefix) end
+
             local clamped = math.clamp(tonumber(pct) or 0, 0, 1)
             local newTarget = math.floor(clamped * 100 + 0.5)
-            if newTarget > targetPctInt then
-                targetPctInt = newTarget
+            if newTarget > targetPctInt then targetPctInt = newTarget end
+
+            if hideLoadingProgressCard then
+                -- Keep the original progress/yield checkpoints so long startup stages
+                -- still hand control back to Roblox without creating visible UI work.
+                displayedPctInt = targetPctInt
+                if targetPctInt >= 100 and activeCard and activeCard.Parent then
+                    closeLoadCard(loadGen)
+                end
+                if yieldFrame ~= false and (os.clock() - lastLoadYieldClock) >= 0.012 then
+                    if task and task.wait then pcall(task.wait) end
+                    lastLoadYieldClock = os.clock()
+                end
+                return
             end
+
+            if not activeCard or not activeCard.Parent then return end
+            if activeLbl then activeLbl.Text = string.format("%s %d%%", activeLabelPrefix, displayedPctInt) end
             if targetPctInt >= 100 then
                 applyDisplayedPct(100)
                 stopStepConn()
@@ -2878,12 +2974,8 @@ end
                 return
             end
             ensureStepConn(loadGen)
-            if not stepConn and displayedPctInt < targetPctInt then
-                applyDisplayedPct(targetPctInt)
-            end
+            if not stepConn and displayedPctInt < targetPctInt then applyDisplayedPct(targetPctInt) end
             if yieldFrame ~= false and (os.clock() - lastLoadYieldClock) >= 0.012 then
-                -- Progress updates are cooperative work, not frame-synchronized rendering.
-                -- Heartbeat:Wait() can inherit a long frame stall and freeze config/startup.
                 if task and task.wait then pcall(task.wait) end
                 lastLoadYieldClock = os.clock()
             end
@@ -2938,11 +3030,6 @@ App.Features.refreshAutoStealFriendCache = function()
     end
 end
 
-local function isAutoWhitelistSelected(playerName)
-    local selected = App.State.settings and App.State.settings.crateWhitelist
-    return type(selected) == "table" and selected[tostring(playerName or "")] == true
-end
-
 local function isAutoStealFriend(player)
     if not player or player == App.State.LocalPlayer
         or not App.State.settings or App.State.settings.noStealingFromFriends ~= true then
@@ -2986,15 +3073,13 @@ end
 
 -- Shared protection check used by collectible workers in a separate lexical scope.
 local function isAutoStealProtected(teamName, ownerName, itemPosition)
-    if ownerName and isAutoWhitelistSelected(ownerName) then return true end
     local teamText = teamName ~= nil and tostring(teamName) or nil
     for _, player in ipairs(App.Services.Players:GetPlayers()) do
         local directNameMatch = ownerName ~= nil and player.Name == tostring(ownerName)
         local directTeamMatch = teamText ~= nil and player.Team and player.Team.Name == teamText
-        local selected = isAutoWhitelistSelected(player.Name)
         local friend = isAutoStealFriend(player)
-        if (directNameMatch or directTeamMatch) and (selected or friend) then return true end
-        if itemPosition and (selected or friend) then
+        if (directNameMatch or directTeamMatch) and friend then return true end
+        if itemPosition and friend then
             local spawnPart = getAutoStealProtectedSpawn(player)
             if spawnPart and (spawnPart.Position - itemPosition).Magnitude < 300 then return true end
         end
@@ -6288,7 +6373,7 @@ HeaderVersion.Name = "HeaderVersion"
 HeaderVersion.Size = UDim2.new(0, 110, 0, 12)
 HeaderVersion.Position = UDim2.new(0, 96, 0, 16)
 HeaderVersion.BackgroundTransparency = 1
-HeaderVersion.Text = App.SCRIPT_VERSION or "v2.1 beta 2"
+HeaderVersion.Text = App.SCRIPT_VERSION or "v2.1 beta 6"
 HeaderVersion.TextColor3 = App.UI.Theme.TextSub
 HeaderVersion.TextTransparency = 0.35
 HeaderVersion.Font = Enum.Font.GothamMedium
@@ -8882,7 +8967,7 @@ App.UI.Windows.TpToPlayerWindow = shell.Window
 local TpPlCloseBtn = shell.CloseBtn
 local TpPlScroll = shell.Scroll
 
-if not App.State.shared.wlStateShared then App.State.shared.wlStateShared = { wl = false, cWl = false } end
+if not App.State.shared.wlStateShared then App.State.shared.wlStateShared = { wl = false } end
 App.State.shared.tpToPlState = false
 App.State.shared.toggleTpToPlayerRef = function(forceClose)
     if forceClose == true and not App.State.shared.tpToPlState then return end
@@ -9162,7 +9247,7 @@ App.UI.Windows.CustomTpWindow = shell.Window
 local CTpCloseBtn = shell.CloseBtn
 local CTpScroll = shell.Scroll
 
-if not App.State.shared.wlStateShared then App.State.shared.wlStateShared = { wl = false, cWl = false } end
+if not App.State.shared.wlStateShared then App.State.shared.wlStateShared = { wl = false } end
 App.State.shared.customTpState = false
 App.State.shared.toggleCustomTpRef = function(forceClose)
     if forceClose == true and not App.State.shared.customTpState then return end
@@ -9384,7 +9469,7 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.38) end
 perfSetContext("startup", "module: ui/windows/whitelist.lua")
 do
 do
-    if not App.State.shared.wlStateShared then App.State.shared.wlStateShared = { wl = false, cWl = false } end
+    if not App.State.shared.wlStateShared then App.State.shared.wlStateShared = { wl = false } end
     local WhitelistBtnGroup = App.UI.Factories.createGroup(App.UI.Pages.CombatRight)
     local ToggleContainer = Instance.new("Frame", WhitelistBtnGroup)
     ToggleContainer.Size = UDim2.new(1, 0, 0, 38)
@@ -9430,7 +9515,7 @@ do
     local ListScroll = shell.Scroll
 
     local function toggleWlWindow(forceClose)
-        if not App.State.shared.wlStateShared then App.State.shared.wlStateShared = { wl = false, cWl = false } end
+        if not App.State.shared.wlStateShared then App.State.shared.wlStateShared = { wl = false } end
         if forceClose == true and not App.State.shared.wlStateShared.wl then return end
         App.State.shared.wlStateShared.wl = (forceClose ~= true) and (not App.State.shared.wlStateShared.wl) or false
         ToggleBtn.Text = App.State.shared.wlStateShared.wl and (App.State.isWarTycoon and "Aimbot & Silent Aim Whitelist <" or "Aimbot Whitelist <") or (App.State.isWarTycoon and "Aimbot & Silent Aim Whitelist >" or "Aimbot Whitelist >")
@@ -9553,15 +9638,12 @@ do
         while App.State.isScriptActive and isCurrentGen() do
             task.wait(1)
             pcall(function()
-                if not App.State.shared.wlStateShared then App.State.shared.wlStateShared = { wl = false, cWl = false } end
+                if not App.State.shared.wlStateShared then App.State.shared.wlStateShared = { wl = false } end
                 if App.State.shared.tpToPlState and App.UI.Windows.TpToPlayerWindow and App.UI.Windows.TpToPlayerWindow.Visible then
                     for _, plr in ipairs(App.Services.Players:GetPlayers()) do pcall(function() App.UI.refreshTpToPlayerRow(plr.Name) end) end
                 end
                 if App.State.shared.wlStateShared.wl and App.UI.Windows.WhitelistWindow and App.UI.Windows.WhitelistWindow.Visible then
                     for _, plr in ipairs(App.Services.Players:GetPlayers()) do pcall(function() App.UI.updatePlayerRow(plr.Name) end) end
-                end
-                if App.State.shared.wlStateShared.cWl and App.UI.Windows.CrateWhitelistWindow and App.UI.Windows.CrateWhitelistWindow.Visible then
-                    for _, plr in ipairs(App.Services.Players:GetPlayers()) do pcall(function() App.UI.updateCratePlayerRow(plr.Name) end) end
                 end
             end)
         end
@@ -10078,7 +10160,7 @@ do
             local scanOk, scanResult = App.Utilities.scanDescendantsCooperative(soundFolder, function(node)
                 if node:IsA("Sound") then watchGameSound(node) end
             end, {
-                batchSize = 192, maxNodes = 60000,
+                batchSize = 192, maxNodes = 60000, maxSliceMs = 3.0, checkEvery = 16,
                 shouldContinue = function()
                     return App.State.isScriptActive and isCurrentGen() and soundFolder.Parent ~= nil
                 end,
@@ -10147,7 +10229,7 @@ do
                     local scanOk, scanResult, scanStats = App.Utilities.scanDescendantsCooperative(container, function(candidate)
                         if candidate:IsA("Sound") then watchGameSound(candidate) end
                     end, {
-                        batchSize = 1024, maxNodes = 100000,
+                        batchSize = 256, maxNodes = 100000, maxSliceMs = 3.0, checkEvery = 16,
                         shouldContinue = function()
                             return App.State.isScriptActive and isCurrentGen() and container.Parent ~= nil
                         end,
@@ -10553,172 +10635,6 @@ end
 end
 
 if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.46) end
--- === MODULE: ui/windows/crate_whitelist.lua ===
-perfSetContext("startup", "module: ui/windows/crate_whitelist.lua")
-do
-if App.State.isWarTycoon then
-local CrateWlGroup = App.UI.Factories.createGroup(App.UI.Pages.AutoRight)
-local CrateToggleContainer = Instance.new("Frame", CrateWlGroup)
-CrateToggleContainer.Size = UDim2.new(1, 0, 0, 38)
-CrateToggleContainer.BackgroundTransparency = 1
-
-local CrateToggleBtn = Instance.new("TextButton", CrateToggleContainer)
-CrateToggleBtn.Size = UDim2.new(1, -24, 0, 26)
-CrateToggleBtn.AnchorPoint = Vector2.new(0.5, 0.5)
-CrateToggleBtn.Position = UDim2.new(0.5, 0, 0.5, 0)
-CrateToggleBtn.Text = "Auto's Whitelist >"
-CrateToggleBtn.TextColor3 = App.UI.Theme.TextMain
-CrateToggleBtn.Font = Enum.Font.GothamMedium
-CrateToggleBtn.TextSize = 13
-CrateToggleBtn.AutoButtonColor = false
-CrateToggleBtn.BackgroundColor3 = App.UI.Theme.OffColor
-Instance.new("UICorner", CrateToggleBtn).CornerRadius = UDim.new(0, 4)
-local CrateToggleBtnStroke = Instance.new("UIStroke", CrateToggleBtn)
-CrateToggleBtnStroke.Color = App.UI.Theme.Border
-CrateToggleBtnStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-App.State.shared.cWlBlink = App.UI.addGlowAndBlink(CrateToggleBtn, UDim.new(0, 4), false, function() return (App.State.shared.wlStateShared and App.State.shared.wlStateShared.cWl) and App.UI.Theme.Accent or App.UI.Theme.OffColor end, function() return (App.State.shared.wlStateShared and App.State.shared.wlStateShared.cWl) and Color3.fromRGB(0,0,0) or App.UI.Theme.TextMain end)
-
-local shell = App.UI.Factories.createSideWindowShell({
-    name = "CrateWhitelistMenu",
-    title = "Auto's Whitelist",
-    titleSize = 13
-})
-App.UI.Windows.CrateWhitelistWindow = shell.Window
-local CWlCloseBtn = shell.CloseBtn
-local CListScroll = shell.Scroll
-
-local function toggleCWlWindow(forceClose)
-    if not App.State.shared.wlStateShared then App.State.shared.wlStateShared = { wl = false, cWl = false } end
-    if forceClose == true and not App.State.shared.wlStateShared.cWl then return end
-    App.State.shared.wlStateShared.cWl = (forceClose ~= true) and (not App.State.shared.wlStateShared.cWl) or false
-    CrateToggleBtn.Text = App.State.shared.wlStateShared.cWl and "Auto's Whitelist <" or "Auto's Whitelist >"
-    if App.State.shared.wlStateShared.cWl then
-        App.State.execState.openSideWindow("cWl", App.UI.Windows.CrateWhitelistWindow, function()
-            toggleCWlWindow(true)
-            if App.State.shared.cWlBlink then App.State.shared.cWlBlink() end
-        end)
-    else
-        App.State.execState.closeSideWindow("cWl", App.UI.Windows.CrateWhitelistWindow, function() return App.State.shared.wlStateShared and App.State.shared.wlStateShared.cWl end)
-    end
-end
-App.State.shared.toggleCWlRef = toggleCWlWindow
-
-CrateToggleBtn.MouseButton1Click:Connect(function() App.State.shared.cWlBlink(); toggleCWlWindow() end)
-CWlCloseBtn.MouseButton1Click:Connect(function() toggleCWlWindow(); if App.State.shared.cWlBlink then App.State.shared.cWlBlink() end end)
-
-table.insert(App.State.scriptConnections, App.UI.Frame:GetPropertyChangedSignal("Position"):Connect(function()
-    if App.State.isScriptActive and App.State.shared.wlStateShared and App.State.shared.wlStateShared.cWl then
-        App.State.execState.placeSideWindow(App.UI.Windows.CrateWhitelistWindow)
-    end
-end))
-
-local crateWhitelistRows = {}
-local crateDepartingPlayers = {}
-local function removeCrateWhitelistRow(playerName)
-    local rowData = crateWhitelistRows[playerName]
-    if not rowData then return end
-    crateWhitelistRows[playerName] = nil
-    if rowData.Item then pcall(function() rowData.Item:Destroy() end) end
-    App.UI.Factories.sortPlayerRows(crateWhitelistRows)
-end
-App.UI.updateCratePlayerRow = function(playerName)
-    pcall(function()
-        if not playerName or playerName == App.State.LocalPlayer.Name then return end
-        if type(App.State.settings.crateWhitelist) ~= "table" then App.State.settings.crateWhitelist = {} end
-        local plr = App.Services.Players:FindFirstChild(playerName)
-        local isOnline = (plr ~= nil and not crateDepartingPlayers[playerName])
-        if not isOnline then plr = nil end
-        local isWl = App.State.settings.crateWhitelist[playerName] == true
-
-        -- Only players currently on this server are shown. Saved crate whitelist
-        -- entries remain persisted and take effect when the player joins again.
-        if not isOnline then
-            removeCrateWhitelistRow(playerName)
-            return
-        end
-
-        if not crateWhitelistRows[playerName] then
-            local row = App.UI.Factories.createPlayerRow({ scroll = CListScroll, teamStroke = true })
-            crateWhitelistRows[playerName] = row
-            row.Btn.MouseButton1Click:Connect(function()
-                pcall(function()
-                    App.State.settings.crateWhitelist[playerName] = not App.State.settings.crateWhitelist[playerName]
-                    App.UI.updateCratePlayerRow(playerName)
-                end)
-            end)
-            row.FriendResolveCallback = function(isF)
-                row.IsFriend = (isF == true)
-                if App.UI.updateCratePlayerRow then App.UI.updateCratePlayerRow(playerName) end
-            end
-        end
-
-        local els = crateWhitelistRows[playerName]
-        if els then
-            local displayStr = tostring(playerName)
-            if #displayStr > 15 then displayStr = string.sub(displayStr, 1, 15) .. "..." end
-            els.NameLbl.Text = displayStr
-            if isOnline and plr and plr.Team then
-                els.TeamLbl.Text = "[" .. plr.Team.Name .. "]"
-                local tCol = plr.Team.TeamColor.Color
-                els.TeamLbl.TextColor3 = Color3.fromRGB(math.clamp(tCol.R * 255 * 0.7, 0, 255), math.clamp(tCol.G * 255 * 0.7, 0, 255), math.clamp(tCol.B * 255 * 0.7, 0, 255))
-            else
-                els.TeamLbl.Text = "[No Team]"
-                els.TeamLbl.TextColor3 = App.UI.Theme.TextSub
-            end
-            App.UI.Factories.updatePlayerRowFriendStatus(
-                els, isOnline, plr, els.FriendResolveCallback
-            )
-            App.Services.TweenService:Create(els.BtnStroke, TweenInfo.new(0.25, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Transparency = isWl and 0.2 or 1}):Play()
-            els.Btn.BackgroundColor3 = App.UI.Theme.PanelBG
-            els.Btn.BackgroundTransparency = 0
-            els.NameLbl.TextColor3 = App.UI.Theme.TextMain
-        end
-        App.UI.Factories.sortPlayerRows(crateWhitelistRows)
-    end)
-end
-
-local cwlTeamConns = {}
-local function trackCratePlayer(plr)
-    pcall(function()
-        if not plr then return end
-        crateDepartingPlayers[plr.Name] = nil
-        App.UI.updateCratePlayerRow(plr.Name)
-        if cwlTeamConns[plr] then pcall(function() cwlTeamConns[plr]:Disconnect() end) end
-        local conn = plr:GetPropertyChangedSignal("Team"):Connect(function()
-            pcall(function() App.UI.updateCratePlayerRow(plr.Name) end)
-        end)
-        cwlTeamConns[plr] = conn
-        table.insert(App.State.scriptConnections, conn)
-    end)
-end
-table.insert(App.State.scriptConnections, App.Services.Players.PlayerRemoving:Connect(function(plr)
-    if cwlTeamConns[plr] then
-        pcall(function() cwlTeamConns[plr]:Disconnect() end)
-        cwlTeamConns[plr] = nil
-    end
-end))
-
-task.spawn(function()
-    pcall(function()
-        task.wait(0.5)
-        for _, plr in ipairs(App.Services.Players:GetPlayers()) do trackCratePlayer(plr) end
-    end)
-end)
-
-pcall(function()
-    table.insert(App.State.scriptConnections, App.Services.Players.PlayerAdded:Connect(trackCratePlayer))
-    table.insert(App.State.scriptConnections, App.Services.Players.PlayerRemoving:Connect(function(plr)
-        if plr then
-            crateDepartingPlayers[plr.Name] = true
-            removeCrateWhitelistRow(plr.Name)
-        end
-    end))
-end)
-
-
-end
-end
-
 if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.48) end
 -- === MODULE: ui/windows/weapon_stealer.lua ===
 perfSetContext("startup", "module: ui/windows/weapon_stealer.lua")
@@ -10825,8 +10741,23 @@ do
     WSLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(syncWSScroll)
     WSListScroll:GetPropertyChangedSignal("AbsoluteWindowSize"):Connect(syncWSScroll)
     
-    if not App.State.shared.wlStateShared then App.State.shared.wlStateShared = { wl = false, cWl = false } end
+    if not App.State.shared.wlStateShared then App.State.shared.wlStateShared = { wl = false } end
     App.State.shared.wsState = false
+    local populateWeapons
+    local weaponsPopulated = false
+    local weaponsPopulateQueued = false
+    local weaponsBuildGeneration = 0
+    local weaponSearchRevision = 0
+    local function requestWeaponPopulation(filterText)
+        if weaponsPopulated or weaponsPopulateQueued or type(populateWeapons) ~= "function" then return end
+        weaponsPopulateQueued = true
+        task.defer(function()
+            weaponsPopulateQueued = false
+            if App.State.isScriptActive and isCurrentGen() and App.State.shared.wsState and type(populateWeapons) == "function" then
+                populateWeapons(filterText)
+            end
+        end)
+    end
     App.State.shared.toggleWeaponStealerRef = function(forceClose)
         if forceClose == true and not App.State.shared.wsState then return end
         if forceClose == true then
@@ -10840,6 +10771,7 @@ do
                 App.State.shared.toggleWeaponStealerRef(true)
                 if App.State.shared.wsBlink then App.State.shared.wsBlink() end
             end)
+            requestWeaponPopulation(WSSearch.Text)
         else
             App.State.execState.closeSideWindow("ws", App.UI.Windows.WeaponStealerWindow, function() return App.State.shared.wsState end)
         end
@@ -10852,17 +10784,23 @@ do
         if App.State.isScriptActive and App.State.shared.wsState then App.State.execState.placeSideWindow(App.UI.Windows.WeaponStealerWindow) end
     end))
     
-    local function populateWeapons(filterText)
+    populateWeapons = function(filterText)
+        weaponsBuildGeneration += 1
+        local buildGeneration = weaponsBuildGeneration
+        weaponsPopulated = false
         for _, child in ipairs(WSListScroll:GetChildren()) do
             if child:IsA("Frame") then child:Destroy() end
         end
         local rs = App.Services.ReplicatedStorage
         local gunModels = rs:FindFirstChild("ACS_Engine") and rs.ACS_Engine:FindFirstChild("GunModels")
         if not gunModels then return end
-        
+
         local lowerFilter = filterText and filterText:lower() or ""
-        
-        for _, gun in ipairs(gunModels:GetChildren()) do
+        local gunList = gunModels:GetChildren()
+        task.spawn(function()
+        local builtCount = 0
+        for _, gun in ipairs(gunList) do
+            if buildGeneration ~= weaponsBuildGeneration or not App.State.isScriptActive or not isCurrentGen() then return end
             if gun.Name ~= "PackageLink" then
                 if lowerFilter == "" or string.find(gun.Name:lower(), lowerFilter, 1, true) then
                     local Item = Instance.new("Frame")
@@ -10991,15 +10929,29 @@ do
                                 end
                         end)
                     end)
+                    builtCount += 1
+                    if builtCount % 8 == 0 then task.wait() end
                 end
             end
         end
+        if buildGeneration == weaponsBuildGeneration then
+            weaponsPopulated = true
+            syncWSScroll()
+        end
+        end)
     end
-    
+
     WSSearch:GetPropertyChangedSignal("Text"):Connect(function()
-        populateWeapons(WSSearch.Text)
+        if not weaponsPopulated and not App.State.shared.wsState then return end
+        weaponSearchRevision += 1
+        local thisRevision = weaponSearchRevision
+        task.delay(0.12, function()
+            if thisRevision ~= weaponSearchRevision or not App.State.isScriptActive or not isCurrentGen()
+                or not App.State.shared.wsState then return end
+            weaponsPopulated = false
+            populateWeapons(WSSearch.Text)
+        end)
     end)
-    populateWeapons()
 end
 
 end
@@ -11278,7 +11230,7 @@ do
         accentR = { type = "number", min = 0, max = 255 },
         accentG = { type = "number", min = 0, max = 255 },
         accentB = { type = "number", min = 0, max = 255 },
-        binds = "table", whitelist = "table", crateWhitelist = "table",
+        binds = "table", whitelist = "table",
         selectedCustomTp = "string", favoriteConfigs = "table", ndCustomTps = "table",
         rageSilentAim = "boolean", rageWallbang = "boolean", rageWallCheck = "boolean",
         rageTracers = "boolean", rageNoRecoil = "boolean", rageNoSpread = "boolean",
@@ -11477,7 +11429,7 @@ do
                                     end
                                 end
                                 pending.binds = cleanBinds
-                            elseif k == "whitelist" or k == "crateWhitelist" then
+                            elseif k == "whitelist" then
                                 local cleanWl = {}
                                 for wn, wv in pairs(v) do
                                     if type(wn) == "string" and wn ~= "" and type(wv) == "boolean" then
@@ -11678,26 +11630,6 @@ do
                             end
                         end
                     end
-                elseif k == "crateWhitelist" then
-                    local oldCWl = settings.crateWhitelist or {}
-                    settings.crateWhitelist = v
-                    if App.UI.updateCratePlayerRow then
-                        local seenCWl = {}
-                        local cwIdx = 0
-                        for name, _ in pairs(oldCWl) do
-                            seenCWl[name] = true
-                            pcall(runConfigUpdater, "cratePlayerRow:" .. tostring(name), App.UI.updateCratePlayerRow, name, true)
-                            cwIdx = cwIdx + 1
-                            if cwIdx % 6 == 0 then maybeCfgYield(5) end
-                        end
-                        for name, isWl in pairs(v) do
-                            if isWl and not seenCWl[name] then
-                                pcall(runConfigUpdater, "cratePlayerRow:" .. tostring(name), App.UI.updateCratePlayerRow, name, true)
-                                cwIdx = cwIdx + 1
-                                if cwIdx % 6 == 0 then maybeCfgYield(5) end
-                            end
-                        end
-                    end
                 elseif k == "accentR" or k == "accentG" or k == "accentB" then
                     settings[k] = v
                 else
@@ -11788,7 +11720,6 @@ do
             perfSetContext("config", "rollback after apply failure")
             warn("[config] transactional apply failed, rolling back: " .. tostring(txErr))
             local curWl = settings.whitelist or {}
-            local curCWl = settings.crateWhitelist or {}
             for sk, sv in pairs(snapshot) do
                 settings[sk] = sv
             end
@@ -11806,10 +11737,8 @@ do
             end
             for name in pairs(curWl) do pcall(function() if App.UI.updatePlayerRow then App.UI.updatePlayerRow(name) end end) end
             for name in pairs(snapshot.whitelist or {}) do pcall(function() if App.UI.updatePlayerRow then App.UI.updatePlayerRow(name) end end) end
-            for name in pairs(curCWl) do pcall(function() if App.UI.updateCratePlayerRow then App.UI.updateCratePlayerRow(name) end end) end
-            for name in pairs(snapshot.crateWhitelist or {}) do pcall(function() if App.UI.updateCratePlayerRow then App.UI.updateCratePlayerRow(name) end end) end
             for sk, sv in pairs(snapshot) do
-                if sk ~= "binds" and sk ~= "whitelist" and sk ~= "crateWhitelist" and App.State.uiUpdaters[sk] then
+                if sk ~= "binds" and sk ~= "whitelist" and App.State.uiUpdaters[sk] then
                     local okRb, errRb = pcall(App.State.uiUpdaters[sk], sv)
                     if not okRb then warn("[config:rollback:" .. tostring(sk) .. "] " .. tostring(errRb)) end
                 end
@@ -14519,7 +14448,6 @@ do
             local pageBindsMap = {
                 Combat = {
                     { "Aimbot", "aimbot", "aimbot" },
-                    { "Team Check", "teamCheck", "teamCheck" },
                     { "Wall Check", "wallCheck", "wallCheck" },
                     { "Hitbox Expander", "hitboxExpander", "hitboxExpander" },
                 },
@@ -14570,6 +14498,10 @@ do
                     { "Quiet Engine", "quietVehicleEngine", "quietVehicleEngine" },
                 },
             }
+
+            if not App.State.isWarTycoon then
+                table.insert(pageBindsMap.Combat, 2, { "Team Check", "teamCheck", "teamCheck" })
+            end
 
             local hasBindsTab = (pageBindsMap[def.key] ~= nil)
 
@@ -14637,7 +14569,7 @@ do
                 verLbl.Size = UDim2.new(0, 100, 1, 0)
                 verLbl.Position = UDim2.new(0, 34, 0, 0)
                 verLbl.BackgroundTransparency = 1
-                verLbl.Text = App.SCRIPT_VERSION or "v2.1 beta 2"
+                verLbl.Text = App.SCRIPT_VERSION or "v2.1 beta 6"
                 verLbl.TextColor3 = Color3.fromRGB(165, 180, 205)
                 verLbl.Font = Enum.Font.GothamBold
                 verLbl.TextSize = 11
@@ -15139,14 +15071,26 @@ do
 
                 addNDSectionHeader("TARGETING & CHECKS")
                 l, r = createNDRow2(mainScroll, 36)
-                createNDToggle(l, "Team Check", "teamCheck", accent)
-                createNDToggle(r, "Wall Check", "wallCheck", accent)
+                if not App.State.isWarTycoon then
+                    createNDToggle(l, "Team Check", "teamCheck", accent)
+                    createNDToggle(r, "Wall Check", "wallCheck", accent)
+                else
+                    createNDToggle(l, "Wall Check", "wallCheck", accent)
+                    createNDToggle(r, "No Aimbot Friends", "noAimbotOnFriends", accent)
+                end
 
-                l, r = createNDRow2(mainScroll, 36)
-                createNDToggle(l, "No Aimbot Friends", "noAimbotOnFriends", accent)
-                createNDButton(r, "Player Spy", accent, function()
-                    if App.State.shared.togglePlayerSpy then App.State.shared.togglePlayerSpy() end
-                end)
+                if not App.State.isWarTycoon then
+                    l, r = createNDRow2(mainScroll, 36)
+                    createNDToggle(l, "No Aimbot Friends", "noAimbotOnFriends", accent)
+                    createNDButton(r, "Player Spy", accent, function()
+                        if App.State.shared.togglePlayerSpy then App.State.shared.togglePlayerSpy() end
+                    end)
+                else
+                    l, r = createNDRow2(mainScroll, 36)
+                    createNDButton(l, "Player Spy", accent, function()
+                        if App.State.shared.togglePlayerSpy then App.State.shared.togglePlayerSpy() end
+                    end)
+                end
 
                 l, r = createNDRow2(mainScroll, 34)
                 local _, chWL = createNDButton(l, "Whitelist", accent, function()
@@ -15813,7 +15757,9 @@ do
                 addNDSectionHeader("WORLD & VEHICLE ESP")
                 l, r = createNDRow2(mainScroll, 36)
                 createNDToggle(l, "Vehicle ESP", "vehicleEsp", accent, function(v)
-                    if not v and App.Features and App.Features.clearAllVehicleEsp then
+                    if v then
+                        App.State.vehicleEspForceScan = true
+                    elseif App.Features and App.Features.clearAllVehicleEsp then
                         App.Features.clearAllVehicleEsp()
                     end
                 end)
@@ -16212,11 +16158,14 @@ do
                     if adChips and adChips:IsA("GuiObject") then adChips.LayoutOrder = 2 end
                 end
 
-                -- 3) Cargo & Deliveries
-                addAutoHeader("CARGO & DELIVERIES")
+                -- Resource controls share one section heading; each destination stays
+                -- aligned to the right of its corresponding toggle.
+                addAutoHeader("CRATES, OIL, MUNITIONS")
+                createNDToggle(mainScroll, "Auto Crates", "autoCrates", accent)
+
                 l, r = createNDRow2(mainScroll, 36)
                 createNDToggle(l, "Auto Oil", "autoOil", accent, nil, { glyph = "i", title = "Auto Oil", text = "remember that everyone sees your nickname when you pick up a barrel" })
-                createNDSegment(r, "Oil Drop-off", {
+                createNDSegment(r, "Drop-off", {
                     { key = "money", short = "Money" },
                     { key = "parts", short = "Parts" },
                 }, App.State.settings.oilDestination or "money", accent, function(k)
@@ -16225,83 +16174,14 @@ do
 
                 l, r = createNDRow2(mainScroll, 36)
                 createNDToggle(l, "Auto Munitions", "autoMunitions", accent)
-                createNDSegment(r, "Munitions Drop-off", {
+                createNDSegment(r, "Drop-off", {
                     { key = "money", short = "Money" },
                     { key = "store", short = "Store" },
                 }, App.State.settings.munitionsDestination or "money", accent, function(k)
                     App.State.settings.munitionsDestination = k
                 end)
 
-                -- 4) Crates, Parts & Drones
-                addAutoHeader("CRATES, PARTS & DRONES")
-                l, r = createNDRow2(mainScroll, 36)
-                createNDToggle(l, "Auto Crates", "autoCrates", accent)
-                local _, chCWL = createNDButton(r, "Crate Whitelist", accent, function()
-                    openSidePanel("crate_wl", "Crate Whitelist", function(s)
-                        createSideInfoText(s, "Players ignored during crate farming.")
-                        for _, plr in ipairs(App.Services.Players:GetPlayers()) do
-                            if plr ~= App.State.LocalPlayer then
-                                local name = plr.Name
-                                local btnRef
-                                local btnScaleRef
-                                local function updateCWLVisual(instant)
-                                    local on = (App.State.settings.crateWhitelist[name] == true)
-                                    if btnRef and btnRef.Parent then
-                                        local targetBg = on and Color3.fromRGB(16, 185, 129) or Color3.fromRGB(51, 65, 85)
-                                        local targetBgTr = on and 0.30 or 0.72
-                                        local targetStCol = on and Color3.fromRGB(52, 211, 153) or Color3.fromRGB(148, 163, 184)
-                                        local targetStTr = on and 0.05 or 0.72
-                                        local targetStTh = on and 1.5 or 1
-                                        local targetTxtCol = on and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(203, 213, 225)
-                                        local st = btnRef:FindFirstChildOfClass("UIStroke")
-                                        if instant then
-                                            btnRef.BackgroundColor3 = targetBg
-                                            btnRef.BackgroundTransparency = targetBgTr
-                                            if st then
-                                                st.Color = targetStCol
-                                                st.Transparency = targetStTr
-                                                st.Thickness = targetStTh
-                                            end
-                                        else
-                                            local ti = TweenInfo.new(0.20, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
-                                            TweenService:Create(btnRef, ti, { BackgroundColor3 = targetBg, BackgroundTransparency = targetBgTr }):Play()
-                                            if st then
-                                                TweenService:Create(st, ti, { Color = targetStCol, Transparency = targetStTr, Thickness = targetStTh }):Play()
-                                            end
-                                            if btnScaleRef and btnScaleRef.Parent then
-                                                btnScaleRef.Scale = on and 0.96 or 1.02
-                                                TweenService:Create(btnScaleRef, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
-                                            end
-                                        end
-                                        for _, ch in ipairs(btnRef:GetChildren()) do
-                                            if ch:IsA("TextLabel") and ch.Name ~= "Chevron" then
-                                                ch.Text = (on and "✓  " or "") .. name
-                                                if instant then
-                                                    ch.TextColor3 = targetTxtCol
-                                                else
-                                                    TweenService:Create(ch, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { TextColor3 = targetTxtCol }):Play()
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                                btnRef = createNDButton(s, name, accent, function()
-                                    App.State.settings.crateWhitelist[name] = not App.State.settings.crateWhitelist[name] or nil
-                                    updateCWLVisual(false)
-                                end)
-                                btnScaleRef = btnRef:FindFirstChildOfClass("UIScale")
-                                if not btnScaleRef then
-                                    btnScaleRef = Instance.new("UIScale")
-                                    btnScaleRef.Scale = 1
-                                    btnScaleRef.Parent = btnRef
-                                end
-                                updateCWLVisual(true)
-                            end
-                        end
-                    end)
-                end, true)
-                if chCWL then sideChevrons["crate_wl"] = chCWL end
-
+                addAutoHeader("PARTS & DRONES")
                 l, r = createNDRow2(mainScroll, 36)
                 createNDToggle(l, "Auto Collect Parts", "autoCollectParts", accent, nil, { glyph = "?", title = "Auto Collect Parts", text = "Collects all required parts for any mission, for example M1117 / Pantsir S1 / KamAZ Geran-2 / MAUS." })
                 createNDToggle(r, "Auto Drones", "autoDrones", accent)
@@ -21610,7 +21490,9 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.67) end
 
     if App.State.isWarTycoon then
     App.UI.Factories.createToggle("Vehicle ESP", g, "vehicleEsp", function(v)
-        if not v then
+        if v then
+            App.State.vehicleEspForceScan = true
+        else
             if App.Features and App.Features.clearAllVehicleEsp then
                 App.Features.clearAllVehicleEsp()
             else
@@ -21625,6 +21507,8 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.67) end
                 end
                 table.clear(App.State.vehicleDrawings)
                 table.clear(App.State.vehicles)
+                App.State.vehicleEspPendingVehicles = nil
+                App.State.vehicleEspPendingCategories = nil
             end
         end
     end)
@@ -23766,16 +23650,39 @@ local function createWeldedHeadCopy(sourcePart, char, copyName, size, transparen
     return clone
 end
 
+local function ensureHitboxOutline(part)
+    if not part or not part.Parent then return nil end
+    local outline = part:FindFirstChild("HitboxOutline")
+    if outline and not outline:IsA("SelectionBox") then
+        pcall(function() outline:Destroy() end)
+        outline = nil
+    end
+    if not outline then
+        outline = Instance.new("SelectionBox")
+        outline.Name = "HitboxOutline"
+        outline.Adornee = part
+        outline.Color3 = Color3.fromRGB(56, 189, 248)
+        outline.LineThickness = 0.085
+        outline.SurfaceColor3 = Color3.fromRGB(56, 189, 248)
+        outline.SurfaceTransparency = 0.90
+        outline.Transparency = 0.02
+        outline.Visible = true
+        outline.Parent = part
+    else
+        outline.Adornee = part
+        outline.Visible = true
+        outline.Transparency = 0.02
+        outline.SurfaceColor3 = Color3.fromRGB(56, 189, 248)
+        outline.SurfaceTransparency = 0.90
+    end
+    return outline
+end
+
 local function ensureHeadHitboxVisuals(part, char, orig, targetSize)
     if not orig.HeadVisual or not orig.HeadVisual.Parent then
         orig.HeadVisual = createWeldedHeadCopy(part, char, "__PS_OriginalHeadVisual", orig.Size, orig.Transparency, true, orig.Shape)
     end
     if not orig.HeadVisual then return end
-    if not orig.HitboxVisual or not orig.HitboxVisual.Parent then
-        orig.HitboxVisual = createWeldedHeadCopy(part, char, "HitboxAdornment", targetSize, 0.72, false, orig.Shape)
-    elseif orig.HitboxVisual.Size ~= targetSize then
-        orig.HitboxVisual.Size = targetSize
-    end
     if part.LocalTransparencyModifier ~= 1 then part.LocalTransparencyModifier = 1 end
     for _, child in ipairs(part:GetChildren()) do
         if child:IsA("Decal") or child:IsA("Texture") then
@@ -23785,10 +23692,66 @@ local function ensureHeadHitboxVisuals(part, char, orig, targetSize)
     end
 end
 
+local function ensureHeadHitboxPreview(part, targetSize, targetSetting)
+    if not part or not part.Parent then return nil end
+    local preview = part:FindFirstChild("HitboxAdornment")
+    -- Use the classic Roblox R6 Head SpecialMesh instead of a sphere.
+    -- This matches the familiar blocky R6 head silhouette while scaling with the hitbox.
+    if preview and (not preview:IsA("Part") or not preview:FindFirstChildOfClass("SpecialMesh")) then
+        preview:Destroy()
+        preview = nil
+    end
+    if not preview then
+        preview = Instance.new("Part")
+        preview.Name = "HitboxAdornment"
+        preview.Shape = Enum.PartType.Block
+        preview.Size = targetSize
+        preview.CFrame = part.CFrame
+        local headMesh = Instance.new("SpecialMesh")
+        headMesh.MeshType = Enum.MeshType.Head
+        headMesh.Scale = Vector3.new(1.25, 1.25, 1.25)
+        headMesh.Parent = preview
+        preview.Anchored = false
+        preview.CanCollide = false
+        preview.CanTouch = false
+        preview.CanQuery = false
+        preview.Massless = true
+        preview.CastShadow = false
+        preview.Material = Enum.Material.ForceField
+        preview.Color = Color3.fromRGB(56, 189, 248)
+        preview.Transparency = 1
+        preview.Parent = part
+        local weld = Instance.new("WeldConstraint")
+        weld.Part0 = part
+        weld.Part1 = preview
+        weld.Parent = preview
+        preview:SetAttribute("_targetSz", targetSetting)
+        App.Services.TweenService:Create(
+            preview,
+            TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+            { Transparency = 0.62, Size = targetSize }
+        ):Play()
+    else
+        local wasFadingOut = preview:GetAttribute("_fadingOut") == true
+        if wasFadingOut then preview:SetAttribute("_fadingOut", nil) end
+        if wasFadingOut or preview:GetAttribute("_targetSz") ~= targetSetting or preview.Size ~= targetSize then
+            preview:SetAttribute("_targetSz", targetSetting)
+            App.Services.TweenService:Create(
+                preview,
+                TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                { Transparency = 0.62, Size = targetSize }
+            ):Play()
+        end
+    end
+    return preview
+end
+
 local function restoreHitboxPart(part, instant)
     if not part then return end
     local orig = originalHitboxProps[part]
     local box = part:FindFirstChild("HitboxAdornment")
+    local outline = part:FindFirstChild("HitboxOutline")
+    if outline then pcall(function() outline:Destroy() end) end
     if orig and orig.HitboxVisual and orig.HitboxVisual.Parent then
         pcall(function() orig.HitboxVisual:Destroy() end)
         orig.HitboxVisual = nil
@@ -23797,7 +23760,7 @@ local function restoreHitboxPart(part, instant)
         pcall(function() orig.HeadVisual:Destroy() end)
         orig.HeadVisual = nil
     end
-    if box then
+    if box and box.Parent then
         if instant then
             box:Destroy()
         elseif not box:GetAttribute("_fadingOut") then
@@ -23853,7 +23816,8 @@ local function clearPlayerHitbox(char, instant)
     for _, desc in ipairs(char:GetDescendants()) do
         if desc:IsA("BasePart") and (originalHitboxProps[desc]
             or desc:GetAttribute("__PS_HitboxOwner") == myGenToken
-            or desc:FindFirstChild("HitboxAdornment")) then
+            or desc:FindFirstChild("HitboxAdornment")
+            or desc:FindFirstChild("HitboxOutline")) then
             restoreHitboxPart(desc, instant)
         end
     end
@@ -23868,13 +23832,6 @@ App.Features.resetHitboxes = function(instant)
 end
 modScope:addCleanup(function() App.Features.resetHitboxes(true) end)
 
-local function bindHitboxCharacterCleanup(player, character)
-    -- Intentionally do not restore the hitbox on Humanoid.Died. The corpse
-    -- remains the same character model until CharacterRemoving; keep the
-    -- expanded collision/visual representation consistent for that lifetime.
-    -- CharacterRemoving and PlayerRemoving perform the actual cleanup.
-    if not player or player == App.State.LocalPlayer or not character then return end
-end
 local hitboxPlayerConns = {}
 local function detachHitboxPlayer(player)
     local conns = hitboxPlayerConns[player]
@@ -23887,15 +23844,11 @@ end
 local function attachHitboxPlayer(player)
     if not player or player == App.State.LocalPlayer or hitboxPlayerConns[player] then return end
     local conns = {
-        player.CharacterAdded:Connect(function(character)
-            bindHitboxCharacterCleanup(player, character)
-        end),
         player.CharacterRemoving:Connect(function(character)
             pcall(clearPlayerHitbox, character, true)
         end),
     }
     hitboxPlayerConns[player] = conns
-    if player.Character then bindHitboxCharacterCleanup(player, player.Character) end
 end
 modScope:addCleanup(function()
     for player in pairs(hitboxPlayerConns) do
@@ -23921,8 +23874,9 @@ local function getSelectedAimHitbox(char)
             or char:FindFirstChild("UpperTorso")
             or char:FindFirstChild("Torso")
     end
-    -- Keep this selection identical to the Aimbot's Head target/fallback.
-    return char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
+    -- Head selection must never silently fall back to HRP; otherwise the expander
+    -- appears to enlarge a different body part when the avatar's Head is unavailable.
+    return char:FindFirstChild("Head")
 end
 
 local lastHitboxSz = nil
@@ -23944,7 +23898,7 @@ modScope:trackConn(App.Services.RunService.Heartbeat:Connect(function()
                 local char = player.Character
                 local hum = char:FindFirstChildOfClass("Humanoid")
                 local isValidTarget = hum and hum.Health > 0
-                    and (not App.State.settings.teamCheck or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team)
+                    and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team)
                     and not App.State.settings.whitelist[player.Name]
 
                 if isValidTarget then
@@ -23983,49 +23937,61 @@ modScope:trackConn(App.Services.RunService.Heartbeat:Connect(function()
                         if targetPart.CanCollide ~= false then targetPart.CanCollide = false end
                         if targetPart.CanQuery ~= true then targetPart.CanQuery = true end
                         if targetPart.Massless ~= true then targetPart.Massless = true end
-                        -- A head keeps its original visible size/face; only the hidden
-                        -- query hit part is expanded. The preview copies its mesh shape.
+                        -- Keep the visible avatar head and face at their original size;
+                        -- expand the hidden query hit part underneath it.
                         if targetPart.Name == "Head" then
                             ensureHeadHitboxVisuals(targetPart, char, originalHitboxProps[targetPart], effectiveTargetSize)
                         else
                             local targetTransparency = (targetPart.Name == "HumanoidRootPart") and 1 or originalHitboxProps[targetPart].Transparency
                             if targetPart.Transparency ~= targetTransparency then targetPart.Transparency = targetTransparency end
                         end
-
-                        local boxAdornment = targetPart.Name == "Head" and nil or targetPart:FindFirstChild("HitboxAdornment")
-                        local wasFadingOut = false
-                        if targetPart.Name ~= "Head" and boxAdornment and boxAdornment:GetAttribute("_fadingOut") then
-                            boxAdornment:SetAttribute("_fadingOut", nil)
-                            boxAdornment:SetAttribute("_targetSz", nil)
-                            wasFadingOut = true
-                        end
-                        if targetPart.Name ~= "Head" and (not boxAdornment or not boxAdornment:IsA("BoxHandleAdornment")) then
-                            if boxAdornment then boxAdornment:Destroy() end
-                            boxAdornment = Instance.new("BoxHandleAdornment")
-                            boxAdornment.Name = "HitboxAdornment"
-                            boxAdornment.Adornee = targetPart
-                            boxAdornment.AlwaysOnTop = true
-                            boxAdornment.ZIndex = 5
-                            boxAdornment.Transparency = 1
-                            boxAdornment.Color3 = Color3.new(1, 1, 1)
-                            boxAdornment.Size = originalHitboxProps[targetPart].Size
-                            boxAdornment:SetAttribute("_targetSz", sz)
-                            boxAdornment.Parent = targetPart
-                            App.Services.TweenService:Create(
-                                boxAdornment,
-                                TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-                                { Transparency = 0.5, Size = targetSize }
-                            ):Play()
-                        elseif targetPart.Name ~= "Head" and boxAdornment then
-                            if (boxAdornment :: any).Adornee ~= targetPart then (boxAdornment :: any).Adornee = targetPart end
-                            if wasFadingOut or boxAdornment:GetAttribute("_targetSz") ~= sz then
+                        if targetPart.Name == "Head" then
+                            -- Render the expanded head using the classic R6 Head SpecialMesh.
+                            local oldOutline = targetPart:FindFirstChild("HitboxOutline")
+                            if oldOutline then oldOutline:Destroy() end
+                            ensureHeadHitboxPreview(targetPart, effectiveTargetSize, sz)
+                        else
+                            ensureHitboxOutline(targetPart)
+                            local boxAdornment = targetPart:FindFirstChild("HitboxAdornment")
+                            if boxAdornment and not boxAdornment:IsA("BoxHandleAdornment") then
+                                boxAdornment:Destroy()
+                                boxAdornment = nil
+                            end
+                            local wasFadingOut = false
+                            if boxAdornment and boxAdornment:GetAttribute("_fadingOut") then
+                                boxAdornment:SetAttribute("_fadingOut", nil)
+                                boxAdornment:SetAttribute("_targetSz", nil)
+                                wasFadingOut = true
+                            end
+                            if not boxAdornment then
+                                boxAdornment = Instance.new("BoxHandleAdornment")
+                                boxAdornment.Name = "HitboxAdornment"
+                                boxAdornment.Adornee = targetPart
+                                boxAdornment.AlwaysOnTop = true
+                                boxAdornment.ZIndex = 8
+                                boxAdornment.Transparency = 0.52
+                                boxAdornment.Color3 = Color3.fromRGB(56, 189, 248)
+                                boxAdornment.Size = originalHitboxProps[targetPart].Size
                                 boxAdornment:SetAttribute("_targetSz", sz)
-                                local goal = wasFadingOut and { Transparency = 0.5, Size = targetSize } or { Size = targetSize }
+                                boxAdornment.Parent = targetPart
                                 App.Services.TweenService:Create(
                                     boxAdornment,
-                                    TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-                                    goal
+                                    TweenInfo.new(0.24, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                                    { Transparency = 0.52, Size = effectiveTargetSize }
                                 ):Play()
+                            else
+                                if (boxAdornment :: any).Adornee ~= targetPart then (boxAdornment :: any).Adornee = targetPart end
+                                if wasFadingOut or boxAdornment:GetAttribute("_targetSz") ~= sz then
+                                    boxAdornment:SetAttribute("_targetSz", sz)
+                                    local goal = wasFadingOut
+                                        and { Transparency = 0.52, Size = effectiveTargetSize }
+                                        or { Size = effectiveTargetSize }
+                                    App.Services.TweenService:Create(
+                                        boxAdornment,
+                                        TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                                        goal
+                                    ):Play()
+                                end
                             end
                         end
                         activeHitboxParts[char] = targetPart
@@ -24075,32 +24041,16 @@ do
         if not App.State.settings.noFlash then return end
 
         local scanStartedAt = os.clock()
-        local sliceStartedAt = scanStartedAt
-        local totalWorkMs, maxSliceMs, yieldWaitMs, yields = 0, 0, 0, 0
         local scanned = 0
         local completed = true
-
+        local localWorkStartedAt = os.clock()
         local function processInstance(inst)
             if not App.State.isScriptActive or not isCurrentGen() or not App.State.settings.noFlash then
                 completed = false
                 return false
             end
             suppressFlashInstance(inst)
-            scanned = scanned + 1
-            local sliceMs = (os.clock() - sliceStartedAt) * 1000
-            if sliceMs >= 7.0 then
-                totalWorkMs = totalWorkMs + sliceMs
-                if sliceMs > maxSliceMs then maxSliceMs = sliceMs end
-                local waitStartedAt = os.clock()
-                if task and task.wait then
-                    task.wait()
-                elseif App.Services and App.Services.RunService then
-                    App.Services.RunService.Heartbeat:Wait()
-                end
-                yieldWaitMs = yieldWaitMs + (os.clock() - waitStartedAt) * 1000
-                yields = yields + 1
-                sliceStartedAt = os.clock()
-            end
+            scanned += 1
             return true
         end
 
@@ -24115,26 +24065,44 @@ do
             end
         end
 
+        local directWorkMs = math.max(0, os.clock() - localWorkStartedAt) * 1000
         local lp = App.State.LocalPlayer
         local pg = lp and lp:FindFirstChildOfClass("PlayerGui")
-        local collectMs = 0
+        local traversalMs = 0
+        local scanStats = nil
         if completed and pg then
-            local collectStartedAt = os.clock()
-            local descendants = pg:GetDescendants()
-            collectMs = (os.clock() - collectStartedAt) * 1000
-            for _, desc in ipairs(descendants) do
-                if not processInstance(desc) then break end
-            end
+            local traversalStartedAt = os.clock()
+            local scanOk, _, stats = App.Utilities.scanDescendantsCooperative(pg, processInstance, {
+                batchSize = 128,
+                maxNodes = 100000,
+                maxSliceMs = 2.5,
+                checkEvery = 16,
+                shouldDescend = function(inst)
+                    -- Never walk the script's own overlay trees; they cannot contain game flash UI.
+                    if App.UI and App.UI.ScreenGui and inst == App.UI.ScreenGui then return false end
+                    if App.Drawing and App.Drawing.drawGui and inst == App.Drawing.drawGui then return false end
+                    return true
+                end,
+                shouldContinue = function()
+                    return App.State.isScriptActive
+                        and isCurrentGen()
+                        and App.State.settings.noFlash == true
+                end,
+            })
+            traversalMs = (os.clock() - traversalStartedAt) * 1000
+            scanStats = stats
+            if not scanOk then completed = false end
         end
 
-        local tailMs = (os.clock() - sliceStartedAt) * 1000
-        totalWorkMs = totalWorkMs + tailMs
-        if tailMs > maxSliceMs then maxSliceMs = tailMs end
+        local workMs = (scanStats and (tonumber(scanStats.workMs) or 0) or 0) + directWorkMs
+        local maxSliceMs = scanStats and (tonumber(scanStats.maxSliceMs) or 0) or directWorkMs
+        local yields = scanStats and (tonumber(scanStats.yields) or 0) or 0
+        local yieldWaitMs = scanStats and (tonumber(scanStats.yieldWaitMs) or 0) or 0
 
         if App.State.debugPerf then
             print(string.format(
-                "[PERF:NOFLASH_SCAN] scanned=%d collect_ms=%.2f work_ms=%.2f max_slice_ms=%.2f yields=%d yield_wait_ms=%.2f wall_ms=%.2f complete=%s",
-                scanned, collectMs, totalWorkMs, maxSliceMs, yields, yieldWaitMs,
+                "[PERF:NOFLASH_SCAN] scanned=%d traversal_wall_ms=%.2f work_ms=%.2f max_slice_ms=%.2f yields=%d yield_wait_ms=%.2f wall_ms=%.2f complete=%s",
+                scanned, traversalMs, workMs, maxSliceMs, yields, yieldWaitMs,
                 (os.clock() - scanStartedAt) * 1000, tostring(completed)
             ))
         end
@@ -24269,7 +24237,7 @@ do
                         end
                     end
                     local aPart = getAimPart(aCached, aChar)
-                    if aCached and aPart and aCached.hum.Health > 0 and (not App.State.settings.teamCheck or App.State.LocalPlayer.Team == nil or App.State.activeTarget.Team ~= App.State.LocalPlayer.Team) then
+                    if aCached and aPart and aCached.hum.Health > 0 and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or App.State.activeTarget.Team ~= App.State.LocalPlayer.Team) then
                         local pos, onScreen = App.State.Camera:WorldToViewportPoint(aPart.Position)
                         if onScreen and pos.Z > 0 then
                             local dist = (mouseLoc - Vector2.new(pos.X, pos.Y)).Magnitude
@@ -24300,7 +24268,7 @@ do
                             end
                             local aimPart = getAimPart(cached, char)
                             if cached and aimPart and cached.hum.Health > 0 then
-                                if not App.State.settings.teamCheck or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team then
+                                if not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team then
                                     local pos, onScreen = App.State.Camera:WorldToViewportPoint(aimPart.Position)
                                     if onScreen and pos.Z > 0 then
                                         local dist = (mouseLoc - Vector2.new(pos.X, pos.Y)).Magnitude
@@ -26482,98 +26450,159 @@ end
 
 if App.State.isWarTycoon then
 modScope:trackTask(spawnSupervised("visuals#1", function()
+    local wasEnabled = false
+    local nextVehicleScanAt = 0
     while isCurrentGen() do
-        if App.State.settings.vehicleEsp then
-            local gs = workspace:FindFirstChild("Game Systems")
-            if gs then
-                local newVehicles = {}
-                local newVehicleCategories = {}
-                local scanned = 0
-                local scanComplete = true
-                local function scan(p, catKey)
-                    local scanOk, scanResult, scanStats = App.Utilities.scanDescendantsCooperative(p, function(obj)
-                        scanned += 1
-                        if obj:IsA("VehicleSeat") then
-                            local mdl = obj:FindFirstAncestorOfClass("Model")
-                            if mdl then
-                                local lowerMdl = string.lower(mdl.Name)
-                                if not string.find(lowerMdl, "ejectiongroup", 1, true)
-                                    and not string.find(lowerMdl, "dronecontroller", 1, true) then
-                                    table.insert(newVehicles, obj)
-                                    newVehicleCategories[obj] = catKey or "vehicle"
+        local enabled = App.State.settings.vehicleEsp == true and App.State.isScriptActive == true
+        if enabled then
+            local now = os.clock()
+            local forceScan = App.State.vehicleEspForceScan == true
+            if not wasEnabled or forceScan or now >= nextVehicleScanAt then
+                wasEnabled = true
+                App.State.vehicleEspForceScan = false
+                local gs = workspace:FindFirstChild("Game Systems")
+                if gs then
+                    local newVehicles = {}
+                    local newVehicleCategories = {}
+                    local newVehicleSet = {}
+                    local pendingVehicles = {}
+                    local pendingVehicleCategories = {}
+                    local pendingVehicleSet = {}
+                    local scanned = 0
+                    local scanComplete = true
+
+                    -- Keep the previous complete snapshot visible during a refresh,
+                    -- but build the next complete snapshot independently.
+                    for _, oldSeat in ipairs(App.State.vehicles or {}) do
+                        if oldSeat and oldSeat.Parent and oldSeat:IsDescendantOf(gs) and not pendingVehicleSet[oldSeat] then
+                            pendingVehicleSet[oldSeat] = true
+                            table.insert(pendingVehicles, oldSeat)
+                            local oldCategory = App.State.vehicleCategories and App.State.vehicleCategories[oldSeat]
+                            if oldCategory then pendingVehicleCategories[oldSeat] = oldCategory end
+                        end
+                    end
+                    App.State.vehicleEspPendingVehicles = pendingVehicles
+                    App.State.vehicleEspPendingCategories = pendingVehicleCategories
+
+                    local function scan(root, catKey)
+                        local scanOk, scanResult, scanStats = App.Utilities.scanDescendantsCooperative(root, function(obj)
+                            scanned += 1
+                            if obj:IsA("VehicleSeat") then
+                                local mdl = obj:FindFirstAncestorOfClass("Model")
+                                if mdl then
+                                    local lowerMdl = string.lower(mdl.Name)
+                                    local supportedVehicle = not string.find(lowerMdl, "ejectiongroup", 1, true)
+                                        and not string.find(lowerMdl, "dronecontroller", 1, true)
+                                    if supportedVehicle then
+                                        if not newVehicleSet[obj] then
+                                            newVehicleSet[obj] = true
+                                            table.insert(newVehicles, obj)
+                                        end
+                                        newVehicleCategories[obj] = catKey or newVehicleCategories[obj] or "vehicle"
+                                        if not pendingVehicleSet[obj] then
+                                            pendingVehicleSet[obj] = true
+                                            table.insert(pendingVehicles, obj)
+                                        end
+                                        pendingVehicleCategories[obj] = newVehicleCategories[obj]
+                                    end
                                 end
                             end
+                        end, {
+                            -- Larger batches reduce the number of scheduler round-trips,
+                            -- while the scanner still yields regularly to avoid frame stalls.
+                            batchSize = 512, maxNodes = 90000,
+                            shouldContinue = function()
+                                return isCurrentGen() and App.State.isScriptActive
+                                    and App.State.settings.vehicleEsp == true and root.Parent ~= nil
+                            end,
+                            onBatch = function(visited)
+                                App.State.vehicleEspScanProgress = { root = root.Name, visited = visited, at = os.clock() }
+                                -- The render loop can draw discovered seats before the full
+                                -- workspace pass has completed, improving first-enable latency.
+                                App.State.vehicleEspPendingVehicles = pendingVehicles
+                                App.State.vehicleEspPendingCategories = pendingVehicleCategories
+                            end,
+                        })
+                        if scanStats then scanned = math.max(scanned, tonumber(scanStats.visited) or scanned) end
+                        if not scanOk then
+                            scanComplete = false
+                            App.Diagnostics.record("warn", "vehicle-esp", "vehicle scan incomplete", {
+                                root = root.Name, reason = tostring(scanResult), visited = scanned,
+                            }, "vehicle-esp-scan-" .. tostring(root.Name), 5)
                         end
-                    end, {
-                        batchSize = 320, maxNodes = 90000,
-                        shouldContinue = function() return isCurrentGen() and App.State.isScriptActive and p.Parent ~= nil end,
-                        onBatch = function(visited)
-                            App.State.vehicleEspScanProgress = { root = p.Name, visited = visited, at = os.clock() }
-                        end,
-                    })
-                    if scanStats then scanned = math.max(scanned, tonumber(scanStats.visited) or scanned) end
-                    if not scanOk then
-                        scanComplete = false
-                        App.Diagnostics.record("warn", "vehicle-esp", "vehicle scan incomplete", {
-                            root = p.Name, reason = tostring(scanResult), visited = scanned,
-                        }, "vehicle-esp-scan-" .. tostring(p.Name), 5)
+                        return scanOk
                     end
-                    return scanOk
-                end
-                
-                local foundSpecific = false
-                local workspaces = {
-                    { name = "Tank Workspace", key = "tank" },
-                    { name = "Plane Workspace", key = "plane" },
-                    { name = "Helicopter Workspace", key = "helicopter" },
-                    { name = "Boat Workspace", key = "boat" },
-                    { name = "Vehicle Workspace", key = "vehicle" },
-                    { name = "Hovercraft Workspace", key = "hovercraft" },
-                }
-                
-                for _, ws in ipairs(workspaces) do
-                    local folder = gs:FindFirstChild(ws.name) or gs:FindFirstChild(string.lower(ws.name))
-                    if folder then 
-                        foundSpecific = true
-                        scan(folder, ws.key)
+
+                    local foundSpecific = false
+                    local workspaces = {
+                        { name = "Tank Workspace", key = "tank" },
+                        { name = "Plane Workspace", key = "plane" },
+                        { name = "Helicopter Workspace", key = "helicopter" },
+                        { name = "Boat Workspace", key = "boat" },
+                        { name = "Vehicle Workspace", key = "vehicle" },
+                        { name = "Hovercraft Workspace", key = "hovercraft" },
+                    }
+
+                    for _, ws in ipairs(workspaces) do
+                        if App.State.settings.vehicleEsp ~= true then
+                            scanComplete = false
+                            break
+                        end
+                        local folder = gs:FindFirstChild(ws.name) or gs:FindFirstChild(string.lower(ws.name))
+                        if folder then
+                            foundSpecific = true
+                            if not scan(folder, ws.key) then
+                                scanComplete = false
+                                break
+                            end
+                        end
                     end
-                end
-                
-                if not foundSpecific then
-                    if os.clock() - (App.State.lastFullVehicleScan or 0) > 10 then
-                        App.State.lastFullVehicleScan = os.clock()
-                        scan(gs, "vehicle")
+
+                    if not foundSpecific and scanComplete then
+                        if os.clock() - (App.State.lastFullVehicleScan or 0) > 10 then
+                            App.State.lastFullVehicleScan = os.clock()
+                            if not scan(gs, "vehicle") then scanComplete = false end
+                        else
+                            newVehicles = App.State.vehicles or {}
+                            newVehicleCategories = App.State.vehicleCategories or {}
+                        end
+                    end
+
+                    if scanComplete and App.State.settings.vehicleEsp == true then
+                        local modelSet = {}
+                        for _, vSeat in ipairs(newVehicles) do
+                            if vSeat and vSeat.Parent then
+                                local mdl = vSeat:FindFirstAncestorOfClass("Model")
+                                if mdl then modelSet[mdl] = true end
+                            end
+                        end
+                        App.State.vehicles = newVehicles
+                        App.State.vehicleCategories = newVehicleCategories
+                        App.State.vehicleModelSet = modelSet
+                        App.State.vehicleEspPendingVehicles = nil
+                        App.State.vehicleEspPendingCategories = nil
+                        App.State.vehicleEspLastScanAt = os.clock()
+                        App.State.vehicleEspLastScanCount = scanned
                     else
-                        newVehicles = App.State.vehicles
-                        newVehicleCategories = App.State.vehicleCategories or {}
+                        -- Discard the partial pass but preserve the previous complete list.
+                        App.State.vehicleEspPendingVehicles = nil
+                        App.State.vehicleEspPendingCategories = nil
+                        App.Diagnostics.record("warn", "vehicle-esp", "kept previous vehicle snapshot after incomplete scan", {
+                            previousCount = #(App.State.vehicles or {}), partialCount = #newVehicles, visited = scanned,
+                        }, "vehicle-esp-partial-snapshot", 5)
                     end
                 end
-                
-                if scanComplete then
-                    local modelSet = {}
-                    for _, vSeat in ipairs(newVehicles) do
-                        if vSeat and vSeat.Parent then
-                            local mdl = vSeat:FindFirstAncestorOfClass("Model")
-                            if mdl then modelSet[mdl] = true end
-                        end
-                    end
-                    App.State.vehicles = newVehicles
-                    App.State.vehicleCategories = newVehicleCategories
-                    App.State.vehicleModelSet = modelSet
-                    App.State.vehicleEspLastScanAt = os.clock()
-                    App.State.vehicleEspLastScanCount = scanned
-                else
-                    -- Keep the previous complete snapshot instead of replacing it
-                    -- with an incomplete list after a streamed scan was interrupted.
-                    App.Diagnostics.record("warn", "vehicle-esp", "kept previous vehicle snapshot after incomplete scan", {
-                        previousCount = #(App.State.vehicles or {}), partialCount = #newVehicles, visited = scanned,
-                    }, "vehicle-esp-partial-snapshot", 5)
-                end
+                nextVehicleScanAt = os.clock() + 3
             end
-            task.wait(App.State.execState.isMobile and 5 or 3)
         else
-            task.wait(App.State.execState.isMobile and 5 or 3)
+            wasEnabled = false
+            App.State.vehicleEspPendingVehicles = nil
+            App.State.vehicleEspPendingCategories = nil
+            nextVehicleScanAt = 0
         end
+        -- Short polling means turning Vehicle ESP on no longer waits for the old
+        -- three-second sleep before its first scan begins.
+        task.wait(0.10)
     end
 end))
 end
@@ -26632,34 +26661,30 @@ local function clearEntityEspGroup(drawingsList)
     end
 end
 
-App.Features.clearAllVehicleEsp = function()
-    for s2, e in pairs(App.State.vehicleDrawings) do
-        pcall(function()
-            for _, k in ipairs({ "box", "text", "healthText", "occText", "occTeam", "tracer" }) do
-                local d = e[k]
-                if d then
-                    pcall(function() d.Visible = false end)
-                    App.Drawing.safeRemove(d)
+App.Features.clearAllVehicleEsp = function(immediate)
+    for seat, entry in pairs(App.State.vehicleDrawings) do
+        local drawings = { entry.box, entry.text, entry.healthText, entry.occText, entry.occTeam, entry.tracer }
+        if immediate == true then
+            for _, drawing in ipairs(drawings) do
+                if drawing then
+                    pcall(function() drawing.Visible = false end)
+                    App.Drawing.safeRemove(drawing)
                 end
             end
-            if e.chams then
-                pcall(function() e.chams.Enabled = false; e.chams.Adornee = nil; e.chams:Destroy() end)
+            if entry.chams then
+                pcall(function() entry.chams.Enabled = false; entry.chams.Adornee = nil; entry.chams:Destroy() end)
             end
-        end)
-        App.State.vehicleDrawings[s2] = nil
+        else
+            queueEspFadeOut(drawings, entry.chams)
+        end
+        App.State.vehicleDrawings[seat] = nil
     end
     table.clear(App.State.vehicleDrawings)
     table.clear(App.State.vehicles)
-    for i = #fadingEspEntries, 1, -1 do
-        local item = fadingEspEntries[i]
-        for _, rec in pairs(item.objs or {}) do
-            local obj = rec.obj or rec
-            pcall(function() if obj then obj.Visible = false end end)
-            App.Drawing.safeRemove(obj)
-        end
-        if item.chams then pcall(function() item.chams.Enabled = false; item.chams:Destroy() end) end
-        table.remove(fadingEspEntries, i)
-    end
+    App.State.vehicleEspPendingVehicles = nil
+    App.State.vehicleEspPendingCategories = nil
+    -- Do not clear fadingEspEntries here: it also contains pending Player ESP
+    -- and entity fades. The vehicle entries queued above finish in the main loop.
 end
 
 local lastSysCheck = 0
@@ -26995,7 +27020,6 @@ local function refreshCachedAdminState(player)
     if wasAdmin ~= isAdmin and App.UI then
         local playerName = player.Name
         if App.UI.updatePlayerRow then pcall(App.UI.updatePlayerRow, playerName) end
-        if App.UI.updateCratePlayerRow then pcall(App.UI.updateCratePlayerRow, playerName) end
         if App.UI.refreshTpToPlayerRow then pcall(App.UI.refreshTpToPlayerRow, playerName) end
     end
 end
@@ -27183,6 +27207,65 @@ local espBBoxScratch = {}
 local chamCandidatesScratch = {}
 local vehicleEspSeenScratch = {}
 local explosiveEspSeenScratch = {}
+
+local playerEspVehicleFolderSpecs = {
+    { name = "Tank Workspace", key = "tank" },
+    { name = "Plane Workspace", key = "plane" },
+    { name = "Helicopter Workspace", key = "helicopter" },
+    { name = "Boat Workspace", key = "boat" },
+    { name = "Vehicle Workspace", key = "vehicle" },
+    { name = "Hovercraft Workspace", key = "hovercraft" },
+}
+local playerEspVehicleSeatCategoryCache = setmetatable({}, { __mode = "k" })
+local function getPlayerEspVehicleSeatCategory(seatPart)
+    if not seatPart or not seatPart:IsA("VehicleSeat") then return nil end
+    local vehicleModel = seatPart:FindFirstAncestorOfClass("Model")
+    if not vehicleModel then return nil end
+    local lowerModelName = string.lower(vehicleModel.Name)
+    if string.find(lowerModelName, "ejectiongroup", 1, true)
+        or string.find(lowerModelName, "dronecontroller", 1, true) then
+        return nil
+    end
+    local pendingCategories = App.State.vehicleEspPendingCategories
+    local currentCategories = App.State.vehicleCategories
+    local mappedCategory = (pendingCategories and pendingCategories[seatPart])
+        or (currentCategories and currentCategories[seatPart])
+    if type(mappedCategory) == "string" then return mappedCategory end
+
+    local cached = playerEspVehicleSeatCategoryCache[seatPart]
+    if cached and cached.folder and cached.folder.Parent and seatPart:IsDescendantOf(cached.folder) then
+        return cached.key
+    end
+    playerEspVehicleSeatCategoryCache[seatPart] = nil
+
+    local gameSystems = workspace:FindFirstChild("Game Systems")
+    if not gameSystems then return nil end
+    for _, spec in ipairs(playerEspVehicleFolderSpecs) do
+        local folder = gameSystems:FindFirstChild(spec.name) or gameSystems:FindFirstChild(string.lower(spec.name))
+        if folder and seatPart:IsDescendantOf(folder) then
+            playerEspVehicleSeatCategoryCache[seatPart] = { key = spec.key, folder = folder }
+            return spec.key
+        end
+    end
+    -- Some vehicle variants are nested directly under Game Systems or use a folder
+    -- name not covered by the category table. Vehicle ESP's fallback scanner treats
+    -- those seats as generic vehicles, so Player ESP must do the same to avoid overlap.
+    if seatPart:IsDescendantOf(gameSystems)
+        or (App.State.vehicleModelSet and App.State.vehicleModelSet[vehicleModel]) then
+        return "vehicle"
+    end
+    return nil
+end
+
+local function shouldSuppressPlayerEspForVehicle(humanoid)
+    if not App.State.settings.vehicleEsp or not humanoid then return false end
+    local seatPart = humanoid.SeatPart
+    if not seatPart or not seatPart:IsA("VehicleSeat") then return false end
+    local category = getPlayerEspVehicleSeatCategory(seatPart)
+    if not category then return false end
+    local filters = App.State.settings.vehicleEspTypes
+    return type(filters) ~= "table" or filters[category] ~= false
+end
 local espBindId = "ESP_MainLoop_" .. App.Services.HttpService:GenerateGUID(false)
 local espMainConn = {}
 function espMainConn:Disconnect()
@@ -27274,10 +27357,35 @@ modScope:trackRenderStep(espBindId)
         local newEspCreatedThisFrame = 0
         for _, player in ipairs(espPlayersService:GetPlayers()) do
             if player == App.State.LocalPlayer then continue end
+            local char = player.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local seatPart = hum and hum.SeatPart
+
+            -- When Vehicle ESP is active, use the vehicle marker for its occupant instead
+            -- of drawing a second Player ESP box over the same vehicle.
+            if shouldSuppressPlayerEspForVehicle(hum) then
+                local existingEsp = App.State.espObjects[player]
+                if existingEsp then
+                    if existingEsp.box then existingEsp.box.Visible = false end
+                    if existingEsp.health then existingEsp.health.Visible = false end
+                    if existingEsp.team then existingEsp.team.Visible = false end
+                    if existingEsp.name then existingEsp.name.Visible = false end
+                    if existingEsp.weapon then existingEsp.weapon.Visible = false end
+                    if existingEsp.dist then existingEsp.dist.Visible = false end
+                    if existingEsp.admin then existingEsp.admin.Visible = false end
+                    if existingEsp.chams then
+                        existingEsp.chams.Adornee = nil
+                        existingEsp.chams.Enabled = false
+                    end
+                end
+                local existingTracer = App.State.tracerObjects[player]
+                if existingTracer then existingTracer.Visible = false end
+                continue
+            end
+
             if not App.State.espObjects[player] then
                 if newEspCreatedThisFrame >= 3 then continue end
-                local pChar = player.Character
-                local pHum = pChar and pChar:FindFirstChild("Humanoid")
+                local pHum = hum
                 if not pHum or pHum.Health <= 0.05 then continue end
                 newEspCreatedThisFrame = newEspCreatedThisFrame + 1
                 App.State.espObjects[player] = {
@@ -27296,42 +27404,24 @@ modScope:trackRenderStep(espBindId)
             local esp = App.State.espObjects[player]
             local tracer = App.State.tracerObjects[player]
             if esp.admin then esp.admin.Visible = false end
-            local char = player.Character
-
-            local isHiddenByVehicle = false
-            if App.State.settings.vehicleEsp and char and char:FindFirstChild("Humanoid") and char.Humanoid.SeatPart and App.State.vehicleDrawings[char.Humanoid.SeatPart] ~= nil then
-                local seatPart = char.Humanoid.SeatPart
-                local vCat = App.State.vehicleCategories and App.State.vehicleCategories[seatPart] or "vehicle"
-                local vTypes = App.State.settings.vehicleEspTypes
-                local vTypeEnabled = type(vTypes) ~= "table" or vTypes[vCat] ~= false
-                local modelSet = vTypeEnabled and App.State.vehicleModelSet or nil
-                if modelSet then
-                    local curMdl = seatPart:FindFirstAncestorOfClass("Model")
-                    while curMdl and curMdl ~= workspace do
-                        if modelSet[curMdl] then
-                            local lowerName = string.lower(curMdl.Name)
-                            if lowerName ~= "ejectiongroup_pilotseat" and not string.find(lowerName, "dronecontroller", 1, true) then
-                                isHiddenByVehicle = true
-                            end
-                            break
-                        end
-                        curMdl = curMdl:FindFirstAncestorOfClass("Model")
-                    end
-                end
-            end
-
+            local head = char and (char:FindFirstChild("Head") or char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso"))
             local rPart = char and char:FindFirstChild("HumanoidRootPart")
-            local head = char and char:FindFirstChild("Head")
-            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if not rPart and hum then rPart = hum.RootPart end
+            if not rPart then rPart = seatPart or head end
+            if not head then head = rPart end
             local rPos = rPart and rPart.Position
             local pDist = rPos and (camPos - rPos).Magnitude or math.huge
-            local withinMaxDist = (pDist <= (App.State.settings.espMaxDist or 1500))
+            -- War Tycoon has no ESP distance slider in its UI. Do not silently hide
+            -- replicated players beyond the generic 1,500-stud default in this build.
+            local isWarTycoonSession = App.State.isWarTycoon == true or game.PlaceId == 4639625707
+            local withinMaxDist = isWarTycoonSession
+                or (pDist <= (App.State.settings.espMaxDist or 1500))
             local inHiddenEspZone = rPos ~= nil
                 and rPos.X >= -2855 and rPos.X <= -2820
                 and rPos.Z >= 16 and rPos.Z <= 52
                 and rPos.Y >= -300 and rPos.Y <= -230
 
-            if withinMaxDist and not inHiddenEspZone and rPart and head and hum and hum.Health > 0.05 and (not App.State.settings.teamCheck or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team) and (player.Team == nil or string.lower(player.Team.Name) ~= "loading") then
+            if withinMaxDist and not inHiddenEspZone and rPart and head and hum and hum.Health > 0.05 and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team) and (player.Team == nil or string.lower(player.Team.Name) ~= "loading") then
                 local tColor = player.Team and player.Team.TeamColor.Color or Color3.fromRGB(255, 60, 60)
                 local tName = player.Team and player.Team.Name or "No Team"
 
@@ -27347,7 +27437,7 @@ modScope:trackRenderStep(espBindId)
                     tracer.Visible = true
                 else tracer.Visible = false end
 
-                if not isHiddenByVehicle then
+                do
                     if App.State.settings.chams then
                         local score
                         if App.State.settings.chamsPriority == "Center" then
@@ -27451,15 +27541,6 @@ modScope:trackRenderStep(espBindId)
                         esp.weapon.Visible = false
                         esp.dist.Visible = false
                     end
-                else
-                    esp.box.Visible = false
-                    esp.health.Visible = false
-                    esp.team.Visible = false
-                    esp.name.Visible = false
-                    esp.weapon.Visible = false
-                    esp.dist.Visible = false
-                    esp.chams.Adornee = nil
-                    esp.chams.Enabled = false
                 end
             else
                 local deadCheckHum = char and char:FindFirstChild("Humanoid")
@@ -27537,8 +27618,10 @@ modScope:trackRenderStep(espBindId)
         if App.State.settings.vehicleEsp then
             local vseen = vehicleEspSeenScratch
             table.clear(vseen)
-            local _vehAllocBudget = 8
-            for _, seat in ipairs(App.State.vehicles) do
+            local _vehAllocBudget = App.State.execState.isMobile and 5 or (estimatedEspFps < 30 and 6 or 16)
+            local visibleVehicleSeats = App.State.vehicleEspPendingVehicles or App.State.vehicles
+            local visibleVehicleCategories = App.State.vehicleEspPendingCategories or App.State.vehicleCategories
+            for _, seat in ipairs(visibleVehicleSeats or {}) do
                 if seat and seat.Parent then
                     local vd = App.State.vehicleDrawings[seat]
                     if not vd then
@@ -27561,7 +27644,7 @@ modScope:trackRenderStep(espBindId)
                     end
                     vseen[seat] = true
                     local okVeh = pcall(function()
-                        local vCat = App.State.vehicleCategories and App.State.vehicleCategories[seat] or "vehicle"
+                        local vCat = visibleVehicleCategories and visibleVehicleCategories[seat] or "vehicle"
                         local vTypes = App.State.settings.vehicleEspTypes
                         if type(vTypes) == "table" and vTypes[vCat] == false then
                             vd.box.Visible = false
@@ -28232,6 +28315,8 @@ App.Modules.run("features/autofarm", function(modScope)
                 munitionsSearchPointIndex = 1,
                 -- Bases that triggered a nearby-player safety escape are skipped temporarily.
                 munitionsIgnoredBases = {},
+                munitionsStealsByBase = {},
+                munitionsCooldownBases = {},
                 munitionsCurrentSourceBaseName = nil,
                 munitionsCurrentSourcePromptPath = nil,
                 safeSpawnTeleported = false,
@@ -28251,8 +28336,66 @@ App.Modules.run("features/autofarm", function(modScope)
             if not savedMunitionsIndex then savedMunitionsIndex = 1 end
             m.munitionsSearchPointIndex = math.clamp(math.floor(savedMunitionsIndex), 1, 4)
             if type(m.munitionsIgnoredBases) ~= "table" then m.munitionsIgnoredBases = {} end
+            if type(m.munitionsStealsByBase) ~= "table" then m.munitionsStealsByBase = {} end
+            if type(m.munitionsCooldownBases) ~= "table" then m.munitionsCooldownBases = {} end
         end
         return m
+    end
+
+    local MUNITIONS_MAX_STEALS_PER_BASE = 10
+    local MUNITIONS_BASE_COOLDOWN_SECONDS = 300
+    local function getMunitionsBaseStealCount(baseName)
+        baseName = baseName ~= nil and tostring(baseName) or nil
+        if not baseName or baseName == "" then return 0 end
+        -- Resolve the shared mode state here instead of capturing the worker-local
+        -- `m`, which is declared later and is not in this helper's lexical scope.
+        local modeState = getModeState("autoMunitions")
+        local counts = modeState.munitionsStealsByBase
+        if type(counts) ~= "table" then
+            counts = {}
+            modeState.munitionsStealsByBase = counts
+        end
+        return math.max(0, math.floor(tonumber(counts[baseName]) or 0))
+    end
+    local function setMunitionsBaseCooldown(baseName, reason)
+        baseName = baseName ~= nil and tostring(baseName) or nil
+        if not baseName or baseName == "" then return nil end
+        local modeState = getModeState("autoMunitions")
+        modeState.munitionsCooldownBases = type(modeState.munitionsCooldownBases) == "table"
+            and modeState.munitionsCooldownBases or {}
+        local expiresAt = os.clock() + MUNITIONS_BASE_COOLDOWN_SECONDS
+        modeState.munitionsCooldownBases[baseName] = expiresAt
+        App.Diagnostics.record("warn", "munitions", "source base placed on five-minute cooldown after ten pickups", {
+            base = baseName, seconds = MUNITIONS_BASE_COOLDOWN_SECONDS, reason = tostring(reason or "pickup_limit"),
+        }, "munitions-pickup-cooldown-" .. baseName, 1)
+        return expiresAt
+    end
+    local function isMunitionsBaseAtLimit(baseName)
+        baseName = baseName ~= nil and tostring(baseName) or nil
+        if not baseName or baseName == "" then return false end
+        local modeState = getModeState("autoMunitions")
+        modeState.munitionsCooldownBases = type(modeState.munitionsCooldownBases) == "table"
+            and modeState.munitionsCooldownBases or {}
+        local now = os.clock()
+        local expiresAt = tonumber(modeState.munitionsCooldownBases[baseName])
+        if expiresAt then
+            if expiresAt > now then return true end
+            modeState.munitionsCooldownBases[baseName] = nil
+            if type(modeState.munitionsStealsByBase) == "table" then
+                modeState.munitionsStealsByBase[baseName] = nil
+            end
+            App.Diagnostics.record("info", "munitions", "source base five-minute cooldown expired", {
+                base = baseName,
+            }, "munitions-pickup-cooldown-expired-" .. baseName, 2)
+            return false
+        end
+        -- Migrate a count left at ten by an earlier build into the timed cooldown,
+        -- rather than leaving that base permanently unavailable.
+        if getMunitionsBaseStealCount(baseName) >= MUNITIONS_MAX_STEALS_PER_BASE then
+            setMunitionsBaseCooldown(baseName, "legacy_limit_migration")
+            return true
+        end
+        return false
     end
 
     local MUNITIONS_BASE_IGNORE_SECONDS = 60
@@ -35890,6 +36033,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
             local ownBaseSourceCount = 0
             local policyProtectedSourceCount = 0
             local ignoredSourceCount = 0
+            local cappedBases = {}
             local indexedCount = 0
             local enabledPromptCount = 0
             local matchedPromptCount = 0
@@ -35924,10 +36068,12 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                         }, "munitions-source-unmapped", 5)
                         continue
                     end
-                    local isOwnBase = ownBaseName ~= nil and tostring(tycoon.Name) == tostring(ownBaseName)
+                    local baseName = tostring(tycoon.Name)
+                    local isOwnBase = ownBaseName ~= nil and baseName == tostring(ownBaseName)
                     local policyProtected = not isOwnBase and isAutoStealProtectedForFarm(tycoon.Name, nil, nil)
                     local protectedBase = isOwnBase or policyProtected
-                    local ignoredUntil = tonumber(m.munitionsIgnoredBases and m.munitionsIgnoredBases[tostring(tycoon.Name)])
+                    local baseLimitReached = isMunitionsBaseAtLimit(baseName)
+                    local ignoredUntil = tonumber(m.munitionsIgnoredBases and m.munitionsIgnoredBases[baseName])
                     local temporarilyIgnored = ignoredUntil ~= nil and ignoredUntil > os.clock()
                     if ignoredUntil ~= nil and not temporarilyIgnored then
                         m.munitionsIgnoredBases[tostring(tycoon.Name)] = nil
@@ -35958,11 +36104,13 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                             end
                         elseif temporarilyIgnored then
                             ignoredSourceCount += 1
+                        elseif baseLimitReached then
+                            cappedBases[baseName] = true
                         else
                             local distance = origin and (part.Position - origin).Magnitude or 0
                             candidates[#candidates + 1] = {
                                 prompt = prompt, part = part, distance = distance,
-                                enabled = prompt.Enabled == true, baseName = tostring(tycoon.Name),
+                                enabled = prompt.Enabled == true, baseName = baseName,
                             }
                         end
                     end
@@ -36010,13 +36158,18 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
             m.lastProtectedSourceCount = protectedSourceCount
             m.lastIgnoredSourceCount = ignoredSourceCount
             m.lastNearbySourceCount = nearbyBlocked
+            local cappedBaseCount = 0
+            for _ in pairs(cappedBases) do cappedBaseCount += 1 end
+            m.lastCappedMunitionsBaseCount = cappedBaseCount
             if not best and nearbyBlocked > 0 then
                 notifyMunitions("Munitions was skipped, other players were nearby", 4, "nearby")
                 App.Diagnostics.record("warn", "munitions", "all eligible sources rejected by nearby-player guard", {
                     indexed = indexedCount, eligible = #candidates, nearby = nearbyBlocked,
                 }, "munitions-all-sources-nearby", 3)
+            elseif not best and cappedBaseCount > 0 then
+                notifyMunitions("Auto Munitions: bases are cooling down for 5 minutes after 10 pickups", 10, "limit")
             elseif not best and policyProtectedSourceCount > 0 then
-                notifyMunitions("Auto Munitions: all detected sources are protected by the whitelist or confirmed friend settings", 10, "missing")
+                notifyMunitions("Auto Munitions: all detected sources are protected by confirmed friend settings", 10, "missing")
             elseif not best and indexedCount == 0 then
                 notifyMunitions("Auto Munitions: no Steal Munitions prompts have loaded yet", 8, "missing")
             end
@@ -36024,7 +36177,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                 indexed = indexedCount, enabled = enabledPromptCount, matched = matchedPromptCount,
                 protected = protectedSourceCount, ownBase = ownBaseSourceCount,
                 policyProtected = policyProtectedSourceCount, ignored = ignoredSourceCount, nearby = nearbyBlocked,
-                eligible = #candidates, found = best ~= nil, team = ownBaseName,
+                cappedBases = cappedBaseCount, eligible = #candidates, found = best ~= nil, team = ownBaseName,
             }, "munitions-source-scan", 4)
             return best, nearbyBlocked > 0
         end
@@ -36036,7 +36189,11 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                 and promptCache.ownTycoon == ownTycoon and (now - promptCache.scannedAt) < 0.65 then
                 local steal, store, money = nil, promptCache.store, promptCache.money
                 if not skipSourceSearch then steal = promptCache.steal end
-                if not (steal and steal.Parent and steal.Enabled) then steal = nil end
+                if not (steal and steal.Parent and steal.Enabled) then
+                    steal = nil
+                elseif isMunitionsBaseAtLimit(getMunitionsBaseNameFromPrompt(steal, tycoonsFolder)) then
+                    steal = nil
+                end
                 if store and not store:IsDescendantOf(ownTycoon or workspace) then store = nil end
                 if money and not money:IsDescendantOf(ownTycoon or workspace) then money = nil end
                 return steal, store, money, promptCache.nearbyBlocked == true
@@ -37154,12 +37311,31 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                         local sourcePart = getPromptBasePart(stealPrompt)
                         if sourcePart and sourcePart.Parent
                             and teleportToPrompt(stealPrompt, "Steal Munitions", hrp, hum, false, true) then
+                            local sourceBaseName = m.munitionsCurrentSourceBaseName
+                                or getMunitionsBaseNameFromPrompt(stealPrompt, getTycoonsFolder())
                             local completed, interrupted = holdStealMunitionsPrompt(stealPrompt, char)
                             -- Do not let an early weld/attachment or an interrupted
                             -- prompt masquerade as a successful pickup. Delivery starts
                             -- only after the complete E hold has finished uninterrupted.
                             local carryConfirmed = completed == true and interrupted ~= true
                             if carryConfirmed then
+                                if sourceBaseName and sourceBaseName ~= "" then
+                                    local newStealCount = math.min(
+                                        getMunitionsBaseStealCount(sourceBaseName) + 1,
+                                        MUNITIONS_MAX_STEALS_PER_BASE
+                                    )
+                                    m.munitionsStealsByBase[sourceBaseName] = newStealCount
+                                    App.Diagnostics.record("info", "munitions", "successful pickup counted against source-base limit", {
+                                        base = sourceBaseName,
+                                        count = newStealCount,
+                                        limit = MUNITIONS_MAX_STEALS_PER_BASE,
+                                        limitReached = newStealCount >= MUNITIONS_MAX_STEALS_PER_BASE,
+                                    }, "munitions-base-steal-count-" .. sourceBaseName, 0.5)
+                                    if newStealCount >= MUNITIONS_MAX_STEALS_PER_BASE then
+                                        setMunitionsBaseCooldown(sourceBaseName, "ten_successful_pickups")
+                                        notifyMunitions("Auto Munitions: " .. sourceBaseName .. " reached 10 pickups; cooldown 5 minutes", 8, "limit")
+                                    end
+                                end
                                 -- A carried payload is a live transaction. Keep ownership while
                                 -- waiting for the own-base collector; otherwise another Auto mode
                                 -- can teleport the player away and strand the munitions.
@@ -38656,6 +38832,8 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                 lastNearbySourceCount = mode.lastNearbySourceCount,
                 lastIgnoredSourceCount = mode.lastIgnoredSourceCount,
                 munitionsIgnoredBases = mode.munitionsIgnoredBases,
+                munitionsStealsByBase = mode.munitionsStealsByBase,
+                munitionsCooldownBases = mode.munitionsCooldownBases,
                 munitionsCurrentSourceBaseName = mode.munitionsCurrentSourceBaseName,
                 lastSourceIndexBuildAt = mode.lastSourceIndexBuildAt,
                 lastSourceIndexBuildCount = mode.lastSourceIndexBuildCount,
@@ -38718,6 +38896,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
         add("Oil station wait is 30 seconds", OIL_SAFE_WAIT_SECONDS == 30, OIL_SAFE_WAIT_SECONDS)
         add("Crate carry wait is 30 seconds", COLLECTIBLE_SAFE_WAIT_SECONDS == 30, COLLECTIBLE_SAFE_WAIT_SECONDS)
         add("Munitions nearby-base ignore is 60 seconds", MUNITIONS_BASE_IGNORE_SECONDS == 60, MUNITIONS_BASE_IGNORE_SECONDS)
+        add("Munitions ten-pick base cooldown is 5 minutes", MUNITIONS_BASE_COOLDOWN_SECONDS == 300, MUNITIONS_BASE_COOLDOWN_SECONDS)
         add("Airdrop oil station wait is 30 seconds", AIRDROP_OIL_SAFE_WAIT_SECONDS == 30, AIRDROP_OIL_SAFE_WAIT_SECONDS)
         add("Munitions worker has unique ID", MODE_TO_WORKER.autoMunitions == "autofarm#7"
             and WORKER_SPECS["autofarm#7"] ~= nil and WORKER_SPECS["autofarm#6"] ~= nil, MODE_TO_WORKER.autoMunitions)
@@ -38973,7 +39152,6 @@ modScope:trackTask(task.spawn(function()
     if App.UI.Windows.TpToPlayerWindow then attachGlow(App.UI.Windows.TpToPlayerWindow) end
     if App.UI.Windows.CustomTpWindow then attachGlow(App.UI.Windows.CustomTpWindow) end
     if App.UI.Windows.WhitelistWindow then attachGlow(App.UI.Windows.WhitelistWindow) end
-    if App.UI.Windows.CrateWhitelistWindow then attachGlow(App.UI.Windows.CrateWhitelistWindow) end
     if App.UI.Windows.PlayerSpyWindow then attachGlow(App.UI.Windows.PlayerSpyWindow) end
     if App.UI.Windows.KillAuraEnemiesWindow then attachGlow(App.UI.Windows.KillAuraEnemiesWindow) end
     if App.UI.Windows.PublicServerListWindow then attachGlow(App.UI.Windows.PublicServerListWindow) end
@@ -39118,7 +39296,7 @@ do
         local center = Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2)
         
         for _, plr in ipairs(App.Services.Players:GetPlayers()) do
-            if plr ~= App.State.LocalPlayer and plr.Character and (not App.State.settings.teamCheck or App.State.LocalPlayer.Team == nil or plr.Team ~= App.State.LocalPlayer.Team) and not App.State.settings.whitelist[plr.Name] then
+            if plr ~= App.State.LocalPlayer and plr.Character and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or plr.Team ~= App.State.LocalPlayer.Team) and not App.State.settings.whitelist[plr.Name] then
                 local head = plr.Character:FindFirstChild("Head")
                 local hum = plr.Character:FindFirstChildOfClass("Humanoid")
                 
@@ -39351,15 +39529,13 @@ do
                 local delta = hp - origin
                 local dist = delta.Magnitude
                 local dir = dist > 0 and delta.Unit or Vector3.new(0, 0, 1)
-                local rawSpeed = type(args[6]) == "table" and tonumber(args[6].BSpeed) or nil
-                local bspeed = (rawSpeed and rawSpeed > 0) and rawSpeed or 2500
-                local tt = dist / bspeed
-
+                -- Match the BulletHit path shape used by the local shooter:
+                -- both entries carry origin, direction and full travelled distance.
                 args[2] = head
                 args[3] = vecCreate(hp.X, hp.Y, hp.Z)
                 args[4] = {
-                    { vecCreate(origin.X, origin.Y, origin.Z), vecCreate(dir.X, dir.Y, dir.Z), 0 },
-                    { vecCreate(hp.X, hp.Y, hp.Z), vecCreate(dir.X, dir.Y, dir.Z), tt },
+                    { vecCreate(origin.X, origin.Y, origin.Z), vecCreate(dir.X, dir.Y, dir.Z), dist },
+                    { vecCreate(origin.X, origin.Y, origin.Z), vecCreate(dir.X, dir.Y, dir.Z), dist },
                 }
                 args[5] = vecCreate(0, 1, 0)
 
@@ -39379,7 +39555,7 @@ do
     local weaponSnapshots = setmetatable({}, { __mode = "k" })
     local runtimeAmmoValueSnapshots = setmetatable({}, { __mode = "k" })
     local runtimeAmmoAttributeSnapshots = setmetatable({}, { __mode = "k" })
-    local RAYGUN_FIRE_RATE = 12000
+    local RAYGUN_FIRE_RATE = 2400
     local INFINITE_AMMO_VALUE = 999999
 
     local RECOIL_FIELDS = {
@@ -39406,7 +39582,7 @@ do
     local RAYGUN_FIELDS = {
         FireRate = RAYGUN_FIRE_RATE, ShootRate = RAYGUN_FIRE_RATE,
         RoundsPerMinute = RAYGUN_FIRE_RATE,
-        FireInterval = 0.001, ShotDelay = 0.001,
+        FireInterval = 0.025, ShotDelay = 0.025,
     }
 
     local function snapField(snap, tbl, key)
@@ -39729,7 +39905,7 @@ do
                             if not isCurrentGen() or App.State.execState.isSimpleMode or not App.State.settings.rageGunKillAura then break end
                             if player ~= App.State.LocalPlayer
                                 and (not App.State.shared.isKillAuraEnemySelected or App.State.shared.isKillAuraEnemySelected(player))
-                                and (not App.State.settings.teamCheck or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team)
+                                and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team)
                                 and (not App.State.settings.whitelist or not App.State.settings.whitelist[player.Name]) then
                                 local char = player.Character
                                 if char and not char:FindFirstChildOfClass("ForceField") then
@@ -39739,7 +39915,7 @@ do
                                         local dist = ((myRoot :: any).Position - (targetPart :: any).Position).Magnitude
                                         if dist <= 2500 then
                                             shootTarget(targetPart)
-                                            task.wait(App.State.settings.rageRaygun == true and 0.01 or 0.05)
+                                            task.wait(App.State.settings.rageRaygun == true and 0.025 or 0.05)
                                         end
                                     end
                                 end
@@ -39861,7 +40037,7 @@ end
         for _, plr in ipairs(App.Services.Players:GetPlayers()) do
             if plr ~= App.State.LocalPlayer
                 and plr.Character
-                and (not App.State.settings.teamCheck or App.State.LocalPlayer.Team == nil or plr.Team ~= App.State.LocalPlayer.Team)
+                and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or plr.Team ~= App.State.LocalPlayer.Team)
                 and (not App.State.settings.whitelist or not App.State.settings.whitelist[plr.Name])
                 and not plr.Character:FindFirstChildOfClass("ForceField") then
                 local thrp = plr.Character:FindFirstChild("HumanoidRootPart")
@@ -40106,7 +40282,7 @@ end
         for _, p in ipairs(App.Services.Players:GetPlayers()) do
             if p ~= App.State.LocalPlayer
                 and p.Character
-                and (not App.State.settings.teamCheck or App.State.LocalPlayer.Team == nil or p.Team ~= App.State.LocalPlayer.Team)
+                and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or p.Team ~= App.State.LocalPlayer.Team)
                 and (not App.State.settings.whitelist or not App.State.settings.whitelist[p.Name])
                 and not p.Character:FindFirstChildOfClass("ForceField") then
                 local phrp = p.Character:FindFirstChild("HumanoidRootPart")
@@ -40127,7 +40303,7 @@ end
                         local ownerName = v:GetAttribute("Owner")
                         if ownerName ~= App.State.LocalPlayer.Name
                             and (not ownerName or not App.State.settings.whitelist or not App.State.settings.whitelist[ownerName])
-                            and (not App.State.settings.teamCheck or not App.State.LocalPlayer.Team or v:GetAttribute("Team") ~= App.State.LocalPlayer.Team.Name) then
+                            and (not App.Utilities.shouldApplyCombatTeamCheck() or not App.State.LocalPlayer.Team or v:GetAttribute("Team") ~= App.State.LocalPlayer.Team.Name) then
                             local p = v:IsA("Model") and (v.PrimaryPart or v:FindFirstChildWhichIsA("BasePart")) or v
                             if p and p:IsA("BasePart") then
                                 local d = (hrp.Position - p.Position).Magnitude
@@ -40256,7 +40432,7 @@ App.Modules.run("features/simple_gun_kill_aura", function(modScope)
                             if not isCurrentGen() or handle.cancelled or not App.State.execState.isSimpleMode or not App.State.settings.rageGunKillAura then break end
                             if player ~= App.State.LocalPlayer
                                 and (not App.State.shared.isKillAuraEnemySelected or App.State.shared.isKillAuraEnemySelected(player))
-                                and (not App.State.settings.teamCheck or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team)
+                                and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team)
                                 and (not App.State.settings.whitelist or not App.State.settings.whitelist[player.Name]) then
                                 local char = player.Character
                                 if char and not char:FindFirstChildOfClass("ForceField") then
