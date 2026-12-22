@@ -1,5 +1,5 @@
--- v2.1 beta 6
-local SCRIPT_VERSION = "v2.1 beta 6"
+-- v2.1 beta 10
+local SCRIPT_VERSION = "v2.1 beta 10"
 local App = {
     SCRIPT_VERSION = SCRIPT_VERSION,
     Services = {},
@@ -2330,6 +2330,8 @@ do
     end)
     drawGui.IgnoreGuiInset = true
     drawGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    drawGui.DisplayOrder = 10000
+    drawGui.Enabled = true
     pcall(function() if sharedEnv and sharedEnv.syn and sharedEnv.syn.protect_gui then sharedEnv.syn.protect_gui(drawGui) end end)
     local drawOk = pcall(function()
         if gethui and gethui() then
@@ -6373,7 +6375,7 @@ HeaderVersion.Name = "HeaderVersion"
 HeaderVersion.Size = UDim2.new(0, 110, 0, 12)
 HeaderVersion.Position = UDim2.new(0, 96, 0, 16)
 HeaderVersion.BackgroundTransparency = 1
-HeaderVersion.Text = App.SCRIPT_VERSION or "v2.1 beta 6"
+HeaderVersion.Text = App.SCRIPT_VERSION or "v2.1 beta 10"
 HeaderVersion.TextColor3 = App.UI.Theme.TextSub
 HeaderVersion.TextTransparency = 0.35
 HeaderVersion.Font = Enum.Font.GothamMedium
@@ -12579,45 +12581,98 @@ do
         local ndInfoClosing = false
         local ndInfoAnimToken = 0
 
-        local function bindNDButtonMotion(btn, hoverBgTrans, baseBgTrans, scaleObj, hoverScale)
+        local activeNDButtonPresses = setmetatable({}, { __mode = "k" })
+        local function bindNDButtonMotion(btn, hoverBgTrans, baseBgTrans, scaleObj, hoverScale, strokeObj)
             if not btn then return end
-            local isCentered = (math.abs(btn.AnchorPoint.X - 0.5) < 0.01) and (math.abs(btn.AnchorPoint.Y - 0.5) < 0.01)
-            local useScale = (isCentered and scaleObj ~= nil)
-            local sc = useScale and scaleObj or nil
-            local hS = useScale and ((btn.Size.X.Scale >= 0.9) and 1 or (hoverScale or 1.02)) or 1
+            local scaleTarget = (btn.Size.X.Scale >= 0.9) and 1 or (hoverScale or 1.02)
+            local state = {
+                hovered = false, pressed = false,
+                baseBg = baseBgTrans, hoverBg = hoverBgTrans,
+                scale = scaleObj, hoverScale = scaleTarget, stroke = strokeObj,
+            }
+            activeNDButtonPresses[btn] = state
+
+            local function renderState(quick)
+                if not btn.Parent then return end
+                local bgTarget = state.pressed and ((hoverBgTrans ~= nil) and math.max(0, hoverBgTrans - 0.14) or nil)
+                    or (state.hovered and hoverBgTrans or baseBgTrans)
+                local duration = quick and 0.08 or 0.14
+                if bgTarget ~= nil then
+                    TweenService:Create(btn, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                        BackgroundTransparency = bgTarget,
+                    }):Play()
+                end
+                if strokeObj and strokeObj.Parent then
+                    local strokeTransparency = state.pressed and 0 or (state.hovered and 0.02 or 0.45)
+                    local strokeThickness = state.pressed and 1.7 or (state.hovered and 1.4 or 1)
+                    TweenService:Create(strokeObj, TweenInfo.new(duration), {
+                        Transparency = strokeTransparency,
+                        Thickness = strokeThickness,
+                    }):Play()
+                end
+                if scaleObj and scaleObj.Parent then
+                    local targetScale = state.pressed and 0.94 or (state.hovered and scaleTarget or 1)
+                    TweenService:Create(scaleObj, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                        Scale = targetScale,
+                    }):Play()
+                end
+            end
+
             table.insert(App.State.scriptConnections, btn.MouseEnter:Connect(function()
-                if hoverBgTrans ~= nil then
-                    TweenService:Create(btn, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = hoverBgTrans }):Play()
-                end
-                if useScale and sc then
-                    TweenService:Create(sc, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = hS }):Play()
-                end
+                state.hovered = true
+                renderState(false)
             end))
             table.insert(App.State.scriptConnections, btn.MouseLeave:Connect(function()
-                if baseBgTrans ~= nil then
-                    TweenService:Create(btn, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = baseBgTrans }):Play()
-                end
-                if useScale and sc then
-                    TweenService:Create(sc, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 1 }):Play()
-                end
+                state.hovered = false
+                state.pressed = false
+                activeNDButtonPresses[btn] = nil
+                renderState(false)
             end))
             table.insert(App.State.scriptConnections, btn.MouseButton1Down:Connect(function()
-                if hoverBgTrans ~= nil then
-                    TweenService:Create(btn, TweenInfo.new(0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = math.max(0, hoverBgTrans - 0.10) }):Play()
-                end
-                if useScale and sc then
-                    TweenService:Create(sc, TweenInfo.new(0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 0.94 }):Play()
-                end
+                state.pressed = true
+                activeNDButtonPresses[btn] = state
+                renderState(true)
             end))
             table.insert(App.State.scriptConnections, btn.MouseButton1Up:Connect(function()
-                if hoverBgTrans ~= nil then
-                    TweenService:Create(btn, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = hoverBgTrans }):Play()
-                end
-                if useScale and sc then
-                    TweenService:Create(sc, TweenInfo.new(0.12, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = hS }):Play()
-                end
+                state.pressed = false
+                activeNDButtonPresses[btn] = nil
+                renderState(false)
             end))
         end
+
+        -- MouseButton1Up is not guaranteed when the pointer is released outside a
+        -- button. Reset all transient visuals on the actual input release as well.
+        table.insert(App.State.scriptConnections, UserInputService.InputEnded:Connect(function(input)
+            if input.UserInputType ~= Enum.UserInputType.MouseButton1
+                and input.UserInputType ~= Enum.UserInputType.Touch then return end
+            for button, state in pairs(activeNDButtonPresses) do
+                if button and button.Parent and state then
+                    state.pressed = false
+                    local bgTarget = state.hovered and state.hoverBg or nil
+                    if bgTarget == nil then
+                        -- The base values are stored on the state by each helper call.
+                        bgTarget = state.baseBg
+                    end
+                    if bgTarget ~= nil then
+                        TweenService:Create(button, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                            BackgroundTransparency = bgTarget,
+                        }):Play()
+                    end
+                    if state.stroke and state.stroke.Parent then
+                        TweenService:Create(state.stroke, TweenInfo.new(0.12), {
+                            Transparency = state.hovered and 0.02 or 0.45,
+                            Thickness = state.hovered and 1.4 or 1,
+                        }):Play()
+                    end
+                    if state.scale and state.scale.Parent then
+                        TweenService:Create(state.scale, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                            Scale = state.hovered and state.hoverScale or 1,
+                        }):Play()
+                    end
+                end
+                activeNDButtonPresses[button] = nil
+            end
+        end))
 
         bindNDButtonMotion(ndInfoClose, 0.0, 0.12, nil, 1.04)
         bindNDButtonMotion(ndInfoExtraBtn, 0.0, 0.10, nil, 1.03)
@@ -14047,22 +14102,7 @@ do
                 ch.Parent = btn
             end
 
-            table.insert(App.State.scriptConnections, btn.MouseEnter:Connect(function()
-                TweenService:Create(btn, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 0.34 }):Play()
-                TweenService:Create(bs, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Transparency = 0.02, Thickness = 1.4 }):Play()
-            end))
-            table.insert(App.State.scriptConnections, btn.MouseLeave:Connect(function()
-                TweenService:Create(btn, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 0.72 }):Play()
-                TweenService:Create(bs, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Transparency = 0.45, Thickness = 1 }):Play()
-            end))
-            table.insert(App.State.scriptConnections, btn.MouseButton1Down:Connect(function()
-                TweenService:Create(btn, TweenInfo.new(0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 0.20 }):Play()
-                TweenService:Create(bs, TweenInfo.new(0.08, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Transparency = 0.0, Thickness = 1.6 }):Play()
-            end))
-            table.insert(App.State.scriptConnections, btn.MouseButton1Up:Connect(function()
-                TweenService:Create(btn, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { BackgroundTransparency = 0.34 }):Play()
-                TweenService:Create(bs, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Transparency = 0.02, Thickness = 1.4 }):Play()
-            end))
+            bindNDButtonMotion(btn, 0.34, 0.72, nil, 1, bs)
             table.insert(App.State.scriptConnections, btn.MouseButton1Click:Connect(function()
                 if onClick then pcall(onClick) end
             end))
@@ -14194,18 +14234,7 @@ do
                 chip.Parent = wrap
 
                 local chipScale = Instance.new("UIScale"); chipScale.Scale = 1; chipScale.Parent = chip
-                table.insert(App.State.scriptConnections, chip.MouseEnter:Connect(function()
-                    TweenService:Create(chipScale, TweenInfo.new(0.12), { Scale = 1.04 }):Play()
-                end))
-                table.insert(App.State.scriptConnections, chip.MouseLeave:Connect(function()
-                    TweenService:Create(chipScale, TweenInfo.new(0.12), { Scale = 1 }):Play()
-                end))
-                table.insert(App.State.scriptConnections, chip.MouseButton1Down:Connect(function()
-                    TweenService:Create(chipScale, TweenInfo.new(0.08), { Scale = 0.94 }):Play()
-                end))
-                table.insert(App.State.scriptConnections, chip.MouseButton1Up:Connect(function()
-                    TweenService:Create(chipScale, TweenInfo.new(0.12, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1.04 }):Play()
-                end))
+                bindNDButtonMotion(chip, 0.1, 0.1, chipScale, 1.04)
 
                 if it.medalWarn then
                     local wb = Instance.new("TextButton")
@@ -14391,8 +14420,11 @@ do
 
         table.insert(App.State.scriptConnections, UserInputService.InputBegan:Connect(function(input, gp)
             if not App.State.isScriptActive then return end
+            -- Classic bind capture owns the input whenever its picker is active.
+            if App.State.activeBindBtn then return end
             if listeningBindBtn then
                 if input.UserInputType == Enum.UserInputType.Keyboard then
+                    App.State._ndBindCaptureConsumed = true
                     local kc = input.KeyCode
                     local targetKey = listeningBindBtn.key
                     if kc == Enum.KeyCode.Escape or kc == Enum.KeyCode.Backspace then
@@ -14412,23 +14444,30 @@ do
                 end
                 return
             end
-            if gp or not dockActive then return end
+            if not dockActive then return end
             if UserInputService:GetFocusedTextBox() ~= nil then return end
             if input.UserInputType == Enum.UserInputType.Keyboard then
                 local kc = input.KeyCode
                 for bKey, toggleKey in pairs(ndCustomBindTargets) do
                     if App.State.settings.binds[bKey] == kc then
                         -- Let Classic InputBegan handle keys that have Classic UI updaters so they never double-toggle
-                        if bKey == "hideScriptInterface" and App.UI.setInterfaceHidden then
+                        if bKey == "hideScriptInterface" and App.UI.setInterfaceHidden
+                            and not (App.State.uiUpdaters and App.State.uiUpdaters[toggleKey]) then
                             local newState = not (App.State.settings.hideScriptInterface == true)
                             App.UI.setInterfaceHidden(newState)
                             for _, fn in ipairs(ndToggleVisuals.hideScriptInterface or {}) do pcall(fn, newState, false) end
                         elseif not (App.State.uiUpdaters and App.State.uiUpdaters[toggleKey]) and toggleKey and App.State.settings[toggleKey] ~= nil then
-                            local newState = not (App.State.settings[toggleKey] == true)
+                            local oldState = App.State.settings[toggleKey] == true
+                            local newState = not oldState
                             App.State.settings[toggleKey] = newState
-                            for _, fn in ipairs(ndToggleVisuals[toggleKey] or {}) do pcall(fn, newState, false) end
+                            local okVisual = true
+                            for _, fn in ipairs(ndToggleVisuals[toggleKey] or {}) do
+                                local okFn = pcall(fn, newState, false)
+                                if not okFn then okVisual = false end
+                            end
+                            if not okVisual then App.State.settings[toggleKey] = oldState end
                             if App.UI.sendBindNotification then
-                                App.UI.sendBindNotification(tostring(bKey), newState)
+                                pcall(App.UI.sendBindNotification, tostring(bKey), App.State.settings[toggleKey])
                             end
                         end
                     end
@@ -14569,7 +14608,7 @@ do
                 verLbl.Size = UDim2.new(0, 100, 1, 0)
                 verLbl.Position = UDim2.new(0, 34, 0, 0)
                 verLbl.BackgroundTransparency = 1
-                verLbl.Text = App.SCRIPT_VERSION or "v2.1 beta 6"
+                verLbl.Text = App.SCRIPT_VERSION or "v2.1 beta 10"
                 verLbl.TextColor3 = Color3.fromRGB(165, 180, 205)
                 verLbl.Font = Enum.Font.GothamBold
                 verLbl.TextSize = 11
@@ -16215,6 +16254,14 @@ do
                 createNDButton(mainScroll, "Reset All Binds (Keep Menu K)", accent, function()
                     table.clear(App.State.settings.binds)
                     App.State.settings.binds.menuKey = Enum.KeyCode.K
+                    for bindKey, buttons in pairs(ndBindButtons) do
+                        local bindText = formatKeyCode(App.State.settings.binds[bindKey])
+                        for _, bindButton in ipairs(buttons) do
+                            if bindButton and bindButton.Parent then bindButton.Text = bindText end
+                        end
+                        local updater = App.State.uiUpdaters and App.State.uiUpdaters["bind_" .. bindKey]
+                        if updater then pcall(updater) end
+                    end
                 end)
 
             elseif def.key == "Rage" then
@@ -17984,11 +18031,18 @@ do
 
         App.UI.setNewDesign = function(enabled)
             enabled = (enabled == true)
-            if App.State.execState.isMobile or App.State.execState.isSimpleMode then enabled = false end
+            if App.State.execState.isMobile then enabled = false end
             if App.UI._settingNewDesign then return end
             App.UI._settingNewDesign = true
             App.State.settings.newDesign = enabled
             dockActive = enabled
+            if not enabled and listeningBindBtn then
+                local pending = listeningBindBtn
+                listeningBindBtn = nil
+                if pending.btn and pending.btn.Parent then
+                    pending.btn.Text = formatKeyCode(App.State.settings.binds[pending.key])
+                end
+            end
             barVisible = true
             activeDragState = nil
             syncDevPanelHost(enabled)
@@ -19320,9 +19374,31 @@ do
             end
         end
 
-        local newDrawing = (Drawing and Drawing.new) or function(cls) return App.Drawing.createDrawing(cls, {}) end
+        local function newDrawing(class)
+            -- Keep the executor's native Drawing renderer as the primary path.
+            -- Its pixel sizing matches the original crosshair; the ScreenGui adapter
+            -- is only a fallback for environments without a working Drawing API.
+            local drawingApi = Drawing and Drawing.new
+            if type(drawingApi) == "function" then
+                local okNative, nativeDrawing = pcall(drawingApi, class)
+                if okNative and nativeDrawing then
+                    return nativeDrawing
+                end
+            end
+
+            local okAdapter, adapterDrawing = pcall(App.Drawing.createDrawing, class, {})
+            if okAdapter and adapterDrawing then
+                pcall(function() adapterDrawing.ZIndex = 1000 end)
+                return adapterDrawing
+            end
+
+            warn("[crosshair] failed to create " .. tostring(class)
+                .. ": " .. tostring(adapterDrawing))
+            return nil
+        end
         local crosshairDrawings = {}
         local currentAlpha = 0
+        local lastCrosshairBuildAttemptAt = 0
         local function clearCrosshair()
             for _, d in pairs(crosshairDrawings) do
                 pcall(function() d.Visible = false; d:Remove() end)
@@ -19537,7 +19613,13 @@ do
 
         local lastViewportSize = nil
         local function rebuildCrosshairDrawings()
+            lastCrosshairBuildAttemptAt = os.clock()
             clearCrosshair()
+            pcall(function()
+                if App.Drawing and App.Drawing.drawGui and App.Drawing.drawGui.Parent then
+                    App.Drawing.drawGui.Enabled = true
+                end
+            end)
             if not App.State.settings.ca_enabled then
                 currentAlpha = 0
                 restoreInGameCrosshair()
@@ -19553,8 +19635,9 @@ do
 
             local function addLine(from, to, th)
                 local l = newDrawing("Line")
+                if not l then return end
                 l.From = center + from; l.To = center + to
-                l.Color = color; l.Thickness = th; l.Transparency = currentAlpha; l.Visible = visNow
+                l.Color = color; l.Thickness = th; l.Transparency = currentAlpha; l.ZIndex = 1000; l.Visible = visNow
                 table.insert(crosshairDrawings, l)
             end
 
@@ -19562,14 +19645,18 @@ do
             local t = App.State.settings.ca_type
             if t == "Dot" then
                 local dot = newDrawing("Circle")
-                dot.Position = center; dot.Radius = s / 3; dot.Color = color
-                dot.Filled = true; dot.Transparency = currentAlpha; dot.Visible = visNow
-                table.insert(crosshairDrawings, dot)
+                if dot then
+                    dot.Position = center; dot.Radius = s / 3; dot.Color = color
+                    dot.Filled = true; dot.Transparency = currentAlpha; dot.ZIndex = 1000; dot.Visible = visNow
+                    table.insert(crosshairDrawings, dot)
+                end
             elseif t == "— · —" then
                 local dot = newDrawing("Circle")
-                dot.Position = center; dot.Radius = s / 5; dot.Color = color
-                dot.Filled = true; dot.Transparency = currentAlpha; dot.Visible = visNow
-                table.insert(crosshairDrawings, dot)
+                if dot then
+                    dot.Position = center; dot.Radius = s / 5; dot.Color = color
+                    dot.Filled = true; dot.Transparency = currentAlpha; dot.ZIndex = 1000; dot.Visible = visNow
+                    table.insert(crosshairDrawings, dot)
+                end
                 addLine(Vector2.new(-s * 1.5, 0), Vector2.new(-s * 0.5, 0), 2)
                 addLine(Vector2.new(s * 0.5, 0), Vector2.new(s * 1.5, 0), 2)
             elseif t == "Cross" then
@@ -19585,16 +19672,20 @@ do
                 addLine(Vector2.new(-s * 0.8, s * 0.8), Vector2.new(s * 0.8, -s * 0.8), 2)
             elseif t == "Square" then
                 local sq = newDrawing("Square")
-                sq.Size = Vector2.new(s * 1.2, s * 1.2)
-                sq.Position = center - Vector2.new(s * 0.6, s * 0.6)
-                sq.Color = color; sq.Thickness = 2
-                sq.Filled = false; sq.Transparency = currentAlpha; sq.Visible = visNow
-                table.insert(crosshairDrawings, sq)
+                if sq then
+                    sq.Size = Vector2.new(s * 1.2, s * 1.2)
+                    sq.Position = center - Vector2.new(s * 0.6, s * 0.6)
+                    sq.Color = color; sq.Thickness = 2
+                    sq.Filled = false; sq.Transparency = currentAlpha; sq.ZIndex = 1000; sq.Visible = visNow
+                    table.insert(crosshairDrawings, sq)
+                end
             elseif t == "Circle" then
                 local circ = newDrawing("Circle")
-                circ.Position = center; circ.Radius = s * 0.8; circ.Color = color
-                circ.Thickness = 2; circ.Filled = false; circ.Transparency = currentAlpha; circ.Visible = visNow
-                table.insert(crosshairDrawings, circ)
+                if circ then
+                    circ.Position = center; circ.Radius = s * 0.8; circ.Color = color
+                    circ.Thickness = 2; circ.Filled = false; circ.Transparency = currentAlpha; circ.ZIndex = 1000; circ.Visible = visNow
+                    table.insert(crosshairDrawings, circ)
+                end
             end
         end
 
@@ -19625,7 +19716,8 @@ do
             if not App.State.isScriptActive or not isCurrentGen() then return end
             if App.State.settings.ca_enabled then
                 local cam = App.State.Camera or workspace.CurrentCamera
-                if #crosshairDrawings == 0 or (cam and (not lastViewportSize or cam.ViewportSize ~= lastViewportSize)) then
+                local viewportChanged = cam and (not lastViewportSize or cam.ViewportSize ~= lastViewportSize)
+                if viewportChanged or (#crosshairDrawings == 0 and os.clock() - lastCrosshairBuildAttemptAt >= 0.75) then
                     rebuildCrosshairDrawings()
                 end
                 local isFirstPerson = false
@@ -19635,9 +19727,11 @@ do
                     local mouseLocked = App.Services.UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
                     isFirstPerson = lockFirst or camDist <= 1.35 or (camDist <= 1.8 and mouseLocked)
                 end
-                -- In a vehicle, never draw the custom reticle, even if the camera is in first person.
+                -- Show the custom reticle only in first person unless the user
+                -- explicitly enables the always-show option. Never show it in vehicles.
                 local isInVehicle = isPlayerSeatedInVehicle()
-                local showCustomCrosshair = (isFirstPerson or App.State.settings.ca_alwaysShow == true) and not isInVehicle
+                local showCustomCrosshair = (isFirstPerson or App.State.settings.ca_alwaysShow == true)
+                    and not isInVehicle and #crosshairDrawings > 0
                 isCustomCrosshairActiveNow = showCustomCrosshair
                 local targetAlpha = showCustomCrosshair and 1 or 0
                 local fadeSpeed = (targetAlpha > currentAlpha) and 8 or 14
@@ -19662,7 +19756,7 @@ do
                 local menuOpen = App.UI.Frame and App.UI.Frame.Visible
                 -- Custom FOV must not hide a cursor the game has chosen to show.
                 -- If the game itself has already disabled its icon, we leave it disabled.
-                local wantHideIcon = showCustomCrosshair and targetAlpha == 1 and not menuOpen
+                local wantHideIcon = isFirstPerson and showCustomCrosshair and targetAlpha == 1 and not menuOpen
                     and not App.State.settings.customFovToggle
                 local uis = App.Services.UserInputService
                 if wantHideIcon then
@@ -24049,7 +24143,12 @@ do
                 completed = false
                 return false
             end
-            suppressFlashInstance(inst)
+            -- Only these classes can carry effects or visible flash UI; skip
+            -- generic PlayerGui metadata objects to keep the startup pass cheap.
+            if inst:IsA("ColorCorrectionEffect") or inst:IsA("BlurEffect") or inst:IsA("BloomEffect")
+                or inst:IsA("ScreenGui") or inst:IsA("GuiObject") then
+                suppressFlashInstance(inst)
+            end
             scanned += 1
             return true
         end
@@ -24073,15 +24172,18 @@ do
         if completed and pg then
             local traversalStartedAt = os.clock()
             local scanOk, _, stats = App.Utilities.scanDescendantsCooperative(pg, processInstance, {
-                batchSize = 128,
+                batchSize = 64,
                 maxNodes = 100000,
-                maxSliceMs = 2.5,
-                checkEvery = 16,
+                maxSliceMs = 1.75,
+                checkEvery = 8,
                 shouldDescend = function(inst)
                     -- Never walk the script's own overlay trees; they cannot contain game flash UI.
                     if App.UI and App.UI.ScreenGui and inst == App.UI.ScreenGui then return false end
                     if App.Drawing and App.Drawing.drawGui and inst == App.Drawing.drawGui then return false end
-                    return true
+                    if inst:IsA("ViewportFrame") then return false end
+                    -- Traverse only GUI containers and plain Folders, not metadata,
+                    -- scripts, models, or layout/constraint objects.
+                    return inst:IsA("LayerCollector") or inst:IsA("GuiObject") or inst:IsA("Folder")
                 end,
                 shouldContinue = function()
                     return App.State.isScriptActive
@@ -24769,11 +24871,16 @@ end
 do
     modScope:trackConn(App.Services.UserInputService.InputBegan:Connect(function(input, gpe)
         if not App.State.isScriptActive or not isCurrentGen() then return end
+        if App.State._ndBindCaptureConsumed then
+            App.State._ndBindCaptureConsumed = false
+            return
+        end
         if App.State.activeBindBtn then
             if App.UI.Frame and not App.UI.Frame.Visible then
                 local prevKey = App.State.activeBindBtn.key
                 App.State.activeBindBtn = nil
-                if App.State.uiUpdaters["bind_" .. prevKey] then App.State.uiUpdaters["bind_" .. prevKey]() end
+                if App.State.uiUpdaters["bind_" .. prevKey] then pcall(App.State.uiUpdaters["bind_" .. prevKey]) end
+                return
             end
         end
         if App.State.activeBindBtn then
@@ -24786,7 +24893,7 @@ do
                     -- Allow binding multiple actions to the same key cleanly
                     App.State.settings.binds[targetKey] = input.KeyCode
                 end
-                if App.State.uiUpdaters["bind_"..targetKey] then App.State.uiUpdaters["bind_"..targetKey]() end
+                if App.State.uiUpdaters["bind_"..targetKey] then pcall(App.State.uiUpdaters["bind_"..targetKey]) end
                 App.State.activeBindBtn = nil
                 return
             else
@@ -24796,33 +24903,39 @@ do
 
         local isKeyInput = input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown
         local textBoxFocused = (App.Services.UserInputService:GetFocusedTextBox() ~= nil)
-        if not gpe and not textBoxFocused and isKeyInput then
+        if not textBoxFocused and isKeyInput then
             for key, bindCode in pairs(App.State.settings.binds) do
                 local matched = typeof(bindCode) == "EnumItem" and bindCode.EnumType == Enum.KeyCode and bindCode ~= Enum.KeyCode.Unknown and input.KeyCode == bindCode
                 if matched then
                     if key == "menuKey" then
                         continue
                     elseif key == "customTp" then
-                        local selectedName, pos = App.State.shared.getSelectedCustomTpPosition()
+                        local okSelected, selectedName, pos = pcall(function()
+                            if type(App.State.shared.getSelectedCustomTpPosition) ~= "function" then return nil, nil end
+                            return App.State.shared.getSelectedCustomTpPosition()
+                        end)
+                        if not okSelected then selectedName, pos = nil, nil end
                         local character = App.State.LocalPlayer and App.State.LocalPlayer.Character
                         local root = character and character:FindFirstChild("HumanoidRootPart")
                         if selectedName and pos and root then
                             do local _typedObj: any = root; _typedObj.CFrame = CFrame.new(pos) end
-                            App.UI.sendBindNotification("Custom TP: " .. selectedName, true)
+                            if App.UI.sendBindNotification then pcall(App.UI.sendBindNotification, "Custom TP: " .. selectedName, true) end
                         else
-                            App.UI.sendBindNotification("No valid Custom TP selected", "red")
+                            if App.UI.sendBindNotification then pcall(App.UI.sendBindNotification, "No valid Custom TP selected", "red") end
                         end
                     elseif key == "tpBase" then
                         if type(App.State.shared.tpToBaseFunc) == "function" then
-                            if App.State.shared.tpToBaseFunc() then
-                                App.UI.sendBindNotification("TP to Base", true)
+                            local okTpBase, didTpBase = pcall(App.State.shared.tpToBaseFunc)
+                            if okTpBase and didTpBase then
+                                if App.UI.sendBindNotification then pcall(App.UI.sendBindNotification, "TP to Base", true) end
                             end
                         end
                     elseif key == "collectCash" then
                         if type(App.State.shared.collectCashFunc) == "function" then
                             task.spawn(function()
-                                if App.State.shared.collectCashFunc() then
-                                    App.UI.sendBindNotification("Collect Cash", true)
+                                local okCollect, didCollect = pcall(App.State.shared.collectCashFunc)
+                                if okCollect and didCollect and App.UI.sendBindNotification then
+                                    pcall(App.UI.sendBindNotification, "Collect Cash", true)
                                 end
                             end)
                         end
@@ -24832,18 +24945,24 @@ do
                             local hm = ch and ch:FindFirstChildOfClass("Humanoid")
                             if hm and hm.SeatPart ~= nil then
                                 if App.UI.sendBindNotification then
-                                    App.UI.sendBindNotification("Free Cam unavailable in vehicle")
+                                    pcall(App.UI.sendBindNotification, "Free Cam unavailable in vehicle")
                                 end
                                 continue
                             end
                         end
-                        App.State.settings[key] = not App.State.settings[key]
-                        local newState = App.State.settings[key]
-                        App.State.uiUpdaters[key](newState)
-                                    
+                        local oldState = App.State.settings[key] == true
+                        local newState = not oldState
+                        App.State.settings[key] = newState
+                        local updateOk, updateErr = pcall(App.State.uiUpdaters[key], newState)
+                        if not updateOk then
+                            App.State.settings[key] = oldState
+                            warn("[bind] updater failed for " .. tostring(key) .. ": " .. tostring(updateErr))
+                            continue
+                        end
+
                         local keyNames = {aimbot = "Aimbot", fly = "Fly", vehicleFly = "Vehicle Fly", noclip = "Noclip", clickTp = "Click TP", customTp = "Custom TP", freeCam = "Free Cam"}
                         local funcName = keyNames[key] or key
-                        App.UI.sendBindNotification(funcName, newState)
+                        if App.UI.sendBindNotification then pcall(App.UI.sendBindNotification, funcName, newState) end
                     end
                 end
             end
@@ -35136,6 +35255,215 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
             App.Features.Arbiter.release("autoAirdrop", keepSafeLocation == true and "safety_escape" or "step_back")
         end
 
+        local medalPromptCache = setmetatable({}, { __mode = "k" })
+        local function getPromptWorldPosition(prompt)
+            local parent = prompt and prompt.Parent
+            if not parent then return nil end
+            if parent:IsA("Attachment") then
+                local ok, position = pcall(function() return parent.WorldPosition end)
+                if ok and typeof(position) == "Vector3" then return position end
+            end
+            local part = parent:IsA("BasePart") and parent or parent:FindFirstAncestorWhichIsA("BasePart")
+            return part and part.Position or nil
+        end
+
+        -- Medal Boxes can expose a normal pickup prompt only after their Unlock
+        -- interaction completes. Search the box first, then nearby sibling parts
+        -- for an Unlock prompt, while never mistaking Unlock for the pickup action.
+        local function findMedalBoxPromptSet(medalBox, collectibles)
+            if not medalBox or not medalBox.Parent then return nil, nil end
+            local now = os.clock()
+            local cached = medalPromptCache[medalBox]
+            if cached and (now - cached.at) < 0.20 then
+                local pickup = cached.pickup
+                local unlock = cached.unlock
+                if (not pickup or pickup.Parent) and (not unlock or unlock.Parent) then
+                    return pickup, unlock
+                end
+            end
+
+            local pickupPrompt, enabledPickupPrompt = nil, nil
+            local unlockPrompt, enabledUnlockPrompt = nil, nil
+            local function scanPromptRoot(root, nearbyUnlockOnly)
+                if not root or not root.Parent then return end
+                local okDesc, descendants = pcall(function() return root:GetDescendants() end)
+                if not okDesc or type(descendants) ~= "table" then return end
+                local limit = math.min(#descendants, 1200)
+                for index = 1, limit do
+                    local node = descendants[index]
+                    if node:IsA("ProximityPrompt") and node.Parent then
+                        local descriptor = string.lower(tostring(node.Name or "") .. " "
+                            .. tostring(node.ActionText or "") .. " " .. tostring(node.ObjectText or ""))
+                        local isUnlock = string.find(descriptor, "unlock", 1, true) ~= nil
+                        if isUnlock then
+                            local accepted = true
+                            if nearbyUnlockOnly then
+                                local position = getPromptWorldPosition(node)
+                                local originPart = medalBox:FindFirstChild("MainPart", true)
+                                    or medalBox.PrimaryPart
+                                    or medalBox:FindFirstChildWhichIsA("BasePart", true)
+                                accepted = position ~= nil and originPart ~= nil
+                                    and (position - originPart.Position).Magnitude <= 32
+                                local ancestor = node.Parent
+                                while accepted and ancestor and ancestor ~= root do
+                                    if ancestor ~= medalBox and isAirdropCandidateObj(ancestor, collectibles) then
+                                        accepted = false
+                                    end
+                                    ancestor = ancestor.Parent
+                                end
+                            end
+                            if accepted then
+                                if not unlockPrompt or (node.Enabled and not enabledUnlockPrompt) then
+                                    unlockPrompt = node
+                                end
+                                if node.Enabled then enabledUnlockPrompt = node end
+                            end
+                        elseif not nearbyUnlockOnly then
+                            if not pickupPrompt or (node.Enabled and not enabledPickupPrompt) then
+                                pickupPrompt = node
+                            end
+                            if node.Enabled then enabledPickupPrompt = node end
+                        end
+                    end
+                end
+            end
+
+            scanPromptRoot(medalBox, false)
+            if not enabledPickupPrompt and not enabledUnlockPrompt then
+                local parent = medalBox.Parent
+                if parent and parent ~= collectibles then
+                    for _, sibling in ipairs(parent:GetChildren()) do
+                        if sibling ~= medalBox and not isAirdropCandidateObj(sibling, collectibles) then
+                            scanPromptRoot(sibling, true)
+                            if enabledUnlockPrompt then break end
+                        end
+                    end
+                end
+            elseif not enabledUnlockPrompt and not unlockPrompt then
+                -- If the box has a disabled pickup prompt, a nearby Unlock prompt may
+                -- still be the action that opens it; search sibling parts for that one.
+                local parent = medalBox.Parent
+                if parent and parent ~= collectibles then
+                    for _, sibling in ipairs(parent:GetChildren()) do
+                        if sibling ~= medalBox and not isAirdropCandidateObj(sibling, collectibles) then
+                            scanPromptRoot(sibling, true)
+                            if enabledUnlockPrompt then break end
+                        end
+                    end
+                end
+            end
+
+            pickupPrompt = enabledPickupPrompt or pickupPrompt
+            unlockPrompt = enabledUnlockPrompt or unlockPrompt
+            medalPromptCache[medalBox] = { at = now, pickup = pickupPrompt, unlock = unlockPrompt }
+            return pickupPrompt, unlockPrompt
+        end
+
+        local function waitForMedalClaimPrompt(medalBox, collectibles, hrp, hum, char, mainPart)
+            local pickupPrompt, unlockPrompt = findMedalBoxPromptSet(medalBox, collectibles)
+            if pickupPrompt and pickupPrompt.Parent and pickupPrompt.Enabled then
+                return pickupPrompt, false, nil
+            end
+
+            local wasInterrupted, interruptReason = false, nil
+            local attemptedUnlockPrompts = setmetatable({}, { __mode = "k" })
+
+            local function isWaitingActive()
+                return App.State.settings.autoAirdrop == true
+                    and App.State.isScriptActive and isCurrentGen()
+                    and medalBox.Parent ~= nil and medalBox:IsDescendantOf(workspace)
+                    and not isCarryingCollectible(char)
+            end
+
+            local function tryUnlockPrompt(prompt)
+                if not prompt or attemptedUnlockPrompts[prompt]
+                    or not prompt.Parent or not prompt.Enabled or not isWaitingActive() then
+                    return false, false
+                end
+                attemptedUnlockPrompts[prompt] = true
+
+                local function claimPromptReady()
+                    local currentPickup = findMedalBoxPromptSet(medalBox, collectibles)
+                    return (currentPickup and currentPickup.Parent and currentPickup.Enabled)
+                        or isCarryingCollectible(char)
+                        or not medalBox:IsDescendantOf(workspace)
+                end
+
+                local _, interrupted, reason = triggerAutofarmPrompt(
+                    hrp,
+                    prompt,
+                    mainPart.Position,
+                    isWaitingActive,
+                    claimPromptReady,
+                    function()
+                        if shouldCheckAirdropPlayers(medalBox)
+                            and isPlayerNearby(mainPart.Position, 200, App.State.LocalPlayer, true, medalBox) then
+                            local escapeFn = App.Features.triggerFarmSafetyEscape
+                            if type(escapeFn) == "function" then pcall(escapeFn, "nearby", hum) end
+                            return true, "nearby"
+                        end
+                        return false
+                    end,
+                    function() App.Features.Arbiter.renew("autoAirdrop") end,
+                    true, true, 10
+                )
+
+                if interrupted == true then
+                    wasInterrupted = true
+                    interruptReason = reason or "interrupted"
+                    return true, true
+                end
+                return true, false
+            end
+
+            -- First try an Unlock prompt already present beside the Medal Box.
+            if unlockPrompt and unlockPrompt.Parent and unlockPrompt.Enabled then
+                local _, interrupted = tryUnlockPrompt(unlockPrompt)
+                if interrupted then return nil, wasInterrupted, interruptReason end
+                pickupPrompt = select(1, findMedalBoxPromptSet(medalBox, collectibles))
+                if pickupPrompt and pickupPrompt.Parent and pickupPrompt.Enabled then
+                    return pickupPrompt, wasInterrupted, interruptReason
+                end
+            end
+
+            -- If the prompts are streamed in later, rescan both Claim/Collect and
+            -- Unlock. Each Unlock instance is attempted once, never spammed.
+            while isWaitingActive() do
+                pickupPrompt, unlockPrompt = findMedalBoxPromptSet(medalBox, collectibles)
+                if pickupPrompt and pickupPrompt.Parent and pickupPrompt.Enabled then
+                    return pickupPrompt, wasInterrupted, interruptReason
+                end
+
+                if unlockPrompt and unlockPrompt.Parent and unlockPrompt.Enabled
+                    and not attemptedUnlockPrompts[unlockPrompt] then
+                    local _, interrupted = tryUnlockPrompt(unlockPrompt)
+                    if interrupted then break end
+                    pickupPrompt = select(1, findMedalBoxPromptSet(medalBox, collectibles))
+                    if pickupPrompt and pickupPrompt.Parent and pickupPrompt.Enabled then
+                        return pickupPrompt, wasInterrupted, interruptReason
+                    end
+                end
+
+                if App.State.farm and App.State.farm.damageEscapePending == true then
+                    wasInterrupted = true
+                    interruptReason = "damage"
+                    break
+                end
+                if shouldCheckAirdropPlayers(medalBox)
+                    and isPlayerNearby(mainPart.Position, 200, App.State.LocalPlayer, true, medalBox) then
+                    wasInterrupted = true
+                    interruptReason = "nearby"
+                    local escapeFn = App.Features.triggerFarmSafetyEscape
+                    if type(escapeFn) == "function" then pcall(escapeFn, "nearby", hum) end
+                    break
+                end
+                App.Features.Arbiter.renew("autoAirdrop")
+                pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
+                task.wait(0.10)
+            end
+            return nil, wasInterrupted, interruptReason
+        end
+
         local function isAirdropGroupIgnored(obj, collectibles)
             local now = os.clock()
             local node = obj
@@ -35369,12 +35697,13 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                             -- the worker does not spend a scan cycle choosing another item.
                             local waitingBox = m.waitingMedalBox
                             if waitingBox and waitingBox.Parent and waitingBox:IsDescendantOf(collectibles) then
-                                local waitingPrompt = findAirdropPrompt(waitingBox, true)
+                                local waitingPickupPrompt, waitingUnlockPrompt = findMedalBoxPromptSet(waitingBox, collectibles)
+                                local hasReadyMedalPrompt = (waitingPickupPrompt and waitingPickupPrompt.Parent and waitingPickupPrompt.Enabled)
+                                    or (waitingUnlockPrompt and waitingUnlockPrompt.Parent and waitingUnlockPrompt.Enabled)
                                 local waitingPart = waitingBox:FindFirstChild("MainPart", true)
                                     or waitingBox.PrimaryPart
                                     or waitingBox:FindFirstChildWhichIsA("BasePart", true)
-                                if waitingPrompt and waitingPrompt.Parent and waitingPrompt.Enabled
-                                    and waitingPart and waitingPart.Parent then
+                                if hasReadyMedalPrompt and waitingPart and waitingPart.Parent then
                                     if shouldCheckAirdropPlayers(waitingBox)
                                         and isPlayerNearby(waitingPart.Position, 200, App.State.LocalPlayer, true, waitingBox) then
                                         skippedNearbyAirdrop = true
@@ -35401,12 +35730,19 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                     if isAirdropGroupIgnored(obj, collectibles) then
                                         continue
                                     end
-                                    local prompt = findAirdropPrompt(obj, true)
+                                    local isMedalCandidate = string.find(string.lower(obj.Name or ""), "medal", 1, true) ~= nil
+                                    local hasReadyPrompt = false
+                                    if isMedalCandidate then
+                                        local medalPickupPrompt, medalUnlockPrompt = findMedalBoxPromptSet(obj, collectibles)
+                                        hasReadyPrompt = (medalPickupPrompt and medalPickupPrompt.Parent and medalPickupPrompt.Enabled)
+                                            or (medalUnlockPrompt and medalUnlockPrompt.Parent and medalUnlockPrompt.Enabled)
+                                    else
+                                        local prompt = findAirdropPrompt(obj, true)
+                                        hasReadyPrompt = prompt ~= nil and prompt.Parent ~= nil and prompt.Enabled
+                                    end
                                     local mPart = obj:IsA("BasePart") and obj or (obj:FindFirstChild("MainPart") or obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true))
-                                    if mPart and prompt and prompt.Enabled then
-                                        if string.find(string.lower(obj.Name or ""), "medal", 1, true) ~= nil then
-                                            m.waitingMedalBox = nil
-                                        end
+                                    if mPart and hasReadyPrompt then
+                                        if isMedalCandidate then m.waitingMedalBox = nil end
                                         if shouldCheckAirdropPlayers(obj)
                                             and isPlayerNearby(mPart.Position, 200, App.State.LocalPlayer, true, obj) then
                                             skippedNearbyAirdrop = true
@@ -35418,10 +35754,9 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                                 mainPartForTarget = mPart
                                             end
                                         end
-                                    elseif string.find(string.lower(obj.Name or ""), "medal", 1, true) ~= nil
-                                        and not medalPriorityTarget then
-                                        -- A closed box is not a failed target. Keep it live and
-                                        -- watch for the server to enable/create its prompt.
+                                    elseif isMedalCandidate and not medalPriorityTarget then
+                                        -- No Claim or Unlock prompt yet: retain the box and
+                                        -- rescan it later instead of marking it as failed.
                                         m.ignored[obj] = nil
                                         m.waitingMedalBox = obj
                                     end
@@ -35633,7 +35968,26 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                 do local _typedObj: any = hrp; _typedObj.AssemblyLinearVelocity = Vector3.zero end
                                 requestFarmStreamAsync(mainPartForTarget.Position, function() App.Features.Arbiter.renew("autoAirdrop") end)
 
-                                local prompt = findAirdropPrompt(targetObj, true) or findAirdropPrompt(targetObj, false)
+                                local prompt = nil
+                                local medalPromptWasInterrupted, medalPromptInterruptReason = false, nil
+                                local medalPickupAlreadyDone = false
+                                if isMedalBox then
+                                    prompt, medalPromptWasInterrupted, medalPromptInterruptReason = waitForMedalClaimPrompt(
+                                        targetObj, collectibles, hrp, hum, char, mainPartForTarget
+                                    )
+                                    medalPickupAlreadyDone = not prompt
+                                        and (isCarryingCollectible(char) or not targetObj:IsDescendantOf(workspace))
+                                    if medalPickupAlreadyDone then
+                                        m.medalCollected = m.medalCollected or setmetatable({}, {__mode = "k"})
+                                        m.medalCollected[targetObj] = true
+                                        if m.waitingMedalBox == targetObj then m.waitingMedalBox = nil end
+                                        ignoreAirdropGroup(targetObj, collectibles)
+                                        m.fails[targetObj] = 0
+                                        m.lastTarget = nil
+                                    end
+                                else
+                                    prompt = findAirdropPrompt(targetObj, true) or findAirdropPrompt(targetObj, false)
+                                end
                                 if prompt then
                                     local isInstant = string.find(lowerName, "research", 1, true) ~= nil
                                         or string.find(lowerName, "money", 1, true) ~= nil
@@ -35646,9 +36000,9 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                     end
                                     if not isMedalBox then task.wait(0.15) end
 
-                                    local pickedUp = false
-                                    if App.State.settings.autoAirdrop and isCurrentGen() and prompt.Parent and prompt.Enabled then
-                                        local pickupWasInterrupted, pickupInterruptReason = false, nil
+                                    local pickedUp = medalPickupAlreadyDone
+                                    if not medalPromptWasInterrupted and App.State.settings.autoAirdrop and isCurrentGen() and prompt.Parent and prompt.Enabled then
+                                        local pickupWasInterrupted, pickupInterruptReason = medalPromptWasInterrupted, medalPromptInterruptReason
                                         local pickupResult = false
                                         if isMedalBox and type(fireproximityprompt) == "function" then
                                             local triggeredObserved = false
@@ -35775,7 +36129,18 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                         task.wait(0.5)
                                     end
                                 else
-                                    stepBackAfterAirdrop(hrp)
+                                    if isMedalBox and medalPickupAlreadyDone then
+                                        ignoreAirdropGroup(targetObj, collectibles)
+                                        m.fails[targetObj] = 0
+                                        m.lastTarget = nil
+                                    end
+                                    if medalPromptWasInterrupted and (medalPromptInterruptReason == "nearby"
+                                        or medalPromptInterruptReason == "damage"
+                                        or (App.State.farm and App.State.farm.damageEscapePending == true)) then
+                                        stepBackAfterAirdrop(hrp, true)
+                                    else
+                                        stepBackAfterAirdrop(hrp)
+                                    end
                                 end
                             end
                         elseif m.hasMoved then
@@ -39555,6 +39920,11 @@ do
     local weaponSnapshots = setmetatable({}, { __mode = "k" })
     local runtimeAmmoValueSnapshots = setmetatable({}, { __mode = "k" })
     local runtimeAmmoAttributeSnapshots = setmetatable({}, { __mode = "k" })
+    local runtimeRecoilValueSnapshots = setmetatable({}, { __mode = "k" })
+    local runtimeRecoilAttributeSnapshots = setmetatable({}, { __mode = "k" })
+    local runtimeRecoilValueConnections = setmetatable({}, { __mode = "k" })
+    local runtimeRecoilAttributeConnections = setmetatable({}, { __mode = "k" })
+    local runtimeRecoilMutating = setmetatable({}, { __mode = "k" })
     local RAYGUN_FIRE_RATE = 2400
     local INFINITE_AMMO_VALUE = 999999
 
@@ -39565,6 +39935,9 @@ do
         SwayBase = 0, BDrop = 0, Recoil = 0, MaxRecoil = 0, MinRecoil = 0,
         CameraRecoil = 0, GunRecoil = 0, Kickback = 0, RecoilX = 0, RecoilY = 0,
         CamRecoil = 0, VRecoilAmount = 0, HRecoilAmount = 0,
+        VerticalRecoil = 0, HorizontalRecoil = 0, RecoilVertical = 0, RecoilHorizontal = 0,
+        RecoilMagnitude = 0, RecoilAmplitude = 0, RecoilMultiplier = 0,
+        CameraShake = 0, GunKick = 0, CamKick = 0, WeaponKick = 0,
     }
     local SPREAD_FIELDS = {
         MinSpread = 0, MaxSpread = 0, AimInaccuracyStepAmount = 0, WalkMultiplier = 0,
@@ -39620,6 +39993,219 @@ do
             else
                 restoreField(snap, tbl, key)
             end
+        end
+    end
+
+    local function isRecoilRecoveryFieldName(name)
+        local lower = string.lower(tostring(name or ""))
+        return string.find(lower, "recover", 1, true) ~= nil
+            or string.find(lower, "decay", 1, true) ~= nil
+            or string.find(lower, "damp", 1, true) ~= nil
+            or string.find(lower, "cooldown", 1, true) ~= nil
+            or string.find(lower, "settle", 1, true) ~= nil
+            or string.find(lower, "duration", 1, true) ~= nil
+            or string.find(lower, "resettime", 1, true) ~= nil
+            or string.find(lower, "returnspeed", 1, true) ~= nil
+    end
+
+    local function isRecoilFieldName(name)
+        local lower = string.lower(tostring(name or ""))
+        if isRecoilRecoveryFieldName(lower) then return false end
+        return string.find(lower, "recoil", 1, true) ~= nil
+            or string.find(lower, "punch", 1, true) ~= nil
+            or string.find(lower, "kickback", 1, true) ~= nil
+            or string.find(lower, "gunkick", 1, true) ~= nil
+            or string.find(lower, "camkick", 1, true) ~= nil
+            or string.find(lower, "camerakick", 1, true) ~= nil
+            or string.find(lower, "camerashake", 1, true) ~= nil
+            or string.find(lower, "gunshake", 1, true) ~= nil
+            or string.find(lower, "weaponshake", 1, true) ~= nil
+            or string.find(lower, "weaponkick", 1, true) ~= nil
+    end
+
+    local function recoilNeutralValue(value)
+        if type(value) == "number" then return 0 end
+        local valueType = typeof(value)
+        if valueType == "Vector2" then return Vector2.zero end
+        if valueType == "Vector3" then return Vector3.zero end
+        if valueType == "CFrame" then return CFrame.new() end
+        return nil
+    end
+
+    -- Some weapons (including variants with unusually strong recoil) expose live
+    -- recoil ValueObjects/attributes on the equipped Tool. Watch those values
+    -- instead of rescanning every descendant on every update tick.
+    local function applyRuntimeRecoilToInstance(item)
+        if not item or not item.Parent then return end
+
+        if item:IsA("ValueBase") and isRecoilFieldName(item.Name) then
+            local okValue, current = pcall(function() return item.Value end)
+            if okValue then
+                local neutral = recoilNeutralValue(current)
+                if neutral ~= nil then
+                    if runtimeRecoilValueSnapshots[item] == nil then
+                        runtimeRecoilValueSnapshots[item] = current
+                    end
+                    if not runtimeRecoilValueConnections[item] then
+                        local okSignal, signal = pcall(function() return item.Changed end)
+                        if okSignal and signal then
+                            runtimeRecoilValueConnections[item] = signal:Connect(function()
+                                if runtimeRecoilMutating[item] or App.State.settings.rageNoRecoil ~= true
+                                    or not App.State.isScriptActive or not isCurrentGen() then return end
+                                local okNow, latest = pcall(function() return item.Value end)
+                                if not okNow then return end
+                                local target = recoilNeutralValue(latest)
+                                if target ~= nil and latest ~= target then
+                                    runtimeRecoilMutating[item] = true
+                                    pcall(function() (item :: any).Value = target end)
+                                    runtimeRecoilMutating[item] = nil
+                                end
+                            end)
+                        end
+                    end
+                    if current ~= neutral then
+                        runtimeRecoilMutating[item] = true
+                        pcall(function() (item :: any).Value = neutral end)
+                        runtimeRecoilMutating[item] = nil
+                    end
+                end
+            end
+        end
+
+        local okAttrs, attrs = pcall(function() return item:GetAttributes() end)
+        if okAttrs and type(attrs) == "table" then
+            local snapshots = runtimeRecoilAttributeSnapshots[item]
+            local connections = runtimeRecoilAttributeConnections[item]
+            for name, value in pairs(attrs) do
+                if isRecoilFieldName(name) then
+                    local neutral = recoilNeutralValue(value)
+                    if neutral ~= nil then
+                        if not snapshots then
+                            snapshots = {}
+                            runtimeRecoilAttributeSnapshots[item] = snapshots
+                        end
+                        if snapshots[name] == nil then snapshots[name] = value end
+                        if not connections then
+                            connections = {}
+                            runtimeRecoilAttributeConnections[item] = connections
+                        end
+                        if not connections[name] then
+                            local okSignal, signal = pcall(function() return item:GetAttributeChangedSignal(name) end)
+                            if okSignal and signal then
+                                connections[name] = signal:Connect(function()
+                                    if App.State.settings.rageNoRecoil ~= true
+                                        or not App.State.isScriptActive or not isCurrentGen() then return end
+                                    local okNow, latest = pcall(function() return item:GetAttribute(name) end)
+                                    if not okNow then return end
+                                    local target = recoilNeutralValue(latest)
+                                    if target ~= nil and latest ~= target then
+                                        pcall(function() item:SetAttribute(name, target) end)
+                                    end
+                                end)
+                            end
+                        end
+                        if value ~= neutral then
+                            pcall(function() item:SetAttribute(name, neutral) end)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local function applyRuntimeRecoilToTool(tool)
+        if not tool or not tool.Parent then return end
+        applyRuntimeRecoilToInstance(tool)
+        local okDesc, descendants = pcall(function() return tool:GetDescendants() end)
+        if okDesc and type(descendants) == "table" then
+            for _, item in ipairs(descendants) do
+                applyRuntimeRecoilToInstance(item)
+            end
+        end
+    end
+
+    local function restoreRuntimeRecoilSnapshots()
+        for item, connection in pairs(runtimeRecoilValueConnections) do
+            pcall(function() connection:Disconnect() end)
+        end
+        table.clear(runtimeRecoilValueConnections)
+        for item, connections in pairs(runtimeRecoilAttributeConnections) do
+            for _, connection in pairs(connections) do
+                pcall(function() connection:Disconnect() end)
+            end
+        end
+        table.clear(runtimeRecoilAttributeConnections)
+
+        for valueObject, original in pairs(runtimeRecoilValueSnapshots) do
+            pcall(function()
+                if valueObject and valueObject.Parent then valueObject.Value = original end
+            end)
+        end
+        table.clear(runtimeRecoilValueSnapshots)
+        for instance, attributes in pairs(runtimeRecoilAttributeSnapshots) do
+            pcall(function()
+                if instance and instance.Parent then
+                    for name, original in pairs(attributes) do
+                        instance:SetAttribute(name, original)
+                    end
+                end
+            end)
+        end
+        table.clear(runtimeRecoilAttributeSnapshots)
+        table.clear(runtimeRecoilMutating)
+    end
+
+    -- Some ACS weapon packs store recoil as nested tables or longer arrays instead
+    -- of the two-element VRecoil/HRecoil arrays used by the basic weapons.
+    -- Snapshot by table/key so disabling No Recoil restores the exact original values.
+    local function applyNestedRecoil(settingsTable, snap, enabled)
+        if type(settingsTable) ~= "table" then return end
+        local deepSnapshots = snap.__deepRecoil
+        if enabled then
+            if type(deepSnapshots) ~= "table" then
+                deepSnapshots = {}
+                snap.__deepRecoil = deepSnapshots
+            end
+            local visited = {}
+            local function walk(tbl, recoilContext, depth)
+                if type(tbl) ~= "table" or visited[tbl] or depth > 8 then return end
+                visited[tbl] = true
+                for key, value in pairs(tbl) do
+                    local isRecoveryField = isRecoilRecoveryFieldName(key)
+                    local fieldIsRecoil = not isRecoveryField and (recoilContext or isRecoilFieldName(key))
+                    -- Top-level fields already handled by RECOIL_FIELDS may use
+                    -- non-zero recovery/reduction values by design.
+                    if depth == 0 and RECOIL_FIELDS[key] ~= nil then
+                        fieldIsRecoil = false
+                    end
+                    if type(value) == "table" then
+                        walk(value, fieldIsRecoil, depth + 1)
+                    elseif fieldIsRecoil then
+                        local neutral = recoilNeutralValue(value)
+                        if neutral ~= nil then
+                            local tableSnapshot = deepSnapshots[tbl]
+                            if type(tableSnapshot) ~= "table" then
+                                tableSnapshot = {}
+                                deepSnapshots[tbl] = tableSnapshot
+                            end
+                            if tableSnapshot[key] == nil then
+                                tableSnapshot[key] = value
+                            end
+                            tbl[key] = neutral
+                        end
+                    end
+                end
+            end
+            walk(settingsTable, false, 0)
+        elseif type(deepSnapshots) == "table" then
+            for tbl, tableSnapshot in pairs(deepSnapshots) do
+                if type(tbl) == "table" and type(tableSnapshot) == "table" then
+                    for key, original in pairs(tableSnapshot) do
+                        pcall(function() tbl[key] = original end)
+                    end
+                end
+            end
+            snap.__deepRecoil = nil
         end
     end
 
@@ -39718,7 +40304,11 @@ do
                 settingsTable.HRecoil[1] = 0; settingsTable.HRecoil[2] = 0
             end
             applyFieldMap(snap, settingsTable, RECOIL_FIELDS, true)
+            -- Run after the known fields have been snapshotted, so the deep pass
+            -- cannot replace their original values with already-zeroed values.
+            applyNestedRecoil(settingsTable, snap, true)
         else
+            applyNestedRecoil(settingsTable, snap, false)
             if type(settingsTable.VRecoil) == "table" then
                 restoreIndex(snap, "VRecoil_1", settingsTable.VRecoil, 1)
                 restoreIndex(snap, "VRecoil_2", settingsTable.VRecoil, 2)
@@ -39739,6 +40329,7 @@ do
         for settingsTable, snap in pairs(weaponSnapshots) do
             local ok, err = pcall(function()
                 if type(settingsTable) == "table" then
+                    applyNestedRecoil(settingsTable, snap, false)
                     if type(settingsTable.VRecoil) == "table" then
                         restoreIndex(snap, "VRecoil_1", settingsTable.VRecoil, 1)
                         restoreIndex(snap, "VRecoil_2", settingsTable.VRecoil, 2)
@@ -39757,6 +40348,7 @@ do
         end
         table.clear(weaponSnapshots)
         restoreRuntimeAmmoSnapshots()
+        restoreRuntimeRecoilSnapshots()
     end
 
     modScope:trackTask(spawnSupervised("rage#1", function()
@@ -39765,9 +40357,44 @@ do
         local acsguns = configs_acs and configs_acs:WaitForChild("ACS_Guns", 5)
         if not isCurrentGen() then return end
         local function applyToGun(gun)
-            local set = gun:FindFirstChild("Settings") or gun:FindFirstChild("GunSettings")
-            if set then
-                local ok, settingsTable = pcall(require, set)
+            if not gun then return end
+            local candidates, seenModules = {}, {}
+            local function addCandidate(inst)
+                if inst and inst:IsA("ModuleScript") and not seenModules[inst] then
+                    seenModules[inst] = true
+                    candidates[#candidates + 1] = inst
+                end
+            end
+            if gun:IsA("ModuleScript") then
+                addCandidate(gun)
+            else
+                addCandidate(gun:FindFirstChild("Settings"))
+                addCandidate(gun:FindFirstChild("GunSettings"))
+                local okDesc, descendants = pcall(function() return gun:GetDescendants() end)
+                if okDesc then
+                    for _, descendant in ipairs(descendants) do
+                        if descendant:IsA("ModuleScript") then
+                            local moduleName = string.lower(descendant.Name)
+                            if moduleName == "settings" or moduleName == "gunsettings"
+                                or string.find(moduleName, "setting", 1, true)
+                                or string.find(moduleName, "config", 1, true)
+                                or string.find(moduleName, "stats", 1, true)
+                                or string.find(moduleName, "weaponsettings", 1, true)
+                                or string.find(moduleName, "gunconfig", 1, true)
+                                or string.find(moduleName, "weaponconfig", 1, true)
+                                or string.find(moduleName, "recoil", 1, true)
+                                or string.find(moduleName, "firearm", 1, true)
+                                or string.find(moduleName, "ballistic", 1, true)
+                                or string.find(moduleName, "weaponstats", 1, true)
+                                or string.find(moduleName, "gunstats", 1, true) then
+                                addCandidate(descendant)
+                            end
+                        end
+                    end
+                end
+            end
+            for _, moduleScript in ipairs(candidates) do
+                local ok, settingsTable = pcall(require, moduleScript)
                 if ok and type(settingsTable) == "table" then
                     local okMod, errMod = pcall(applyMods, settingsTable)
                     if not okMod then warn("[rage#1] applyMods failed: " .. tostring(errMod)) end
@@ -39784,9 +40411,22 @@ do
                 if not isCurrentGen() or App.State.execState.isSimpleMode then return end
                 if anyWeaponModEnabled() then task.defer(applyToGun, gun) end
             end))
+            trackRageConn(acsguns.DescendantAdded:Connect(function(descendant)
+                if not isCurrentGen() or App.State.execState.isSimpleMode
+                    or not anyWeaponModEnabled() or not descendant:IsA("ModuleScript") then return end
+                local owner = descendant
+                while owner.Parent and owner.Parent ~= acsguns do
+                    owner = owner.Parent
+                end
+                if owner.Parent == acsguns then task.defer(applyToGun, owner) end
+            end))
         end
 
         local previousState = nil
+        local lastEquippedWeaponScanAt = 0
+        local scannedEquippedTools = setmetatable({}, { __mode = "k" })
+        local scannedRuntimeRecoilTools = setmetatable({}, { __mode = "k" })
+        local equippedToolModuleConnections = setmetatable({}, { __mode = "k" })
         while isCurrentGen() do
             if App.State.execState.isSimpleMode then break end
             local settings = App.State.settings
@@ -39806,19 +40446,54 @@ do
                 end
             end
 
-            if settings.rageInfiniteAmmo == true then
-                local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
-                if char then
-                    for _, tool in ipairs(char:GetChildren()) do
-                        if tool:IsA("Tool") and App.Features.isWeaponTool(tool) then
-                            pcall(applyRuntimeAmmoToTool, tool)
+            local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
+            local runtimeAmmoEnabled = settings.rageInfiniteAmmo == true
+            local runtimeRecoilEnabled = settings.rageNoRecoil == true
+            if char and (runtimeAmmoEnabled or runtimeRecoilEnabled) then
+                local now = os.clock()
+                local shouldScanEquippedModules = runtimeRecoilEnabled and (now - lastEquippedWeaponScanAt) >= 0.65
+                if shouldScanEquippedModules then lastEquippedWeaponScanAt = now end
+                for _, tool in ipairs(char:GetChildren()) do
+                    if tool:IsA("Tool") and App.Features.isWeaponTool(tool) then
+                        if runtimeAmmoEnabled then pcall(applyRuntimeAmmoToTool, tool) end
+                        if runtimeRecoilEnabled then
+                            if not scannedRuntimeRecoilTools[tool] then
+                                scannedRuntimeRecoilTools[tool] = true
+                                pcall(applyRuntimeRecoilToTool, tool)
+                            end
+                            if not equippedToolModuleConnections[tool] then
+                                local connection = tool.DescendantAdded:Connect(function(descendant)
+                                    if App.State.settings.rageNoRecoil ~= true
+                                        or not App.State.isScriptActive or not isCurrentGen() then return end
+                                    task.defer(function()
+                                        if not App.State.isScriptActive or not isCurrentGen()
+                                            or App.State.settings.rageNoRecoil ~= true then return end
+                                        pcall(applyRuntimeRecoilToInstance, descendant)
+                                        if descendant:IsA("ModuleScript") then pcall(applyToGun, tool) end
+                                    end)
+                                end)
+                                equippedToolModuleConnections[tool] = connection
+                                trackRageConn(connection)
+                            end
+                            if shouldScanEquippedModules and not scannedEquippedTools[tool] then
+                                scannedEquippedTools[tool] = true
+                                task.defer(applyToGun, tool)
+                            end
                         end
                     end
                 end
-            elseif next(runtimeAmmoValueSnapshots) ~= nil or next(runtimeAmmoAttributeSnapshots) ~= nil then
+            end
+            if not runtimeAmmoEnabled
+                and (next(runtimeAmmoValueSnapshots) ~= nil or next(runtimeAmmoAttributeSnapshots) ~= nil) then
                 restoreRuntimeAmmoSnapshots()
             end
-            task.wait(settings.rageInfiniteAmmo == true and 0.08 or 0.25)
+            if not runtimeRecoilEnabled
+                and (next(runtimeRecoilValueSnapshots) ~= nil or next(runtimeRecoilAttributeSnapshots) ~= nil) then
+                restoreRuntimeRecoilSnapshots()
+                table.clear(scannedEquippedTools)
+                table.clear(scannedRuntimeRecoilTools)
+            end
+            task.wait(runtimeAmmoEnabled and 0.08 or 0.25)
         end
         App.Features.restoreAllWeaponSnapshots()
     end))
