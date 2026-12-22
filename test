@@ -8253,9 +8253,19 @@ do
     end)
     DPanelClose.MouseButton1Click:Connect(function()
         App.State.shared.devPanelOpen = false
-        local tw = App.Services.TweenService:Create(App.UI.Windows.DevPanel, TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.In), {Size = UDim2.new(0, 0, 0, 0)})
+        if App.UI._setDockDevIconOpen then pcall(App.UI._setDockDevIconOpen, false) end
+        local prev = App.UI._devPanelTween
+        if prev then pcall(function() prev:Cancel() end) end
+        local tw = App.Services.TweenService:Create(App.UI.Windows.DevPanel, TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.In), {
+            Size = UDim2.new(0, 0, 0, 0),
+        })
+        App.UI._devPanelTween = tw
         tw:Play()
-        tw.Completed:Once(function(state) if state == Enum.PlaybackState.Completed and not App.State.shared.devPanelOpen then App.UI.Windows.DevPanel.Visible = false end end)
+        tw.Completed:Once(function(state)
+            if state == Enum.PlaybackState.Completed and not App.State.shared.devPanelOpen then
+                App.UI.Windows.DevPanel.Visible = false
+            end
+        end)
     end)
 
     local devDragging, devDragInput, devDragStart, devStartPos, activeDevDragEndConn
@@ -8350,7 +8360,8 @@ do
     App.UI._devStyleRefreshers = {}
     App.UI._devControls = {}
     local function createDevButton(name, callback)
-        table.insert(App.UI._devControls, { kind = "button", name = name, callback = callback })
+        local ctrlRec = { kind = "button", name = name, callback = callback }
+        table.insert(App.UI._devControls, ctrlRec)
         local btn = Instance.new("TextButton", DevScroll)
         btn.Size = UDim2.new(1, -10, 0, 32)
         btn:SetAttribute("DevManagedStyle", true)
@@ -8381,7 +8392,7 @@ do
         App.UI.addGlowAndBlink(btn, UDim.new(0, 6), true)
         attachDevAnim(btn, devBtnBase)
         btn.MouseButton1Click:Connect(callback)
-        return btn
+        return btn, ctrlRec
     end
 
     local function createDevToggle(name, initialState, callback)
@@ -8555,7 +8566,7 @@ do
     local pathConnection
     local pathRenderConnection
     local pathIndicator
-    local btnPath = createDevButton("ways", function() end)
+    local btnPath, waysControl = createDevButton("ways", function() end)
 
     local function stopWaysSelection(fadeIndicator)
         if pathConnection then
@@ -8567,6 +8578,9 @@ do
             pathRenderConnection = nil
         end
         btnPath.Text = "ways"
+        if waysControl.newButtonLabel and waysControl.newButtonLabel.Parent then
+            waysControl.newButtonLabel.Text = "ways"
+        end
         local indicator = pathIndicator
         pathIndicator = nil
         if indicator and indicator.Parent then
@@ -8585,7 +8599,7 @@ do
     end
     App.Modules.registerCleanup("dev_tools_ways", stopWaysSelection)
 
-    btnPath.MouseButton1Click:Connect(function()
+    local function toggleWaysSelection()
         -- The button is a true toggle now: a second press cancels selection without
         -- requiring the user to click an in-world part first.
         if pathConnection then
@@ -8593,6 +8607,9 @@ do
             return
         end
         btnPath.Text = "Waiting Click..."
+        if waysControl.newButtonLabel and waysControl.newButtonLabel.Parent then
+            waysControl.newButtonLabel.Text = "Waiting Click..."
+        end
 
         pathIndicator = Instance.new("Frame", App.UI.ScreenGui)
         pathIndicator.Size = UDim2.new(0, 20, 0, 20)
@@ -8636,7 +8653,9 @@ do
             end
             stopWaysSelection(true)
         end)
-    end)
+    end
+    waysControl.callback = toggleWaysSelection
+    btnPath.MouseButton1Click:Connect(toggleWaysSelection)
 
     if App.State.isWarTycoon then
         createDevToggle("my vehicle", App.State.settings.showTeamVehicles, function(state)
@@ -12457,6 +12476,7 @@ do
         ndGui.Name = "NewDesignOverlay"
         ndGui.ResetOnSpawn = false
         ndGui.IgnoreGuiInset = true
+        ndGui.DisplayOrder = 20
         ndGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
         ndGui.Enabled = false
         pcall(function()
@@ -13635,6 +13655,18 @@ do
                 hole.ZIndex = z + 3
                 local hlc = Instance.new("UICorner"); hlc.CornerRadius = UDim.new(1, 0); hlc.Parent = hole
                 hole.Parent = gear
+            elseif key == "DevTools" then
+                local glyph = Instance.new("TextLabel")
+                glyph.AnchorPoint = Vector2.new(0.5, 0.5)
+                glyph.Position = UDim2.new(0.5, 0, 0.5, 0)
+                glyph.Size = UDim2.new(1, -6, 1, 0)
+                glyph.BackgroundTransparency = 1
+                glyph.Text = "</>"
+                glyph.TextColor3 = Color3.fromRGB(255, 255, 255)
+                glyph.Font = Enum.Font.GothamBlack
+                glyph.TextSize = 18
+                glyph.ZIndex = z + 1
+                glyph.Parent = parent
             end
         end
 
@@ -13650,6 +13682,12 @@ do
                 table.insert(defs, { key = "Rage", label = "Rage", color = Color3.fromRGB(220, 38, 38), accent = Color3.fromRGB(220, 38, 38) })
             end
             table.insert(defs, { key = "Misc", label = "Settings", color = Color3.fromRGB(48, 56, 74), accent = Color3.fromRGB(56, 189, 248) })
+            if App.State.devToolsUnlocked == true then
+                table.insert(defs, {
+                    key = "DevTools", label = "Dev Tools",
+                    color = Color3.fromRGB(15, 118, 110), accent = Color3.fromRGB(45, 212, 191),
+                })
+            end
             return defs
         end
 
@@ -14869,7 +14907,207 @@ do
                 return h
             end
 
-            if def.key == "Combat" then
+            if def.key == "DevTools" then
+                local controls = App.UI._devControls or {}
+                local layoutOrder = 0
+                local pendingRightCell = nil
+
+                local function setDevLayoutOrder(instance)
+                    layoutOrder += 1
+                    if instance and instance:IsA("GuiObject") then
+                        instance.LayoutOrder = layoutOrder
+                    end
+                end
+
+                local function addDevSection(text)
+                    pendingRightCell = nil
+                    setDevLayoutOrder(addNDSectionHeader(text))
+                end
+
+                local function createDevToggleRow(parent, ctrl)
+                    local row = Instance.new("TextButton")
+                    row.Size = UDim2.new(1, 0, 0, 36)
+                    row.BackgroundColor3 = Color3.fromRGB(22, 28, 42)
+                    row.BackgroundTransparency = 0.42
+                    row.BorderSizePixel = 0
+                    row.Text = ""
+                    row.AutoButtonColor = false
+                    row.ZIndex = parent.ZIndex + 1
+                    local rowCorner = Instance.new("UICorner")
+                    rowCorner.CornerRadius = UDim.new(0, 10)
+                    rowCorner.Parent = row
+                    local rowStroke = Instance.new("UIStroke")
+                    rowStroke.Color = Color3.fromRGB(148, 163, 184)
+                    rowStroke.Transparency = 0.80
+                    rowStroke.Thickness = 1
+                    rowStroke.Parent = row
+                    row.Parent = parent
+
+                    local label = Instance.new("TextLabel")
+                    label.Size = UDim2.new(1, -60, 1, 0)
+                    label.Position = UDim2.new(0, 10, 0, 0)
+                    label.BackgroundTransparency = 1
+                    label.Text = tostring(ctrl.name or "Toggle")
+                    label.TextColor3 = Color3.fromRGB(235, 240, 250)
+                    label.Font = Enum.Font.GothamMedium
+                    label.TextSize = 11
+                    label.TextTruncate = Enum.TextTruncate.AtEnd
+                    label.TextXAlignment = Enum.TextXAlignment.Left
+                    label.ZIndex = row.ZIndex + 1
+                    label.Parent = row
+
+                    local track = Instance.new("Frame")
+                    track.AnchorPoint = Vector2.new(1, 0.5)
+                    track.Position = UDim2.new(1, -8, 0.5, 0)
+                    track.Size = UDim2.new(0, 40, 0, 21)
+                    track.BackgroundColor3 = Color3.fromRGB(32, 37, 49)
+                    track.BorderSizePixel = 0
+                    track.ZIndex = row.ZIndex + 1
+                    local trackCorner = Instance.new("UICorner")
+                    trackCorner.CornerRadius = UDim.new(1, 0)
+                    trackCorner.Parent = track
+                    local trackStroke = Instance.new("UIStroke")
+                    trackStroke.Color = Color3.fromRGB(255, 255, 255)
+                    trackStroke.Transparency = 0.82
+                    trackStroke.Thickness = 1
+                    trackStroke.Parent = track
+                    track.Parent = row
+
+                    local knob = Instance.new("Frame")
+                    knob.AnchorPoint = Vector2.new(0, 0.5)
+                    knob.Position = UDim2.new(0, 3, 0.5, 0)
+                    knob.Size = UDim2.new(0, 15, 0, 15)
+                    knob.BackgroundColor3 = Color3.fromRGB(170, 180, 200)
+                    knob.BorderSizePixel = 0
+                    knob.ZIndex = track.ZIndex + 1
+                    local knobCorner = Instance.new("UICorner")
+                    knobCorner.CornerRadius = UDim.new(1, 0)
+                    knobCorner.Parent = knob
+                    knob.Parent = track
+
+                    local function readState()
+                        if type(ctrl.getState) ~= "function" then return false end
+                        local ok, value = pcall(ctrl.getState)
+                        return ok and value == true
+                    end
+
+                    local function syncVisual(instant)
+                        local enabled = readState()
+                        local trackColor = enabled and accent or Color3.fromRGB(32, 37, 49)
+                        local knobColor = enabled and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(170, 180, 200)
+                        local knobPosition = enabled and UDim2.new(1, -18, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
+                        if instant then
+                            track.BackgroundColor3 = trackColor
+                            knob.Position = knobPosition
+                            knob.BackgroundColor3 = knobColor
+                            trackStroke.Transparency = enabled and 0.35 or 0.82
+                        else
+                            TweenService:Create(track, TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+                                BackgroundColor3 = trackColor,
+                            }):Play()
+                            TweenService:Create(knob, TweenInfo.new(0.18, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+                                Position = knobPosition,
+                                BackgroundColor3 = knobColor,
+                            }):Play()
+                            TweenService:Create(trackStroke, TweenInfo.new(0.18), {
+                                Transparency = enabled and 0.35 or 0.82,
+                            }):Play()
+                        end
+                    end
+
+                    syncVisual(true)
+                    table.insert(App.State.scriptConnections, row.MouseEnter:Connect(function()
+                        TweenService:Create(row, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                            BackgroundColor3 = Color3.fromRGB(30, 38, 56),
+                            BackgroundTransparency = 0.28,
+                        }):Play()
+                    end))
+                    table.insert(App.State.scriptConnections, row.MouseLeave:Connect(function()
+                        TweenService:Create(row, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                            BackgroundColor3 = Color3.fromRGB(22, 28, 42),
+                            BackgroundTransparency = 0.42,
+                        }):Play()
+                    end))
+                    table.insert(App.State.scriptConnections, row.MouseButton1Click:Connect(function()
+                        local nextState = not readState()
+                        if type(ctrl.setState) == "function" then
+                            local okSet, errSet = pcall(ctrl.setState, nextState, false)
+                            if not okSet then warn("[Dev Tools] Toggle failed: " .. tostring(errSet)) end
+                        elseif type(ctrl.callback) == "function" then
+                            local okCall, errCall = pcall(ctrl.callback, nextState)
+                            if not okCall then warn("[Dev Tools] Toggle failed: " .. tostring(errCall)) end
+                        end
+                        syncVisual(false)
+                    end))
+                    return row
+                end
+
+                local function renderDevControl(cell, ctrl)
+                    if ctrl.kind == "toggle" then
+                        createDevToggleRow(cell, ctrl)
+                    else
+                        local button = createNDButton(cell, tostring(ctrl.name or "Action"), accent, function()
+                            if type(ctrl.callback) == "function" then
+                                local okCall, errCall = pcall(ctrl.callback)
+                                if not okCall then warn("[Dev Tools] Action failed: " .. tostring(errCall)) end
+                            end
+                        end)
+                        if ctrl.name == "ways" then
+                            ctrl.newButtonLabel = button:FindFirstChildOfClass("TextLabel")
+                        end
+                    end
+                end
+
+                local function addDevControl(ctrl)
+                    if not pendingRightCell then
+                        local leftCell, rightCell = createNDRow2(mainScroll, 36)
+                        setDevLayoutOrder(leftCell.Parent)
+                        pendingRightCell = rightCell
+                        renderDevControl(leftCell, ctrl)
+                    else
+                        renderDevControl(pendingRightCell, ctrl)
+                        pendingRightCell = nil
+                    end
+                end
+
+                local function isDebugSwitch(ctrl)
+                    local name = string.lower(tostring(ctrl.name or ""))
+                    return ctrl.kind == "toggle" and (
+                        string.find(name, "debug", 1, true) ~= nil
+                        or string.find(name, "diagnostic", 1, true) ~= nil
+                    )
+                end
+
+                local function isDiagnosticAction(ctrl)
+                    local name = string.lower(tostring(ctrl.name or ""))
+                    return string.find(name, "self-test", 1, true) ~= nil
+                        or string.find(name, "snapshot", 1, true) ~= nil
+                        or string.find(name, "prompts", 1, true) ~= nil
+                        or string.find(name, "export", 1, true) ~= nil
+                end
+
+                addDevSection("TOOLS")
+                for _, ctrl in ipairs(controls) do
+                    if not isDebugSwitch(ctrl) and not isDiagnosticAction(ctrl) then
+                        addDevControl(ctrl)
+                    end
+                end
+
+                addDevSection("DEBUG SWITCHES")
+                for _, ctrl in ipairs(controls) do
+                    if isDebugSwitch(ctrl) then
+                        addDevControl(ctrl)
+                    end
+                end
+
+                addDevSection("DIAGNOSTIC ACTIONS")
+                for _, ctrl in ipairs(controls) do
+                    if isDiagnosticAction(ctrl) then
+                        addDevControl(ctrl)
+                    end
+                end
+
+            elseif def.key == "Combat" then
                 addNDSectionHeader("AIMBOT")
                 local l, r = createNDRow2(mainScroll, 36)
                 createNDToggle(l, "Aimbot (RMB)", "aimbot", accent)
@@ -17298,99 +17536,7 @@ do
                     if App.UI.setNewDesign then App.UI.setNewDesign(false) end
                 end)
 
-                local lpDev = App.State.LocalPlayer
-                local lpDevName = lpDev and tostring(lpDev.Name or "") or ""
-                if (string.find(lpDevName, "wihikk_", 1, true) ~= nil) and App.State.devToolsUnlocked then
-                    local _, chDev = createNDButton(mainScroll, "Dev Tools", accent, function()
-                        openSidePanel("dev_tools", "Dev Tools", function(s)
-                            createSideInfoText(s, "Developer diagnostics and utilities.")
-                            local ctrls = App.UI._devControls or {}
-                            for _, ctrl in ipairs(ctrls) do
-                                if ctrl.kind == "button" then
-                                    createNDButton(s, ctrl.name, accent, function()
-                                        if type(ctrl.callback) == "function" then
-                                            ctrl.callback()
-                                        end
-                                    end)
-                                elseif ctrl.kind == "toggle" then
-                                    local row = Instance.new("Frame")
-                                    row.Size = UDim2.new(1, 0, 0, 34)
-                                    row.BackgroundColor3 = Color3.fromRGB(22, 28, 42)
-                                    row.BackgroundTransparency = 0.22
-                                    row.BorderSizePixel = 0
-                                    row.ZIndex = s.ZIndex + 1
-                                    local rc = Instance.new("UICorner"); rc.CornerRadius = UDim.new(0, 10); rc.Parent = row
-                                    local rs = Instance.new("UIStroke"); rs.Color = Color3.fromRGB(148, 163, 184); rs.Transparency = 0.72; rs.Thickness = 1; rs.Parent = row
-                                    row.Parent = s
 
-                                    local lbl = Instance.new("TextLabel")
-                                    lbl.Size = UDim2.new(1, -64, 1, 0)
-                                    lbl.Position = UDim2.new(0, 12, 0, 0)
-                                    lbl.BackgroundTransparency = 1
-                                    lbl.Text = ctrl.name
-                                    lbl.TextColor3 = Color3.fromRGB(241, 245, 249)
-                                    lbl.Font = Enum.Font.GothamMedium
-                                    lbl.TextSize = 12
-                                    lbl.TextXAlignment = Enum.TextXAlignment.Left
-                                    lbl.TextTruncate = Enum.TextTruncate.AtEnd
-                                    lbl.ZIndex = row.ZIndex + 1
-                                    lbl.Parent = row
-
-                                    local pill = Instance.new("Frame")
-                                    pill.AnchorPoint = Vector2.new(1, 0.5)
-                                    pill.Position = UDim2.new(1, -10, 0.5, 0)
-                                    pill.Size = UDim2.new(0, 40, 0, 20)
-                                    pill.BorderSizePixel = 0
-                                    pill.ZIndex = row.ZIndex + 1
-                                    local pc = Instance.new("UICorner"); pc.CornerRadius = UDim.new(1, 0); pc.Parent = pill
-                                    pill.Parent = row
-
-                                    local knob = Instance.new("Frame")
-                                    knob.AnchorPoint = Vector2.new(0, 0.5)
-                                    knob.Size = UDim2.new(0, 14, 0, 14)
-                                    knob.BackgroundColor3 = Color3.new(1, 1, 1)
-                                    knob.BorderSizePixel = 0
-                                    knob.ZIndex = pill.ZIndex + 1
-                                    local kc = Instance.new("UICorner"); kc.CornerRadius = UDim.new(1, 0); kc.Parent = knob
-                                    knob.Parent = pill
-
-                                    local function syncVisual(on)
-                                        TweenService:Create(pill, TweenInfo.new(0.16, Enum.EasingStyle.Quint), {
-                                            BackgroundColor3 = on and accent or Color3.fromRGB(51, 65, 85),
-                                        }):Play()
-                                        TweenService:Create(knob, TweenInfo.new(0.16, Enum.EasingStyle.Quint), {
-                                            Position = on and UDim2.new(1, -17, 0.5, 0) or UDim2.new(0, 3, 0.5, 0),
-                                        }):Play()
-                                    end
-                                    syncVisual(ctrl.getState())
-
-                                    local hit = Instance.new("TextButton")
-                                    hit.Size = UDim2.new(1, 0, 1, 0)
-                                    hit.BackgroundTransparency = 1
-                                    hit.Text = ""
-                                    hit.ZIndex = row.ZIndex + 3
-                                    hit.Parent = row
-                                    hit.MouseEnter:Connect(function()
-                                        TweenService:Create(row, TweenInfo.new(0.12), { BackgroundColor3 = Color3.fromRGB(30, 38, 56) }):Play()
-                                    end)
-                                    hit.MouseLeave:Connect(function()
-                                        TweenService:Create(row, TweenInfo.new(0.12), { BackgroundColor3 = Color3.fromRGB(22, 28, 42) }):Play()
-                                    end)
-                                    hit.MouseButton1Click:Connect(function()
-                                        local nextState = not ctrl.getState()
-                                        syncVisual(nextState)
-                                        if type(ctrl.setState) == "function" then
-                                            ctrl.setState(nextState, false)
-                                        elseif type(ctrl.callback) == "function" then
-                                            ctrl.callback(nextState)
-                                        end
-                                    end)
-                                end
-                            end
-                        end)
-                    end, true)
-                    if chDev then sideChevrons["dev_tools"] = chDev end
-                end
             end
 
             if hasBindsTab then
@@ -17617,6 +17763,34 @@ do
             end
         end))
 
+        local function setDockDevIconOpen(isOpen)
+            isOpen = (isOpen == true)
+            for _, entry in ipairs(iconEntries) do
+                if entry.def and entry.def.key == "DevTools" then
+                    entry.isWindowOpen = isOpen
+                    if entry.stroke and entry.stroke.Parent then
+                        entry.stroke.Transparency = isOpen and 0.08 or 1
+                    end
+                    break
+                end
+            end
+        end
+        App.UI._setDockDevIconOpen = setDockDevIconOpen
+
+        local function toggleDockDevToolsPanel()
+            if App.State.devToolsUnlocked ~= true then return end
+            local devDef
+            for _, candidate in ipairs(buildPageDefs()) do
+                if candidate.key == "DevTools" then
+                    devDef = candidate
+                    break
+                end
+            end
+            if not devDef then return end
+            local devWindow = createFloatingPageWindow(devDef)
+            devWindow.toggle()
+        end
+
         local function rebuildDockIcons()
             for _, child in ipairs(iconContainer:GetChildren()) do
                 child:Destroy()
@@ -17698,8 +17872,12 @@ do
                     TweenService:Create(tip, TweenInfo.new(0.12), { BackgroundTransparency = 1, TextTransparency = 1 }):Play()
                 end))
                 table.insert(App.State.scriptConnections, btn.MouseButton1Click:Connect(function()
-                    local w = createFloatingPageWindow(def)
-                    w.toggle()
+                    if def.key == "DevTools" then
+                        toggleDockDevToolsPanel()
+                    else
+                        local w = createFloatingPageWindow(def)
+                        w.toggle()
+                    end
                 end))
 
                 table.insert(iconEntries, entry)
@@ -17746,6 +17924,32 @@ do
                     end)
                 end
             end
+        end
+
+        local function syncDevPanelHost(useNewDesign)
+            local panel = App.UI.Windows and App.UI.Windows.DevPanel
+            if not panel or App.State.devToolsUnlocked ~= true then return end
+            local targetParent = useNewDesign and ndGui or App.UI.ScreenGui
+            if targetParent and panel.Parent ~= targetParent then panel.Parent = targetParent end
+            panel.AnchorPoint = Vector2.new(1, 1)
+            panel.Position = useNewDesign and UDim2.new(1, -20, 1, -120) or UDim2.new(1, -60, 1, -30)
+
+            local function applyLayer(obj)
+                if not obj:IsA("GuiObject") then return end
+                local original = obj:GetAttribute("__PS_DevOriginalZIndex")
+                if useNewDesign then
+                    if original == nil then
+                        original = obj.ZIndex
+                        obj:SetAttribute("__PS_DevOriginalZIndex", original)
+                    end
+                    obj.ZIndex = (tonumber(original) or obj.ZIndex) + 50
+                elseif original ~= nil then
+                    obj.ZIndex = tonumber(original) or obj.ZIndex
+                    obj:SetAttribute("__PS_DevOriginalZIndex", nil)
+                end
+            end
+            applyLayer(panel)
+            for _, desc in ipairs(panel:GetDescendants()) do applyLayer(desc) end
         end
 
         local savedVisibleNDFrames = {}
@@ -17907,6 +18111,15 @@ do
             dockActive = enabled
             barVisible = true
             activeDragState = nil
+            syncDevPanelHost(enabled)
+            -- The legacy DevPanel is only a hidden compatibility host for the
+            -- Classic interface. Never leave it on-screen when switching designs.
+            if App.State.devToolsUnlocked and App.UI.Windows.DevPanel then
+                App.State.shared.devPanelOpen = false
+                App.UI.Windows.DevPanel.Visible = false
+                App.UI.Windows.DevPanel.Size = UDim2.new(0, 0, 0, 0)
+                setDockDevIconOpen(false)
+            end
 
             App.UI._hudPosTweens = App.UI._hudPosTweens or {}
             local function cancelHudTween(key)
@@ -23472,12 +23685,18 @@ do
             local panel = App.UI.Windows.DevPanel
             if not panel then return end
             if App.State.shared.devPanelOpen then return end
+            if panel.Parent ~= App.UI.ScreenGui then panel.Parent = App.UI.ScreenGui end
+            panel.AnchorPoint = Vector2.new(1, 1)
+            panel.Position = UDim2.new(1, -60, 1, -30)
             App.State.shared.devPanelOpen = true
-            if not panel.Visible then
-                panel.Visible = true
-                panel.Size = UDim2.new(0, 0, 0, 0)
-            end
-            App.Services.TweenService:Create(panel, TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {Size = UDim2.new(0, 280, 0, 280)}):Play()
+            panel.Visible = true
+            local prev = App.UI._devPanelTween
+            if prev then pcall(function() prev:Cancel() end) end
+            local tw = App.Services.TweenService:Create(panel, TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+                Size = UDim2.new(0, 280, 0, 280),
+            })
+            App.UI._devPanelTween = tw
+            tw:Play()
         end)
     end
 end
@@ -27883,6 +28102,24 @@ App.Modules.run("features/autofarm", function(modScope)
     local activeToggleModes = {}
     Farm.workerFns = Farm.workerFns or {}
 
+    -- Shared prompt helpers must live at module scope: the arbiter and both
+    -- airdrop/drone workers use them from different lexical blocks.
+    local findOilDepotDeliveryPrompt: any = nil
+    local function findAirdropPrompt(obj, requireEnabled)
+        if not obj or not obj.Parent then return nil end
+        local ok, descendants = pcall(function() return obj:GetDescendants() end)
+        if not ok or type(descendants) ~= "table" then return nil end
+        local firstPrompt = nil
+        for _, node in ipairs(descendants) do
+            if node:IsA("ProximityPrompt") then
+                firstPrompt = firstPrompt or node
+                if requireEnabled ~= true or node.Enabled then return node end
+            end
+        end
+        if requireEnabled == true then return nil end
+        return firstPrompt
+    end
+
     -- Shared, bounded scanner: cooperative yields and cancellation checks keep
     -- large streamed searches from creating single-frame stalls.
     local scanDescendantsCooperative = App.Utilities.scanDescendantsCooperative
@@ -29152,9 +29389,7 @@ do
     -- Round-robin: crates first on startup, then oil, munitions, airdrop, build, drones.
     local S = App.State
     local ORDER = { "autoCrates", "autoOil", "autoMunitions", "autoCollectParts", "autoAirdrop", "buildBuy", "autoDrones", "buildCollect" }
-    local findOilDepotDeliveryPrompt: any = nil ; do local _ = findOilDepotDeliveryPrompt end
-local findAirdropPrompt: any = nil ; do local _ = findAirdropPrompt end
-local OWNER_KEY = { buildBuy = "autoBuild", buildCollect = "autoBuild", autoMunitions = "autoMunitions" }
+    local OWNER_KEY = { buildBuy = "autoBuild", buildCollect = "autoBuild", autoMunitions = "autoMunitions" }
     local Arb = {
         turn = nil, turnSince = 0, acted = {}, ownerSince = 0, leaseSec = 25,
         grants = {}, blockedCounts = {}, lastGrantedAt = {}, lastDoneAt = {},
@@ -31084,7 +31319,9 @@ deliverCarriedCollectible = function(ownerKey, mode, hrp, char, preferredDestina
             local streamPart
             local streamKey = mode.collectFor == "parts" and "parts" or "money"
             if ownerKey == "autoCrates" or ownerKey == "autoOil" then
-                streamPart = select(1, findOilDepotDeliveryPrompt(ownerKey == "autoCrates" and "money" or streamKey, false))
+                if type(findOilDepotDeliveryPrompt) == "function" then
+                    streamPart = select(1, findOilDepotDeliveryPrompt(ownerKey == "autoCrates" and "money" or streamKey, false))
+                end
             else
                 local _, resolvedPart = resolveTarget()
                 streamPart = resolvedPart
@@ -31387,7 +31624,9 @@ deliverCarriedCollectible = function(ownerKey, mode, hrp, char, preferredDestina
                 local streamKey = mode.collectFor == "parts" and "parts" or "money"
                 local streamPart
                 if ownerKey == "autoOil" or ownerKey == "autoCrates" then
-                    streamPart = select(1, findOilDepotDeliveryPrompt(ownerKey == "autoCrates" and "money" or streamKey, false))
+                    if type(findOilDepotDeliveryPrompt) == "function" then
+                        streamPart = select(1, findOilDepotDeliveryPrompt(ownerKey == "autoCrates" and "money" or streamKey, false))
+                    end
                 else
                     streamPart = select(1, findNamedCollectibleDropoff(streamKey, false))
                 end
@@ -34729,20 +34968,6 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                 end
             end
             return true
-        end
-        findAirdropPrompt = function(obj, requireEnabled)
-            if not obj or not obj.Parent then return nil end
-            local ok, descendants = pcall(function() return obj:GetDescendants() end)
-            if not ok or type(descendants) ~= "table" then return nil end
-            local firstPrompt = nil
-            for _, node in ipairs(descendants) do
-                if node:IsA("ProximityPrompt") then
-                    firstPrompt = firstPrompt or node
-                    if requireEnabled ~= true or node.Enabled then return node end
-                end
-            end
-            if requireEnabled == true then return nil end
-            return firstPrompt
         end
         local function isAirdropTypeAllowed(objName)
             local types = App.State.settings.airdropTypes
@@ -38528,6 +38753,36 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
         local sourceId = WORKER_SPECS["autofarm#6"]
         add("Auto Rebirth and Munitions worker IDs differ", MODE_TO_WORKER.autoMunitions ~= "autofarm#6"
             and sourceId ~= nil, "rebirth=#6, munitions=" .. tostring(MODE_TO_WORKER.autoMunitions))
+        local requiredAutoWorkers = {
+            { "Auto Build", "autoBuild", "autofarm#1" },
+            { "Auto Crates", "autoCrates", "autofarm#2" },
+            { "Auto Oil", "autoOil", "autofarm#3" },
+            { "Auto Airdrop", "autoAirdrop", "autofarm#4" },
+            { "Auto Drones", "autoDrones", "autofarm#5" },
+            { "Auto Rebirth", "autoRebirth", "autofarm#6" },
+            { "Auto Munitions", "autoMunitions", "autofarm#7" },
+            { "Auto Collect Parts", "autoCollectParts", "autofarm#8" },
+        }
+        for _, item in ipairs(requiredAutoWorkers) do
+            local label, settingKey, workerId = item[1], item[2], item[3]
+            local spec = WORKER_SPECS[workerId]
+            local status = App.Modules.workerStatus and App.Modules.workerStatus[workerId]
+            local functionOk = type(Farm.workerFns[settingKey]) == "function"
+            local settingOk = type(App.State.settings[settingKey]) == "boolean"
+            local specOk = spec ~= nil and type(spec.keys) == "table" and spec.keys[1] == settingKey
+            local statusOk = type(status) == "table"
+            add(label .. " worker registered", functionOk and settingOk and specOk and statusOk,
+                string.format("function=%s setting=%s spec=%s status=%s", tostring(functionOk), tostring(settingOk), tostring(specOk), tostring(statusOk)))
+        end
+        add("Auto Predict setting is boolean", type(App.State.settings.autoPredict) == "boolean",
+            type(App.State.settings.autoPredict))
+        add("Auto Execute sync function available",
+            type(App.State.settings.autoExecute) == "boolean" and type(App.Features.syncAutoExecute) == "function",
+            "setting=" .. type(App.State.settings.autoExecute) .. ", sync=" .. type(App.Features.syncAutoExecute))
+        add("Shared oil depot prompt scanner available", type(findOilDepotDeliveryPrompt) == "function",
+            type(findOilDepotDeliveryPrompt))
+        add("Shared airdrop prompt scanner available", type(findAirdropPrompt) == "function",
+            type(findAirdropPrompt))
         local workerNames = {}
         local workerIdsUnique = true
         for modeName, workerName in pairs(MODE_TO_WORKER) do
