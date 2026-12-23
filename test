@@ -1,5 +1,5 @@
--- v2.1 beta 38
-local SCRIPT_VERSION = "v2.1 beta 38"
+-- v2.1 beta 39
+local SCRIPT_VERSION = "v2.1 beta 39"
 
 -- Auto Execute is a user-level preference, not a config-owned toggle. A separate
 -- state file prevents an old config containing autoExecute=true from silently
@@ -13982,9 +13982,11 @@ do
                 { key = "Combat",  label = "Combat",  color = Color3.fromRGB(244, 63, 94),  accent = Color3.fromRGB(244, 63, 94) },
                 { key = "Player",  label = "Player",  color = Color3.fromRGB(59, 130, 246), accent = Color3.fromRGB(59, 130, 246) },
                 { key = "Visuals", label = "Visuals", color = Color3.fromRGB(139, 92, 246), accent = Color3.fromRGB(139, 92, 246) },
-                { key = "Auto",    label = "Auto",    color = Color3.fromRGB(16, 185, 129), accent = Color3.fromRGB(16, 185, 129) },
                 { key = "Binds",   label = "Binds",   color = Color3.fromRGB(245, 158, 11), accent = Color3.fromRGB(245, 158, 11) },
             }
+            if App.State.isWarTycoon then
+                table.insert(defs, 4, { key = "Auto", label = "Auto", color = Color3.fromRGB(16, 185, 129), accent = Color3.fromRGB(16, 185, 129) })
+            end
             if App.UI.Pages and App.UI.Pages.PageRage
                 and not (App.State.execState and App.State.execState.isSimpleMode) then
                 table.insert(defs, { key = "Rage", label = "Rage", color = Color3.fromRGB(220, 38, 38), accent = Color3.fromRGB(220, 38, 38) })
@@ -15434,14 +15436,23 @@ do
                 createNDToggle(l, "Auto Predict", "autoPredict", accent)
                 createNDSlider(r, "Auto Predict Calibration", 3000, 3200, 1, "autoPredictCalibration", accent)
 
-                l, r = createNDRow2(mainScroll, 36)
-                createNDToggle(l, "Shoot While Sprinting", "shootWhileSprinting", accent)
-                createNDSegment(r, "Target", {
-                    { key = "Head", short = "Head" },
-                    { key = "Body", short = "Body" },
-                }, App.State.settings.aimbotTarget or "Head", accent, function(k)
-                    App.State.settings.aimbotTarget = k
-                end)
+                if App.State.isWarTycoon then
+                    l, r = createNDRow2(mainScroll, 36)
+                    createNDToggle(l, "Shoot While Sprinting", "shootWhileSprinting", accent)
+                    createNDSegment(r, "Target", {
+                        { key = "Head", short = "Head" },
+                        { key = "Body", short = "Body" },
+                    }, App.State.settings.aimbotTarget or "Head", accent, function(k)
+                        App.State.settings.aimbotTarget = k
+                    end)
+                else
+                    createNDSegment(mainScroll, "Target", {
+                        { key = "Head", short = "Head" },
+                        { key = "Body", short = "Body" },
+                    }, App.State.settings.aimbotTarget or "Head", accent, function(k)
+                        App.State.settings.aimbotTarget = k
+                    end)
+                end
 
                 addNDSectionHeader("HITBOXES")
                 l, r = createNDRow2(mainScroll, 36)
@@ -15685,13 +15696,15 @@ do
                 addNDSectionHeader("TELEPORT")
                 createNDToggle(mainScroll, "Click TP (LMB)", "clickTp", accent)
 
-                l, r = createNDRow2(mainScroll, 34)
-                createNDButton(l, "TP to Base", accent, function()
-                    if App.Features and App.Features.tpToBase then pcall(App.Features.tpToBase) end
-                end)
-                createNDButton(r, "TP to Capture", accent, function()
-                    if App.Features and App.Features.tpToCapture then pcall(App.Features.tpToCapture) end
-                end)
+                if App.State.isWarTycoon then
+                    l, r = createNDRow2(mainScroll, 34)
+                    createNDButton(l, "TP to Base", accent, function()
+                        if App.Features and App.Features.tpToBase then pcall(App.Features.tpToBase) end
+                    end)
+                    createNDButton(r, "TP to Capture", accent, function()
+                        if App.Features and App.Features.tpToCapture then pcall(App.Features.tpToCapture) end
+                    end)
+                end
 
                 l, r = createNDRow2(mainScroll, 34)
                 local _, chCTp = createNDButton(l, "Custom TPs", accent, function()
@@ -16160,61 +16173,63 @@ do
                 end, true)
                 if chESP then sideChevrons["detailed_esp"] = chESP end
 
-                addNDSectionHeader("WORLD & VEHICLE ESP")
-                l, r = createNDRow2(mainScroll, 36)
-                createNDToggle(l, "Vehicle ESP", "vehicleEsp", accent, function(v)
-                    if v then
-                        App.State.vehicleEspForceScan = true
-                    elseif App.Features and App.Features.clearAllVehicleEsp then
-                        App.Features.clearAllVehicleEsp()
+                if App.State.isWarTycoon then
+                    addNDSectionHeader("WORLD & VEHICLE ESP")
+                    l, r = createNDRow2(mainScroll, 36)
+                    createNDToggle(l, "Vehicle ESP", "vehicleEsp", accent, function(v)
+                        if v then
+                            App.State.vehicleEspForceScan = true
+                        elseif App.Features and App.Features.clearAllVehicleEsp then
+                            App.Features.clearAllVehicleEsp()
+                        end
+                    end)
+                    createNDToggle(r, "Explosives ESP", "explosivesEsp", accent)
+
+                    do
+                        local vGroup = Instance.new("Frame")
+                        vGroup.Size = UDim2.new(1, 0, 0, 0)
+                        vGroup.AutomaticSize = Enum.AutomaticSize.Y
+                        vGroup.BackgroundColor3 = Color3.fromRGB(20, 26, 40)
+                        vGroup.BackgroundTransparency = 0.45
+                        vGroup.BorderSizePixel = 0
+                        vGroup.ZIndex = mainScroll.ZIndex + 1
+                        local vgc = Instance.new("UICorner"); vgc.CornerRadius = UDim.new(0, 10); vgc.Parent = vGroup
+                        local vgs = Instance.new("UIStroke"); vgs.Color = accent; vgs.Transparency = 0.72; vgs.Thickness = 1; vgs.Parent = vGroup
+                        local vgp = Instance.new("UIPadding"); vgp.PaddingTop = UDim.new(0, 6); vgp.PaddingBottom = UDim.new(0, 6); vgp.PaddingLeft = UDim.new(0, 8); vgp.PaddingRight = UDim.new(0, 8); vgp.Parent = vGroup
+                        local vgl = Instance.new("UIListLayout"); vgl.SortOrder = Enum.SortOrder.LayoutOrder; vgl.Padding = UDim.new(0, 4); vgl.Parent = vGroup
+                        vGroup.Parent = mainScroll
+
+                        local vHdr = Instance.new("TextLabel")
+                        vHdr.Size = UDim2.new(1, 0, 0, 14)
+                        vHdr.BackgroundTransparency = 1
+                        vHdr.Text = "Vehicle ESP Filters"
+                        vHdr.TextColor3 = accent
+                        vHdr.Font = Enum.Font.GothamBold
+                        vHdr.TextSize = 10
+                        vHdr.TextXAlignment = Enum.TextXAlignment.Left
+                        vHdr.LayoutOrder = 1
+                        vHdr.ZIndex = vGroup.ZIndex + 1
+                        vHdr.Parent = vGroup
+
+                        local chipsObj = createNDChips(vGroup, App.State.settings.vehicleEspTypes, {
+                            { key = "tank", label = "Tanks" },
+                            { key = "plane", label = "Planes" },
+                            { key = "helicopter", label = "Helis" },
+                            { key = "boat", label = "Boats" },
+                            { key = "vehicle", label = "Vehicles" },
+                            { key = "hovercraft", label = "Hovercrafts" },
+                        }, accent)
+                        if chipsObj and chipsObj:IsA("GuiObject") then chipsObj.LayoutOrder = 2 end
                     end
-                end)
-                createNDToggle(r, "Explosives ESP", "explosivesEsp", accent)
 
-                do
-                    local vGroup = Instance.new("Frame")
-                    vGroup.Size = UDim2.new(1, 0, 0, 0)
-                    vGroup.AutomaticSize = Enum.AutomaticSize.Y
-                    vGroup.BackgroundColor3 = Color3.fromRGB(20, 26, 40)
-                    vGroup.BackgroundTransparency = 0.45
-                    vGroup.BorderSizePixel = 0
-                    vGroup.ZIndex = mainScroll.ZIndex + 1
-                    local vgc = Instance.new("UICorner"); vgc.CornerRadius = UDim.new(0, 10); vgc.Parent = vGroup
-                    local vgs = Instance.new("UIStroke"); vgs.Color = accent; vgs.Transparency = 0.72; vgs.Thickness = 1; vgs.Parent = vGroup
-                    local vgp = Instance.new("UIPadding"); vgp.PaddingTop = UDim.new(0, 6); vgp.PaddingBottom = UDim.new(0, 6); vgp.PaddingLeft = UDim.new(0, 8); vgp.PaddingRight = UDim.new(0, 8); vgp.Parent = vGroup
-                    local vgl = Instance.new("UIListLayout"); vgl.SortOrder = Enum.SortOrder.LayoutOrder; vgl.Padding = UDim.new(0, 4); vgl.Parent = vGroup
-                    vGroup.Parent = mainScroll
+                    l, r = createNDRow2(mainScroll, 36)
+                    createNDToggle(l, "Submarine ESP", "submarineEsp", accent)
+                    createNDToggle(r, "UAV ESP", "uavEsp", accent)
 
-                    local vHdr = Instance.new("TextLabel")
-                    vHdr.Size = UDim2.new(1, 0, 0, 14)
-                    vHdr.BackgroundTransparency = 1
-                    vHdr.Text = "Vehicle ESP Filters"
-                    vHdr.TextColor3 = accent
-                    vHdr.Font = Enum.Font.GothamBold
-                    vHdr.TextSize = 10
-                    vHdr.TextXAlignment = Enum.TextXAlignment.Left
-                    vHdr.LayoutOrder = 1
-                    vHdr.ZIndex = vGroup.ZIndex + 1
-                    vHdr.Parent = vGroup
-
-                    local chipsObj = createNDChips(vGroup, App.State.settings.vehicleEspTypes, {
-                        { key = "tank", label = "Tanks" },
-                        { key = "plane", label = "Planes" },
-                        { key = "helicopter", label = "Helis" },
-                        { key = "boat", label = "Boats" },
-                        { key = "vehicle", label = "Vehicles" },
-                        { key = "hovercraft", label = "Hovercrafts" },
-                    }, accent)
-                    if chipsObj and chipsObj:IsA("GuiObject") then chipsObj.LayoutOrder = 2 end
+                    l, r = createNDRow2(mainScroll, 36)
+                    createNDToggle(l, "UGV ESP", "ugvEsp", accent)
+                    createNDToggle(r, "Drone ESP", "droneEsp", accent)
                 end
-
-                l, r = createNDRow2(mainScroll, 36)
-                createNDToggle(l, "Submarine ESP", "submarineEsp", accent)
-                createNDToggle(r, "UAV ESP", "uavEsp", accent)
-
-                l, r = createNDRow2(mainScroll, 36)
-                createNDToggle(l, "UGV ESP", "ugvEsp", accent)
-                createNDToggle(r, "Drone ESP", "droneEsp", accent)
 
                 addNDSectionHeader("SCREEN & CROSSHAIR")
                 createNDToggle(mainScroll, "No Flash", "noFlash", accent)
@@ -16704,9 +16719,11 @@ do
                 createNDToggle(l, "Anti AFK", "antiAfk", accent)
                 createNDToggle(r, "Auto Execute", "autoExecute", accent)
 
-                l, r = createNDRow2(mainScroll, 36)
-                createNDToggle(l, "Quiet Vehicle Engine (-75%)", "quietVehicleEngine", accent)
-                createNDToggle(r, "Mute sound in wt menu", "muteMusicUntilTeam", accent)
+                if App.State.isWarTycoon then
+                    l, r = createNDRow2(mainScroll, 36)
+                    createNDToggle(l, "Quiet Vehicle Engine (-75%)", "quietVehicleEngine", accent)
+                    createNDToggle(r, "Mute sound in wt menu", "muteMusicUntilTeam", accent)
+                end
 
                 addNDSectionHeader("TARGET FILTER")
                 createNDButton(mainScroll, "Enemies  •  " .. App.State.shared.getBlackListTargetLabel(), accent, function()
@@ -25121,19 +25138,38 @@ do
         App.State.Camera = workspace.CurrentCamera
         if not App.State.Camera then return end
         local mouseLoc
+        local fovRingLoc
+        local guiInset = Vector2.new(0, 0)
+        if not App.State.isWarTycoon and App.Services.GuiService then
+            local okInset, topLeftInset = pcall(function()
+                return App.Services.GuiService:GetGuiInset()
+            end)
+            if okInset and typeof(topLeftInset) == "Vector2" then
+                guiInset = topLeftInset
+            end
+        end
+
         if App.State.execState.isMobile then
-            mouseLoc = Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2)
+            local viewportCenter = Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2)
+            mouseLoc = viewportCenter
+            fovRingLoc = App.State.isWarTycoon and viewportCenter or (viewportCenter + guiInset)
         elseif not App.State.isWarTycoon then
             local inputService = App.Services.UserInputService
             if inputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
-                mouseLoc = Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2)
+                local viewportCenter = Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2)
+                mouseLoc = viewportCenter
+                fovRingLoc = viewportCenter + guiInset
             else
-                mouseLoc = inputService:GetMouseLocation()
-                local inset = App.Services.GuiService and App.Services.GuiService:GetGuiInset()
-                if inset then mouseLoc = mouseLoc - inset end
+                local screenMouseLoc = inputService:GetMouseLocation()
+                fovRingLoc = screenMouseLoc
+                -- WorldToViewportPoint returns viewport-relative coordinates;
+                -- Drawing objects use screen coordinates, so only the targeting
+                -- coordinate is adjusted by the top-left GUI inset.
+                mouseLoc = screenMouseLoc - guiInset
             end
         else
             mouseLoc = App.Services.UserInputService:GetMouseLocation()
+            fovRingLoc = mouseLoc
         end
         local trackDist = App.State.settings.aimbot and App.State.settings.fov or 120
         local closestForDamage = nil
@@ -25143,7 +25179,7 @@ do
         local fovRing = App.Drawing and App.Drawing.FOVring
         local showFovRing = App.State.settings.fovEnabled and (App.State.settings.aimbot or App.State.settings.rageSilentAim)
         if fovRing then
-            fovRing.Position = mouseLoc
+            fovRing.Position = fovRingLoc or mouseLoc
             if showFovRing then
                 fovTargetTrans = 1
                 if not fovRing.Visible then fovRing.Visible = true end
