@@ -1,5 +1,5 @@
--- v2.1 beta 29
-local SCRIPT_VERSION = "v2.1 beta 29"
+-- v2.1 beta 31
+local SCRIPT_VERSION = "v2.1 beta 31"
 
 -- Auto Execute is a user-level preference, not a config-owned toggle. A separate
 -- state file prevents an old config containing autoExecute=true from silently
@@ -17059,7 +17059,6 @@ do
                                 local targetId = candidates[1]
                                 if App.State.shared.markServerHopTarget then App.State.shared.markServerHopTarget(targetId) end
                                 ndHopInProgress = true
-                                hopBtn.Text = "Joining..."
                                 local okTeleport, teleportError = pcall(function()
                                     App.Services.TeleportService:TeleportToPlaceInstance(game.PlaceId, targetId, App.State.LocalPlayer)
                                 end)
@@ -21078,19 +21077,21 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
                 fovWatcherSeatPart = watcherSeat
                 seatTransitionUntil = math.max(seatTransitionUntil, watcherNow + 0.95)
             end
-            if watcherSeat and not App.State.settings.disableVehicleZoom then
-                -- Vehicle sights may use non-FOV camera transforms too. Do not write
-                -- Custom FOV over the game's native vehicle aiming camera.
+            -- A seat transition commonly resets the game's camera to 70 FOV even
+            -- when the player is not aiming. Keep Custom FOV for this neutral value;
+            -- only a genuine FOV reduction below the neutral threshold belongs to
+            -- the vehicle sight and is passed through to the game.
+            local watcherTarget = math.clamp(tonumber(App.State.settings.customFovValue) or 70, 5, 120)
+            local watcherVehicleZoomThreshold = math.min(69.99, watcherTarget - 0.75)
+            if watcherSeat and not App.State.settings.disableVehicleZoom
+                and cam.FieldOfView < watcherVehicleZoomThreshold then
                 wasNativeFovControl = true
                 previousFovContext = "vehicle_zoom"
                 lastScriptFov = nil
                 return
             end
-            local watcherTarget = watcherSeat and 120
-                or math.clamp(tonumber(App.State.settings.customFovValue) or 70, 5, 120)
-            -- When Disable Vehicle Zoom is ON, vehicle entry commonly makes the game
-            -- write 70 FOV. Treat that as a neutral reset and restore the configured FOV;
-            -- genuine vehicle zoom remains available when the option is OFF (native pass-through above).
+            -- A neutral vehicle-entry reset to 70 is not ADS. Keep the configured
+            -- Custom FOV unless the native sight has produced a real zoom reduction.
             if watcherSeat and not bomberSightActive and cam.FieldOfView >= 69.99 then
                 lastScriptFov = watcherTarget
                 setCameraFovSafe(cam, watcherTarget)
@@ -21115,7 +21116,7 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
             -- FOV from this property callback. The game must be allowed to make every
             -- native ADS step, whether its scope FOV is above or below the custom value.
             if watcherWeaponAim then return end
-            local zoomFloor = watcherSeat and 69.99 or 69.5
+            local zoomFloor = watcherSeat and watcherVehicleZoomThreshold or 69.5
             if (not currentFovAllowZoom or cur >= zoomFloor) and math.abs(cur - target) > 0.25 then
                 setCameraFovSafe(cam, target)
             end
@@ -21385,38 +21386,6 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
             local curFov = cam.FieldOfView
             local now = os.clock()
             local startupInVehicle = false
-
-            if inVehicle and not App.State.settings.disableVehicleZoom then
-                -- Native vehicle aiming is not always represented by FOV < 70. The
-                -- game may animate CameraSubject/CFrame or use a sight camera. Fully
-                -- release FOV ownership while vehicle zoom is allowed.
-                weaponScopeActive = false
-                weaponAimExitPending = false
-                weaponAimToggleExitCandidate = false
-                weaponAimReleaseUntil = 0
-                lastWeaponAimFov = nil
-                weaponFovReturnTransition = nil
-                weaponFovReturnGuardUntil = 0
-                wasNativeFovControl = true
-                previousFovContext = "vehicle_zoom"
-                lastScriptFov = nil
-                currentFovAllowZoom = true
-                fovAnimFrom = nil
-                fovAnimStart = 0
-                fovAnimEnd = 0
-                fovAnimVelocity = 0
-                fovAnimLastUpdate = 0
-                lastSeatPart = seatPart
-                fovWatcherSeatPart = seatPart
-                -- Mark the custom-FOV session as suspended, not something to restore
-                -- over the native vehicle camera when the toggle is changed in-seat.
-                fr.camera = nil
-                fr.baseFov = nil
-                fr.restored = true
-                fr.fovWasCustom = false
-                fovDbg("vehicle_native_fov_passthrough", cam, targetFov, seatPart)
-                return
-            end
 
             if inVehicle or not holdingWeapon or App.State.settings.disableGunZoom then
                 weaponScopeActive = false
@@ -21723,10 +21692,12 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
             -- Let the game finish the seat camera reset and process the first vehicle
             -- wheel movement before Custom FOV resumes. This prevents the first scope
             -- zoom from being immediately overwritten by the configured FOV.
+            local vehicleNativeZoomThreshold = math.min(69.99, targetFov - 0.75)
             if inVehicle and not inBomber and (inSeatTransition or now < vehicleWheelGraceUntil) then
-                -- Keep the configured vehicle FOV even during the game's seat reset.
-                -- Only values below 70 are allowed through as genuine native sight zoom.
-                if curFov >= 69.99 and math.abs(curFov - targetFov) > 0.25 then
+                -- A neutral seat-entry reset must not replace the configured FOV.
+                -- Pass through only a reduction that is genuinely below the active
+                -- Custom FOV target, which distinguishes ADS from the game's 70 reset.
+                if curFov >= vehicleNativeZoomThreshold and math.abs(curFov - targetFov) > 0.25 then
                     setCameraFovSafe(cam, targetFov)
                     lastScriptFov = targetFov
                     fovDbg("vehicle_neutral_fov_lock", cam, targetFov, seatPart)
@@ -21740,7 +21711,7 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
             -- neutral FOV. FOV-only detection therefore cannot tell scope from exit.
             -- Prefer the actual ADS input (RMB / gamepad trigger); retain a deep-FOV
             -- fallback for weapons whose scope is not bound to those inputs.
-            local vehicleZoomDetected = canVehicleZoom and curFov < 69.99
+            local vehicleZoomDetected = canVehicleZoom and curFov < vehicleNativeZoomThreshold
             local gunFovReduced = canGunZoom and curFov < (targetFov - 0.05)
             -- When switching weapons while Disable Gun Zoom is OFF, the game resets
             -- camera FOV to neutral 70. Treat 70 as neutral (NOT ADS) whenever the
@@ -40363,16 +40334,16 @@ do
     App.UI.Factories.createToggle("Instant Stinger", RageRGroup2, "rageInstantReload")
     App.UI.Factories.createToggle("Stinger Orbit", RageRGroup2, "rageStingerOrbit")
 
-    local function tovec3(v)
+    local function _tovec3(v)
         if typeof(v) == "Vector3" then return v end
         if typeof(v) == "vector" then return Vector3.new(v.x, v.y, v.z) end
         return nil
     end
 
-    local saTarget = nil
-    local saTime = 0
+    local _saTarget = nil
+    local _saTime = 0
     
-    local function createBeamTracer(startPos, endPos, color)
+    local function _createBeamTracer(startPos, endPos, color)
         if not App.State.settings.rageTracers then return end
         
         local part0 = Instance.new("Part", App.State.Camera)
@@ -40421,7 +40392,7 @@ do
         end
     end))
 
-    local function getSilentAimTarget()
+    local function _getSilentAimTarget()
         if not App.State.Camera then return nil end
         local closestHead, minScreenDist = nil, math.huge
         local center = Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2)
@@ -40499,321 +40470,52 @@ do
             end
         end))
     end
-    local vecCreate = (vector and vector.create) or Vector3.new
-
-    if hookmetamethod and newcclosure and getnamecallmethod and checkcaller then
-    -- beta28's Protocol 5 wrapper remains installed at the top of the hook chain.
-    -- Keep it permanently transparent and reuse the older Protocol 4 dispatcher,
-    -- which has a strict fast path for ordinary FireServer calls.
-    local protocol5Box = sharedEnv.__PS_NamecallBox_v5
-    if type(protocol5Box) == "table" then
-        protocol5Box.handler = nil
-        protocol5Box.ownerToken = nil
-    end
-
-    -- Protocol 4 uses a self-bound forwarder. The handler no longer needs to
-    -- guess whether hookmetamethod returned a raw __namecall or a bound wrapper.
-    -- Older wrappers are left installed but their handlers are detached, making
-    -- them transparent pass-through layers underneath this one.
-    local previousHookBox = sharedEnv.__PS_NamecallBox
-    if type(previousHookBox) == "table" and previousHookBox.installed
-        and previousHookBox.wrapperVersion ~= 4 then
-        previousHookBox.handler = nil
-        previousHookBox.ownerToken = nil
-    end
-
-    local hookBox = sharedEnv.__PS_NamecallBox_v4
-    if type(hookBox) ~= "table" or (hookBox.installed and hookBox.wrapperVersion ~= 4) then
-        if type(hookBox) == "table" then
-            hookBox.handler = nil
-            hookBox.ownerToken = nil
-        end
-        hookBox = {}
-        sharedEnv.__PS_NamecallBox_v4 = hookBox
-    end
-    sharedEnv.__PS_NamecallBox = hookBox
-    activeHookBox = hookBox
-    hookBox.handler = nil
-    hookBox.ownerToken = myHookToken
-
-    local function isGunFireRemote(instance)
-        if instance == firegunremote or instance == bullethitremote then return true end
-        if typeof(instance) ~= "Instance" then return false end
-        local ok, result = pcall(function()
-            return instance:IsA("RemoteEvent")
-                and instance.Parent == bfs_hook
-                and (instance.Name == "FireGun" or instance.Name == "BulletHit")
+    -- Diagnostic passthrough build:
+    -- detach every namecall dispatcher installed by earlier hub versions.
+    -- The wrappers remain as transparent layers, but no hub feature may inspect,
+    -- rewrite, suppress, or replace any namecall while ordinary weapon firing is tested.
+    local function detachNamecallBox(box)
+        if type(box) ~= "table" then return end
+        pcall(function()
+            box.handler = nil
+            box.ownerToken = nil
+            box.dispatchMode = "diagnostic-transparent"
         end)
-        return ok and result == true
     end
-
-    local function isFireGunRemote(instance)
-        if instance == firegunremote then return true end
-        if typeof(instance) ~= "Instance" then return false end
-        local ok, result = pcall(function()
-            return instance:IsA("RemoteEvent")
-                and instance.Parent == bfs_hook
-                and instance.Name == "FireGun"
-        end)
-        return ok and result == true
-    end
-
-    local function isBulletHitRemote(instance)
-        if instance == bullethitremote then return true end
-        if typeof(instance) ~= "Instance" then return false end
-        local ok, result = pcall(function()
-            return instance:IsA("RemoteEvent")
-                and instance.Parent == bfs_hook
-                and instance.Name == "BulletHit"
-        end)
-        return ok and result == true
-    end
-
-    if not hookBox.installed then
-        local okInstall, installedResult = pcall(function()
-            local origNc
-            origNc = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-                local okMethod, method = pcall(getnamecallmethod)
-                if not okMethod then return origNc(self, ...) end
-
-                -- Every FireServer call is passed straight through unless one
-                -- of the two features that genuinely needs interception is on:
-                -- Silent Aim for the gun remotes, or Guided Rocket Mods for its
-                -- own rocket remote. This protects ordinary weapon damage even
-                -- when remote instances were recreated after the hook was made.
-                if method == "FireServer" then
-                    local silentAimNeedsHook = App.State.settings.rageSilentAim == true
-                        and isGunFireRemote(self)
-                    local guidedRocketNeedsHook = App.State.settings.rageGuidedRocketMods == true
-                        and self == hithremote_hook
-                    if not silentAimNeedsHook and not guidedRocketNeedsHook then
-                        return origNc(self, ...)
-                    end
-                elseif method == "Fire" then
-                    if not (App.State.settings.rageGuidedRocketMods == true and self == firebindable_hook) then
-                        return origNc(self, ...)
-                    end
-                elseif method == "Play" or method == "Resume" or method == "PlayLocalSound" then
-                    if App.State.settings.hitSound == "none" then return origNc(self, ...) end
-                else
-                    return origNc(self, ...)
-                end
-
-                local handler = hookBox.handler
-                if type(handler) ~= "function" then return origNc(self, ...) end
-
-                local callArgs = table.pack(...)
-                local originalWasCalled = false
-                local function callOriginal(...)
-                    originalWasCalled = true
-                    return origNc(self, ...)
-                end
-                local dispatched = table.pack(pcall(function()
-                    return handler(callOriginal, self, table.unpack(callArgs, 1, callArgs.n))
-                end))
-
-                if not dispatched[1] then
-                    local targetName = "?"
-                    pcall(function()
-                        if typeof(self) == "Instance" then targetName = self:GetFullName() end
-                    end)
-                    warn(string.format(
-                        "[namecall] handler error: method=%s target=%s originalCalled=%s error=%s",
-                        tostring(method), tostring(targetName), tostring(originalWasCalled), tostring(dispatched[2])
-                    ))
-                    -- Never send a RemoteEvent twice if the original call itself
-                    -- was the source of the exception.
-                    if originalWasCalled then error(dispatched[2], 0) end
-                    return callOriginal(table.unpack(callArgs, 1, callArgs.n))
-                end
-                return table.unpack(dispatched, 2, dispatched.n)
-            end))
-            return origNc
-        end)
-        hookBox.installed = okInstall and type(installedResult) == "function"
-        if hookBox.installed then hookBox.wrapperVersion = 4 end
-        if not okInstall then
-            warn("[namecall] hook installation failed: " .. tostring(installedResult))
+    if type(sharedEnv) == "table" then
+        local boxKeys = {
+            "__PS_NamecallBox",
+            "__PS_NamecallBox_v2",
+            "__PS_NamecallBox_v3",
+            "__PS_NamecallBox_v4",
+            "__PS_NamecallBox_v5",
+        }
+        for _, key in ipairs(boxKeys) do
+            detachNamecallBox(sharedEnv[key])
         end
     end
-
-    hookBox.dispatchMode = "selective-fireserver-bypass"
-    print("[namecall] normal FireServer calls bypass feature handler while Silent Aim is off")
-
-    hookBox.handler = function(oldnc, self, ...)
-        -- Protocol 4 passes a forwarder already bound to this namecall's self.
-        local function forward(...)
-            return oldnc(...)
-        end
-        local method = getnamecallmethod()
-        if not isCurrentGen() then return forward(...) end
-        if checkcaller() then return forward(...) end
-
-        if method == "Play" or method == "Resume" then
-            if App.State.settings.hitSound ~= "none" and typeof(self) == "Instance" and self.ClassName == "Sound" then
-                if App.Features.shouldSuppressGameHitSound and App.Features.shouldSuppressGameHitSound(self) then
-                    return nil
-                end
-                if App.Features.recordRecentHitSoundCandidate then
-                    App.Features.recordRecentHitSoundCandidate(self)
-                end
-            end
-            return forward(...)
-        elseif method == "PlayLocalSound" and self == App.Services.SoundService then
-            if App.State.settings.hitSound ~= "none" then
-                local sound = select(1, ...)
-                if App.Features.shouldSuppressGameHitSound and App.Features.shouldSuppressGameHitSound(sound) then
-                    return nil
-                end
-                if App.Features.recordRecentHitSoundCandidate then
-                    App.Features.recordRecentHitSoundCandidate(sound)
-                end
-            end
-            return forward(...)
-        end
-
-        if method == "FireServer" and isBulletHitRemote(self) and App.Features.markLocalHitTarget then
-            local actualTarget = select(2, ...)
-            if typeof(actualTarget) == "Instance" and actualTarget:IsA("BasePart") then
-                pcall(App.Features.markLocalHitTarget, actualTarget, 1.0)
-            end
-        end
-
-        if App.State.execState.isSimpleMode then return forward(...) end
-        if method ~= "Fire" and method ~= "FireServer" then return forward(...) end
-
-        if App.State.settings.rageGuidedRocketMods and self == firebindable_hook and method == "Fire" then
-            local args = table.pack(...)
-            local rargs = args[2]
-            if type(rargs) == "table" and type(rargs.Settings) == "table" then
-                local settingsCopy = {}
-                for k, v in pairs(rargs.Settings) do settingsCopy[k] = v end
-                if settingsCopy.TurnSpeed ~= nil then settingsCopy.TurnSpeed = 1 end
-                if settingsCopy.WireTurnSpeed ~= nil then settingsCopy.WireTurnSpeed = 1 end
-                if settingsCopy.ActivateDistance ~= nil then settingsCopy.ActivateDistance = 0 end
-                if settingsCopy.velocity ~= nil then settingsCopy.velocity = 1200 end
-                if settingsCopy.CloseVelocity ~= nil then settingsCopy.CloseVelocity = 1200 end
-                if settingsCopy.Acceleration ~= nil then settingsCopy.Acceleration = 500 end
-                if settingsCopy.gravity ~= nil then settingsCopy.gravity = Vector3.zero end
-                rargs.Settings = settingsCopy
-            end
-            return forward(table.unpack(args, 1, args.n))
-        end
-
-        if App.State.settings.rageGuidedRocketMods and self == hithremote_hook and method == "FireServer" then
-            local args = table.pack(...)
-            local targetData = args[1]
-            if type(targetData) == "table" and typeof(targetData.Target) == "Instance" then
-                local target, position = targetData.Target, nil
-                if target:IsA("BasePart") then
-                    position = target.Position
-                elseif target:IsA("Model") then
-                    local part = target:FindFirstChild("HumanoidRootPart") or target.PrimaryPart
-                    position = part and part.Position or target:GetPivot().Position
-                end
-                if position then targetData.Position = position end
-            end
-            return forward(table.unpack(args, 1, args.n))
-        end
-
-        if App.State.settings.rageSilentAim and method == "FireServer" then
-            if isFireGunRemote(self) then
-                local args = table.pack(...)
-                local okTarget, target = pcall(getSilentAimTarget)
-                if not okTarget then target = nil end
-                saTarget = target
-                saTime = os.clock()
-                if target and target.Parent then
-                    local camera = App.State.Camera or workspace.CurrentCamera
-                    local origin = tovec3(args[4]) or (camera and camera.CFrame.Position) or Vector3.zero
-                    local delta = target.Position - origin
-                    local direction = delta.Magnitude > 0 and delta.Unit or Vector3.new(0, 0, 1)
-                    if type(args[1]) == "table" then
-                        local newDirections = {}
-                        for i = 1, math.max(#args[1], 1) do
-                            newDirections[i] = vecCreate(direction.X, direction.Y, direction.Z)
-                        end
-                        args[1] = newDirections
-                    end
-                    return forward(table.unpack(args, 1, args.n))
-                end
-                return forward(table.unpack(args, 1, args.n))
-            elseif isBulletHitRemote(self) and saTarget and saTarget.Parent and os.clock() - saTime < 3 then
-                local args = table.pack(...)
-                local originalHit = args[2]
-                local originalModel = (typeof(originalHit) == "Instance" and originalHit:IsA("BasePart"))
-                    and originalHit:FindFirstAncestorOfClass("Model") or nil
-                local originalHumanoid = originalModel and originalModel:FindFirstChildOfClass("Humanoid") or nil
-                if not originalHumanoid then return forward(table.unpack(args, 1, args.n)) end
-
-                local targetHead = saTarget
-                local hitPosition = targetHead.Position
-                local camera = App.State.Camera or workspace.CurrentCamera
-                local origin = (camera and camera.CFrame.Position) or Vector3.zero
-                if type(args[4]) == "table" and args[4][1] and args[4][1][1] then
-                    origin = tovec3(args[4][1][1]) or origin
-                end
-                local delta = hitPosition - origin
-                local distance = delta.Magnitude
-                local direction = distance > 0 and delta.Unit or Vector3.new(0, 0, 1)
-                local rawSpeed = type(args[6]) == "table" and tonumber(args[6].BSpeed) or nil
-                local bulletSpeed = (rawSpeed and rawSpeed > 0) and rawSpeed or 2500
-                local travelTime = distance / bulletSpeed
-
-                args[2] = targetHead
-                args[3] = vecCreate(hitPosition.X, hitPosition.Y, hitPosition.Z)
-                args[4] = {
-                    { vecCreate(origin.X, origin.Y, origin.Z), vecCreate(direction.X, direction.Y, direction.Z), 0 },
-                    { vecCreate(hitPosition.X, hitPosition.Y, hitPosition.Z), vecCreate(direction.X, direction.Y, direction.Z), travelTime },
-                }
-                args[5] = vecCreate(0, 1, 0)
-                pcall(createBeamTracer, origin, hitPosition, Color3.fromRGB(125, 120, 255))
-                return forward(table.unpack(args, 1, args.n))
-            end
-        end
-        return forward(...)
-    end
-    modScope:trackHookLease(hookBox, myHookToken)
-    end
+    activeHookBox = nil
+    print("[namecall] diagnostic passthrough active; all hub namecall handlers detached")
 
 do
     local NIL_VAL = {}
     local weaponSnapshots = setmetatable({}, { __mode = "k" })
-    local runtimeAmmoValueSnapshots = setmetatable({}, { __mode = "k" })
-    local runtimeAmmoAttributeSnapshots = setmetatable({}, { __mode = "k" })
-    local runtimeRecoilValueSnapshots = setmetatable({}, { __mode = "k" })
-    local runtimeRecoilAttributeSnapshots = setmetatable({}, { __mode = "k" })
-    local runtimeRecoilValueConnections = setmetatable({}, { __mode = "k" })
-    local runtimeRecoilAttributeConnections = setmetatable({}, { __mode = "k" })
-    local runtimeRecoilMutating = setmetatable({}, { __mode = "k" })
-    local runtimeSpreadValueSnapshots = setmetatable({}, { __mode = "k" })
-    local runtimeSpreadAttributeSnapshots = setmetatable({}, { __mode = "k" })
-    local runtimeSpreadValueConnections = setmetatable({}, { __mode = "k" })
-    local runtimeSpreadAttributeConnections = setmetatable({}, { __mode = "k" })
     local RAYGUN_FIRE_RATE = 2400
     local INFINITE_AMMO_VALUE = 999999
 
+    -- Keep weapon edits deliberately narrow: only known fields directly in the
+    -- equipped weapon's Settings/GunSettings module are eligible. No recursive
+    -- walks through unrelated tables, ValueObjects, or Tool attributes.
     local RECOIL_FIELDS = {
         VPunchBase = 0, HPunchBase = 0, DPunchBase = 0, RecoilPunch = 0,
         MinRecoilPower = 0, MaxRecoilPower = 0, RecoilPowerStepAmount = 0,
         PunchRecover = 1, AimRecover = 1, AimRecoilReduction = 20,
-        SwayBase = 0, BDrop = 0, Recoil = 0, MaxRecoil = 0, MinRecoil = 0,
-        CameraRecoil = 0, GunRecoil = 0, Kickback = 0, RecoilX = 0, RecoilY = 0,
-        CamRecoil = 0, VRecoilAmount = 0, HRecoilAmount = 0,
-        VerticalRecoil = 0, HorizontalRecoil = 0, RecoilVertical = 0, RecoilHorizontal = 0,
-        RecoilMagnitude = 0, RecoilAmplitude = 0, RecoilMultiplier = 0,
-        CameraShake = 0, GunKick = 0, CamKick = 0, WeaponKick = 0,
+        SwayBase = 0, BDrop = 0,
     }
     local SPREAD_FIELDS = {
-        MinSpread = 0, MaxSpread = 0, Spread = 0, BulletSpread = 0, BaseSpread = 0,
-        HipSpread = 0, AimSpread = 0, AimedSpread = 0, WalkSpread = 0, MovementSpread = 0,
-        JumpSpread = 0, CrouchSpread = 0, Inaccuracy = 0, AimInaccuracy = 0,
-        MinInaccuracy = 0, MaxInaccuracy = 0, BulletInaccuracy = 0,
-        SpreadAmount = 0, SpreadMultiplier = 0, SpreadFactor = 0,
+        MinSpread = 0, MaxSpread = 0,
         AimInaccuracyStepAmount = 0, WalkMultiplier = 0,
     }
-    -- Apply only to fields that already exist in the game's ACS settings table.
-    -- Snapshot/restore keeps the original gun configuration intact when disabled.
     local AMMO_FIELDS = {
         Ammo = INFINITE_AMMO_VALUE, StoredAmmo = INFINITE_AMMO_VALUE,
         Mag = INFINITE_AMMO_VALUE, ClipSize = INFINITE_AMMO_VALUE,
@@ -40822,8 +40524,6 @@ do
         CurrentAmmo = INFINITE_AMMO_VALUE, AmmoInClip = INFINITE_AMMO_VALUE,
         ClipAmmo = INFINITE_AMMO_VALUE, MaxClip = INFINITE_AMMO_VALUE,
     }
-    -- Restore the previous Raygun override requested by the user.
-    -- Snapshot/restore returns every field to its original value when disabled.
     local RAYGUN_FIELDS = {
         FireRate = RAYGUN_FIRE_RATE, ShootRate = RAYGUN_FIRE_RATE,
         RoundsPerMinute = RAYGUN_FIRE_RATE,
@@ -40836,28 +40536,28 @@ do
         end
     end
     local function restoreField(snap, tbl, key)
-        local orig = snap[key]
-        if orig ~= nil then
-            if orig == NIL_VAL then tbl[key] = nil else tbl[key] = orig end
+        local original = snap[key]
+        if original ~= nil then
+            if original == NIL_VAL then tbl[key] = nil else tbl[key] = original end
             snap[key] = nil
         end
     end
-    local function snapIndex(snap, snapKey, tbl, idx)
+    local function snapIndex(snap, snapKey, tbl, index)
         if snap[snapKey] == nil then
-            if tbl[idx] == nil then snap[snapKey] = NIL_VAL else snap[snapKey] = tbl[idx] end
+            if tbl[index] == nil then snap[snapKey] = NIL_VAL else snap[snapKey] = tbl[index] end
         end
     end
-    local function restoreIndex(snap, snapKey, tbl, idx)
-        local orig = snap[snapKey]
-        if orig ~= nil then
-            if orig == NIL_VAL then tbl[idx] = nil else tbl[idx] = orig end
+    local function restoreIndex(snap, snapKey, tbl, index)
+        local original = snap[snapKey]
+        if original ~= nil then
+            if original == NIL_VAL then tbl[index] = nil else tbl[index] = original end
             snap[snapKey] = nil
         end
     end
     local function applyFieldMap(snap, tbl, fields, enabled)
         for key, value in pairs(fields) do
             if enabled then
-                -- Do not inject guessed keys or change a field to a different type.
+                -- Do not inject settings keys that the weapon does not define.
                 if tbl[key] ~= nil and type(tbl[key]) == type(value) then
                     snapField(snap, tbl, key)
                     tbl[key] = value
@@ -40868,468 +40568,31 @@ do
         end
     end
 
-    local function isRecoilRecoveryFieldName(name)
-        local lower = string.lower(tostring(name or ""))
-        return string.find(lower, "recover", 1, true) ~= nil
-            or string.find(lower, "decay", 1, true) ~= nil
-            or string.find(lower, "damp", 1, true) ~= nil
-            or string.find(lower, "cooldown", 1, true) ~= nil
-            or string.find(lower, "settle", 1, true) ~= nil
-            or string.find(lower, "duration", 1, true) ~= nil
-            or string.find(lower, "resettime", 1, true) ~= nil
-            or string.find(lower, "returnspeed", 1, true) ~= nil
-    end
-
-    local function isRecoilFieldName(name)
-        local lower = string.lower(tostring(name or ""))
-        if isRecoilRecoveryFieldName(lower)
-            or string.find(lower, "damage", 1, true)
-            or string.find(lower, "dmg", 1, true) then return false end
-        return string.find(lower, "recoil", 1, true) ~= nil
-            or string.find(lower, "punch", 1, true) ~= nil
-            or string.find(lower, "kickback", 1, true) ~= nil
-            or string.find(lower, "gunkick", 1, true) ~= nil
-            or string.find(lower, "camkick", 1, true) ~= nil
-            or string.find(lower, "camerakick", 1, true) ~= nil
-            or string.find(lower, "camerashake", 1, true) ~= nil
-            or string.find(lower, "gunshake", 1, true) ~= nil
-            or string.find(lower, "weaponshake", 1, true) ~= nil
-            or string.find(lower, "weaponkick", 1, true) ~= nil
-    end
-
-    local function recoilNeutralValue(value)
-        if type(value) == "number" then return 0 end
-        local valueType = typeof(value)
-        if valueType == "Vector2" then return Vector2.zero end
-        if valueType == "Vector3" then return Vector3.zero end
-        if valueType == "CFrame" then return CFrame.new() end
-        return nil
-    end
-
-    local function isSpreadFieldName(name)
-        local lower = string.lower(tostring(name or ""))
-        if lower == "" or string.find(lower, "recover", 1, true)
-            or string.find(lower, "duration", 1, true) or string.find(lower, "cooldown", 1, true)
-            or string.find(lower, "reset", 1, true)
-            or string.find(lower, "damage", 1, true)
-            or string.find(lower, "dmg", 1, true)
-            or string.find(lower, "penetration", 1, true) then
-            return false
-        end
-        return string.find(lower, "spread", 1, true) ~= nil
-            or string.find(lower, "inaccuracy", 1, true) ~= nil
-            or string.find(lower, "bloom", 1, true) ~= nil
-    end
-
-    local function spreadNeutralValue(value)
-        if type(value) == "number" then return 0 end
-        local valueType = typeof(value)
-        if valueType == "Vector2" then return Vector2.zero end
-        if valueType == "Vector3" then return Vector3.zero end
-        return nil
-    end
-
-    -- FAL Heavy and some other ACS variants expose live spread as ValueObjects or
-    -- attributes rather than fields in their Settings ModuleScript.
-    local function applyRuntimeSpreadToInstance(item)
-        if not item or not item.Parent then return end
-        if item:IsA("ValueBase") and isSpreadFieldName(item.Name) then
-            local okValue, current = pcall(function() return item.Value end)
-            if okValue then
-                local neutral = spreadNeutralValue(current)
-                if neutral ~= nil then
-                    if runtimeSpreadValueSnapshots[item] == nil then runtimeSpreadValueSnapshots[item] = current end
-                    if not runtimeSpreadValueConnections[item] then
-                        local okSignal, signal = pcall(function() return item.Changed end)
-                        if okSignal and signal then
-                            runtimeSpreadValueConnections[item] = signal:Connect(function()
-                                if App.State.settings.rageNoSpread ~= true
-                                    or not App.State.isScriptActive or not isCurrentGen() then return end
-                                local okNow, latest = pcall(function() return item.Value end)
-                                if not okNow then return end
-                                local target = spreadNeutralValue(latest)
-                                if target ~= nil and latest ~= target then pcall(function() (item :: any).Value = target end) end
-                            end)
-                        end
-                    end
-                    if current ~= neutral then pcall(function() (item :: any).Value = neutral end) end
-                end
-            end
-        end
-
-        local okAttrs, attrs = pcall(function() return item:GetAttributes() end)
-        if okAttrs and type(attrs) == "table" then
-            local snapshots = runtimeSpreadAttributeSnapshots[item]
-            local connections = runtimeSpreadAttributeConnections[item]
-            for name, value in pairs(attrs) do
-                if isSpreadFieldName(name) then
-                    local neutral = spreadNeutralValue(value)
-                    if neutral ~= nil then
-                        if not snapshots then snapshots = {}; runtimeSpreadAttributeSnapshots[item] = snapshots end
-                        if snapshots[name] == nil then snapshots[name] = value end
-                        if not connections then connections = {}; runtimeSpreadAttributeConnections[item] = connections end
-                        if not connections[name] then
-                            local okSignal, signal = pcall(function() return item:GetAttributeChangedSignal(name) end)
-                            if okSignal and signal then
-                                connections[name] = signal:Connect(function()
-                                    if App.State.settings.rageNoSpread ~= true
-                                        or not App.State.isScriptActive or not isCurrentGen() then return end
-                                    local okNow, latest = pcall(function() return item:GetAttribute(name) end)
-                                    if not okNow then return end
-                                    local target = spreadNeutralValue(latest)
-                                    if target ~= nil and latest ~= target then pcall(function() item:SetAttribute(name, target) end) end
-                                end)
-                            end
-                        end
-                        if value ~= neutral then pcall(function() item:SetAttribute(name, neutral) end) end
-                    end
-                end
+    local function applyRecoilArray(snap, snapPrefix, value)
+        if type(value) ~= "table" then return end
+        for index = 1, 2 do
+            if type(value[index]) == "number" then
+                local snapKey = snapPrefix .. "_" .. tostring(index)
+                snapIndex(snap, snapKey, value, index)
+                value[index] = 0
             end
         end
     end
-
-    -- Some weapons (including variants with unusually strong recoil) expose live
-    -- recoil ValueObjects/attributes on the equipped Tool. Watch those values
-    -- instead of rescanning every descendant on every update tick.
-    local function applyRuntimeRecoilToInstance(item)
-        if not item or not item.Parent then return end
-
-        if item:IsA("ValueBase") and isRecoilFieldName(item.Name) then
-            local okValue, current = pcall(function() return item.Value end)
-            if okValue then
-                local neutral = recoilNeutralValue(current)
-                if neutral ~= nil then
-                    if runtimeRecoilValueSnapshots[item] == nil then
-                        runtimeRecoilValueSnapshots[item] = current
-                    end
-                    if not runtimeRecoilValueConnections[item] then
-                        local okSignal, signal = pcall(function() return item.Changed end)
-                        if okSignal and signal then
-                            runtimeRecoilValueConnections[item] = signal:Connect(function()
-                                if runtimeRecoilMutating[item] or App.State.settings.rageNoRecoil ~= true
-                                    or not App.State.isScriptActive or not isCurrentGen() then return end
-                                local okNow, latest = pcall(function() return item.Value end)
-                                if not okNow then return end
-                                local target = recoilNeutralValue(latest)
-                                if target ~= nil and latest ~= target then
-                                    runtimeRecoilMutating[item] = true
-                                    pcall(function() (item :: any).Value = target end)
-                                    runtimeRecoilMutating[item] = nil
-                                end
-                            end)
-                        end
-                    end
-                    if current ~= neutral then
-                        runtimeRecoilMutating[item] = true
-                        pcall(function() (item :: any).Value = neutral end)
-                        runtimeRecoilMutating[item] = nil
-                    end
-                end
-            end
+    local function restoreRecoilArray(snap, snapPrefix, value)
+        if type(value) ~= "table" then return end
+        for index = 1, 2 do
+            restoreIndex(snap, snapPrefix .. "_" .. tostring(index), value, index)
         end
-
-        local okAttrs, attrs = pcall(function() return item:GetAttributes() end)
-        if okAttrs and type(attrs) == "table" then
-            local snapshots = runtimeRecoilAttributeSnapshots[item]
-            local connections = runtimeRecoilAttributeConnections[item]
-            for name, value in pairs(attrs) do
-                if isRecoilFieldName(name) then
-                    local neutral = recoilNeutralValue(value)
-                    if neutral ~= nil then
-                        if not snapshots then
-                            snapshots = {}
-                            runtimeRecoilAttributeSnapshots[item] = snapshots
-                        end
-                        if snapshots[name] == nil then snapshots[name] = value end
-                        if not connections then
-                            connections = {}
-                            runtimeRecoilAttributeConnections[item] = connections
-                        end
-                        if not connections[name] then
-                            local okSignal, signal = pcall(function() return item:GetAttributeChangedSignal(name) end)
-                            if okSignal and signal then
-                                connections[name] = signal:Connect(function()
-                                    if App.State.settings.rageNoRecoil ~= true
-                                        or not App.State.isScriptActive or not isCurrentGen() then return end
-                                    local okNow, latest = pcall(function() return item:GetAttribute(name) end)
-                                    if not okNow then return end
-                                    local target = recoilNeutralValue(latest)
-                                    if target ~= nil and latest ~= target then
-                                        pcall(function() item:SetAttribute(name, target) end)
-                                    end
-                                end)
-                            end
-                        end
-                        if value ~= neutral then
-                            pcall(function() item:SetAttribute(name, neutral) end)
-                        end
-                    end
-                end
-            end
-        end
-    end
-
-    local function applyRuntimeRecoilToTool(tool)
-        if not tool or not tool.Parent then return end
-        applyRuntimeRecoilToInstance(tool)
-        local okDesc, descendants = pcall(function() return tool:GetDescendants() end)
-        if okDesc and type(descendants) == "table" then
-            for _, item in ipairs(descendants) do
-                applyRuntimeRecoilToInstance(item)
-            end
-        end
-    end
-
-    local function applyRuntimeSpreadToTool(tool)
-        if not tool or not tool.Parent then return end
-        applyRuntimeSpreadToInstance(tool)
-        local okDesc, descendants = pcall(function() return tool:GetDescendants() end)
-        if okDesc and type(descendants) == "table" then
-            for _, item in ipairs(descendants) do applyRuntimeSpreadToInstance(item) end
-        end
-    end
-
-    local function restoreRuntimeSpreadSnapshots()
-        for _, connection in pairs(runtimeSpreadValueConnections) do pcall(function() connection:Disconnect() end) end
-        table.clear(runtimeSpreadValueConnections)
-        for _, connections in pairs(runtimeSpreadAttributeConnections) do
-            for _, connection in pairs(connections) do pcall(function() connection:Disconnect() end) end
-        end
-        table.clear(runtimeSpreadAttributeConnections)
-        for valueObject, original in pairs(runtimeSpreadValueSnapshots) do
-            pcall(function() if valueObject and valueObject.Parent then valueObject.Value = original end end)
-        end
-        table.clear(runtimeSpreadValueSnapshots)
-        for instance, attributes in pairs(runtimeSpreadAttributeSnapshots) do
-            pcall(function()
-                if instance and instance.Parent then
-                    for name, original in pairs(attributes) do instance:SetAttribute(name, original) end
-                end
-            end)
-        end
-        table.clear(runtimeSpreadAttributeSnapshots)
-    end
-
-    local function restoreRuntimeRecoilSnapshots()
-        for item, connection in pairs(runtimeRecoilValueConnections) do
-            pcall(function() connection:Disconnect() end)
-        end
-        table.clear(runtimeRecoilValueConnections)
-        for item, connections in pairs(runtimeRecoilAttributeConnections) do
-            for _, connection in pairs(connections) do
-                pcall(function() connection:Disconnect() end)
-            end
-        end
-        table.clear(runtimeRecoilAttributeConnections)
-
-        for valueObject, original in pairs(runtimeRecoilValueSnapshots) do
-            pcall(function()
-                if valueObject and valueObject.Parent then valueObject.Value = original end
-            end)
-        end
-        table.clear(runtimeRecoilValueSnapshots)
-        for instance, attributes in pairs(runtimeRecoilAttributeSnapshots) do
-            pcall(function()
-                if instance and instance.Parent then
-                    for name, original in pairs(attributes) do
-                        instance:SetAttribute(name, original)
-                    end
-                end
-            end)
-        end
-        table.clear(runtimeRecoilAttributeSnapshots)
-        table.clear(runtimeRecoilMutating)
-    end
-
-    -- Some ACS weapon packs store recoil as nested tables or longer arrays instead
-    -- of the two-element VRecoil/HRecoil arrays used by the basic weapons.
-    -- Snapshot by table/key so disabling No Recoil restores the exact original values.
-    local function applyNestedRecoil(settingsTable, snap, enabled)
-        if type(settingsTable) ~= "table" then return end
-        local deepSnapshots = snap.__deepRecoil
-        if enabled then
-            if type(deepSnapshots) ~= "table" then
-                deepSnapshots = {}
-                snap.__deepRecoil = deepSnapshots
-            end
-            local visited = {}
-            local function walk(tbl, depth)
-                if type(tbl) ~= "table" or visited[tbl] or depth > 8 then return end
-                visited[tbl] = true
-                for key, value in pairs(tbl) do
-                    local isRecoveryField = isRecoilRecoveryFieldName(key)
-                    local lowerKey = string.lower(tostring(key or ""))
-                    local isProtectedStat = string.find(lowerKey, "damage", 1, true)
-                        or string.find(lowerKey, "dmg", 1, true)
-                        or string.find(lowerKey, "ammo", 1, true)
-                        or string.find(lowerKey, "magazine", 1, true)
-                        or string.find(lowerKey, "clip", 1, true)
-                        or string.find(lowerKey, "velocity", 1, true)
-                        or string.find(lowerKey, "penetration", 1, true)
-                        or string.find(lowerKey, "firerate", 1, true)
-                        or string.find(lowerKey, "shotrate", 1, true)
-                        or string.find(lowerKey, "bullet", 1, true)
-                        or string.find(lowerKey, "range", 1, true)
-                    -- Only fields explicitly named as recoil/punch/kick are changed.
-                    -- Merely being nested under a table named "Recoil" is not enough:
-                    -- some weapon configs keep unrelated ballistic stats beside them.
-                    local fieldIsRecoil = not isRecoveryField and not isProtectedStat
-                        and isRecoilFieldName(key)
-                    if depth == 0 and RECOIL_FIELDS[key] ~= nil then
-                        fieldIsRecoil = false
-                    end
-                    if type(value) == "table" then
-                        walk(value, depth + 1)
-                    elseif fieldIsRecoil then
-                        local neutral = recoilNeutralValue(value)
-                        if neutral ~= nil then
-                            local tableSnapshot = deepSnapshots[tbl]
-                            if type(tableSnapshot) ~= "table" then
-                                tableSnapshot = {}
-                                deepSnapshots[tbl] = tableSnapshot
-                            end
-                            if tableSnapshot[key] == nil then
-                                tableSnapshot[key] = value
-                            end
-                            tbl[key] = neutral
-                        end
-                    end
-                end
-            end
-            walk(settingsTable, 0)
-        elseif type(deepSnapshots) == "table" then
-            for tbl, tableSnapshot in pairs(deepSnapshots) do
-                if type(tbl) == "table" and type(tableSnapshot) == "table" then
-                    for key, original in pairs(tableSnapshot) do
-                        pcall(function() tbl[key] = original end)
-                    end
-                end
-            end
-            snap.__deepRecoil = nil
-        end
-    end
-
-    -- Broad recursive spread pass for weapon packs whose settings use nested
-    -- tables or custom names (FAL Heavy in particular does not expose every field
-    -- in the same flat ACS layout as the standard rifles).
-    local function applyNestedSpread(settingsTable, snap, enabled)
-        if type(settingsTable) ~= "table" then return end
-        local deepSnapshots = snap.__deepSpread
-        if enabled then
-            if type(deepSnapshots) ~= "table" then deepSnapshots = {}; snap.__deepSpread = deepSnapshots end
-            local visited = {}
-            local function walk(tbl, depth)
-                if type(tbl) ~= "table" or visited[tbl] or depth > 8 then return end
-                visited[tbl] = true
-                for key, value in pairs(tbl) do
-                    if type(value) == "table" then
-                        walk(value, depth + 1)
-                    elseif isSpreadFieldName(key) then
-                        local neutral = spreadNeutralValue(value)
-                        if neutral ~= nil then
-                            local tableSnapshot = deepSnapshots[tbl]
-                            if type(tableSnapshot) ~= "table" then tableSnapshot = {}; deepSnapshots[tbl] = tableSnapshot end
-                            if tableSnapshot[key] == nil then tableSnapshot[key] = value end
-                            tbl[key] = neutral
-                        end
-                    end
-                end
-            end
-            walk(settingsTable, 0)
-        elseif type(deepSnapshots) == "table" then
-            for tbl, tableSnapshot in pairs(deepSnapshots) do
-                if type(tbl) == "table" and type(tableSnapshot) == "table" then
-                    for key, original in pairs(tableSnapshot) do pcall(function() tbl[key] = original end) end
-                end
-            end
-            snap.__deepSpread = nil
-        end
-    end
-
-    local function isAmmoFieldName(name)
-        local lower = string.lower(tostring(name or ""))
-        if lower == "" or string.find(lower, "magnitude", 1, true)
-            or string.find(lower, "damage", 1, true)
-            or string.find(lower, "dmg", 1, true)
-            or string.find(lower, "type", 1, true)
-            or string.find(lower, "velocity", 1, true)
-            or string.find(lower, "penetration", 1, true)
-            or string.find(lower, "price", 1, true)
-            or string.find(lower, "cost", 1, true)
-            or string.find(lower, "id", 1, true) then return false end
-        if string.find(lower, "ammo", 1, true)
-            or string.find(lower, "magazine", 1, true)
-            or string.find(lower, "clip", 1, true) then
-            return true
-        end
-        -- "mag" is a substring of unrelated names such as Magnitude. Match it only as its own token.
-        return string.match(lower, "^mag$") ~= nil
-            or string.match(lower, "^mag%d+$") ~= nil
-            or string.match(lower, "^maxmag%d*$") ~= nil
-            or string.match(lower, "^curmag%d*$") ~= nil
-            or string.match(lower, "^currentmag%d*$") ~= nil
-            or string.match(lower, "magsize") ~= nil
-    end
-
-    local function applyRuntimeAmmoToTool(tool)
-        if not tool or not tool.Parent then return end
-        local descendants = { tool }
-        local okDesc, extra = pcall(function() return tool:GetDescendants() end)
-        if okDesc and type(extra) == "table" then
-            for _, item in ipairs(extra) do descendants[#descendants + 1] = item end
-        end
-
-        for _, item in ipairs(descendants) do
-            if item:IsA("ValueBase") and isAmmoFieldName(item.Name) then
-                local okValue, current = pcall(function() return item.Value end)
-                if okValue and type(current) == "number" then
-                    if runtimeAmmoValueSnapshots[item] == nil then
-                        runtimeAmmoValueSnapshots[item] = current
-                    end
-                    pcall(function() (item :: any).Value = INFINITE_AMMO_VALUE end)
-                end
-            end
-        end
-
-        local okAttrs, attrs = pcall(function() return tool:GetAttributes() end)
-        if okAttrs and type(attrs) == "table" then
-            local snapshots = runtimeAmmoAttributeSnapshots[tool]
-            if not snapshots then snapshots = {}; runtimeAmmoAttributeSnapshots[tool] = snapshots end
-            for name, value in pairs(attrs) do
-                if isAmmoFieldName(name) and type(value) == "number" then
-                    if snapshots[name] == nil then snapshots[name] = value end
-                    pcall(function() tool:SetAttribute(name, INFINITE_AMMO_VALUE) end)
-                end
-            end
-        end
-    end
-
-    local function restoreRuntimeAmmoSnapshots()
-        for valueObject, original in pairs(runtimeAmmoValueSnapshots) do
-            pcall(function()
-                if valueObject and valueObject.Parent then valueObject.Value = original end
-            end)
-        end
-        table.clear(runtimeAmmoValueSnapshots)
-        for tool, attributes in pairs(runtimeAmmoAttributeSnapshots) do
-            pcall(function()
-                if tool and tool.Parent then
-                    for name, original in pairs(attributes) do
-                        tool:SetAttribute(name, original)
-                    end
-                end
-            end)
-        end
-        table.clear(runtimeAmmoAttributeSnapshots)
     end
 
     local function applyMods(settingsTable)
         if type(settingsTable) ~= "table" then return end
-        local noRec = App.State.settings.rageNoRecoil == true
-        local noSpr = App.State.settings.rageNoSpread == true
-        local infAmmo = App.State.settings.rageInfiniteAmmo == true
-        local raygun = App.State.settings.rageRaygun == true
-        local anyMod = noRec or noSpr or infAmmo or raygun
+        local settings = App.State.settings
+        local noRecoil = settings.rageNoRecoil == true
+        local noSpread = settings.rageNoSpread == true
+        local infiniteAmmo = settings.rageInfiniteAmmo == true
+        local raygun = settings.rageRaygun == true
+        local anyMod = noRecoil or noSpread or infiniteAmmo or raygun
         local snap = weaponSnapshots[settingsTable]
         if not snap then
             if not anyMod then return end
@@ -41337,261 +40600,118 @@ do
             weaponSnapshots[settingsTable] = snap
         end
 
-        if noRec then
-            if type(settingsTable.VRecoil) == "table" then
-                snapIndex(snap, "VRecoil_1", settingsTable.VRecoil, 1)
-                snapIndex(snap, "VRecoil_2", settingsTable.VRecoil, 2)
-                settingsTable.VRecoil[1] = 0; settingsTable.VRecoil[2] = 0
-            end
-            if type(settingsTable.HRecoil) == "table" then
-                snapIndex(snap, "HRecoil_1", settingsTable.HRecoil, 1)
-                snapIndex(snap, "HRecoil_2", settingsTable.HRecoil, 2)
-                settingsTable.HRecoil[1] = 0; settingsTable.HRecoil[2] = 0
-            end
+        if noRecoil then
+            applyRecoilArray(snap, "VRecoil", settingsTable.VRecoil)
+            applyRecoilArray(snap, "HRecoil", settingsTable.HRecoil)
             applyFieldMap(snap, settingsTable, RECOIL_FIELDS, true)
-            -- Run after the known fields have been snapshotted, so the deep pass
-            -- cannot replace their original values with already-zeroed values.
-            applyNestedRecoil(settingsTable, snap, true)
         else
-            applyNestedRecoil(settingsTable, snap, false)
-            if type(settingsTable.VRecoil) == "table" then
-                restoreIndex(snap, "VRecoil_1", settingsTable.VRecoil, 1)
-                restoreIndex(snap, "VRecoil_2", settingsTable.VRecoil, 2)
-            end
-            if type(settingsTable.HRecoil) == "table" then
-                restoreIndex(snap, "HRecoil_1", settingsTable.HRecoil, 1)
-                restoreIndex(snap, "HRecoil_2", settingsTable.HRecoil, 2)
-            end
+            restoreRecoilArray(snap, "VRecoil", settingsTable.VRecoil)
+            restoreRecoilArray(snap, "HRecoil", settingsTable.HRecoil)
             applyFieldMap(snap, settingsTable, RECOIL_FIELDS, false)
         end
 
-        applyFieldMap(snap, settingsTable, SPREAD_FIELDS, noSpr)
-        applyNestedSpread(settingsTable, snap, noSpr)
-        applyFieldMap(snap, settingsTable, AMMO_FIELDS, infAmmo)
+        applyFieldMap(snap, settingsTable, SPREAD_FIELDS, noSpread)
+        applyFieldMap(snap, settingsTable, AMMO_FIELDS, infiniteAmmo)
         applyFieldMap(snap, settingsTable, RAYGUN_FIELDS, raygun)
     end
 
     App.Features.restoreAllWeaponSnapshots = function()
         for settingsTable, snap in pairs(weaponSnapshots) do
             local ok, err = pcall(function()
-                if type(settingsTable) == "table" then
-                    applyNestedRecoil(settingsTable, snap, false)
-                    applyNestedSpread(settingsTable, snap, false)
-                    if type(settingsTable.VRecoil) == "table" then
-                        restoreIndex(snap, "VRecoil_1", settingsTable.VRecoil, 1)
-                        restoreIndex(snap, "VRecoil_2", settingsTable.VRecoil, 2)
-                    end
-                    if type(settingsTable.HRecoil) == "table" then
-                        restoreIndex(snap, "HRecoil_1", settingsTable.HRecoil, 1)
-                        restoreIndex(snap, "HRecoil_2", settingsTable.HRecoil, 2)
-                    end
-                    for k in pairs(RECOIL_FIELDS) do restoreField(snap, settingsTable, k) end
-                    for k in pairs(SPREAD_FIELDS) do restoreField(snap, settingsTable, k) end
-                    for k in pairs(AMMO_FIELDS) do restoreField(snap, settingsTable, k) end
-                    for k in pairs(RAYGUN_FIELDS) do restoreField(snap, settingsTable, k) end
-                end
+                if type(settingsTable) ~= "table" then return end
+                restoreRecoilArray(snap, "VRecoil", settingsTable.VRecoil)
+                restoreRecoilArray(snap, "HRecoil", settingsTable.HRecoil)
+                for key in pairs(RECOIL_FIELDS) do restoreField(snap, settingsTable, key) end
+                for key in pairs(SPREAD_FIELDS) do restoreField(snap, settingsTable, key) end
+                for key in pairs(AMMO_FIELDS) do restoreField(snap, settingsTable, key) end
+                for key in pairs(RAYGUN_FIELDS) do restoreField(snap, settingsTable, key) end
             end)
             if not ok then warn("[rage:restoreAllWeaponSnapshots] " .. tostring(err)) end
         end
         table.clear(weaponSnapshots)
-        restoreRuntimeAmmoSnapshots()
-        restoreRuntimeRecoilSnapshots()
-        restoreRuntimeSpreadSnapshots()
     end
 
     modScope:trackTask(spawnSupervised("rage#1", function()
-        local configs_acs = ReplicatedStorage:WaitForChild("Configurations", 5)
+        local configurations = ReplicatedStorage:WaitForChild("Configurations", 5)
         if not isCurrentGen() then return end
-        local acsguns = configs_acs and configs_acs:WaitForChild("ACS_Guns", 5)
+        local acsGuns = configurations and configurations:WaitForChild("ACS_Guns", 5)
         if not isCurrentGen() then return end
-        local function applyToGun(gun)
-            if not gun then return end
-            local candidates, seenModules = {}, {}
-            local function addCandidate(inst)
-                if inst and inst:IsA("ModuleScript") and not seenModules[inst] then
-                    seenModules[inst] = true
-                    candidates[#candidates + 1] = inst
-                end
-            end
-            if gun:IsA("ModuleScript") then
-                addCandidate(gun)
-            else
-                addCandidate(gun:FindFirstChild("Settings"))
-                addCandidate(gun:FindFirstChild("GunSettings"))
-                local okDesc, descendants = pcall(function() return gun:GetDescendants() end)
-                if okDesc then
-                    for _, descendant in ipairs(descendants) do
-                        if descendant:IsA("ModuleScript") then
-                            local moduleName = string.lower(descendant.Name)
-                            if moduleName == "settings" or moduleName == "gunsettings"
-                                or string.find(moduleName, "weaponsettings", 1, true)
-                                or string.find(moduleName, "gunconfig", 1, true)
-                                or string.find(moduleName, "weaponconfig", 1, true)
-                                or string.find(moduleName, "weaponstats", 1, true)
-                                or string.find(moduleName, "gunstats", 1, true)
-                                or string.find(moduleName, "ballistic", 1, true) then
-                                addCandidate(descendant)
-                            end
-                        end
-                    end
-                end
-            end
-            for _, moduleScript in ipairs(candidates) do
-                local ok, settingsTable = pcall(require, moduleScript)
-                if ok and type(settingsTable) == "table" then
-                    local okMod, errMod = pcall(applyMods, settingsTable)
-                    if not okMod then warn("[rage#1] applyMods failed: " .. tostring(errMod)) end
-                end
-            end
-        end
 
         local function findAcsGunConfig(gunName)
-            if not acsguns or not gunName then return nil end
-            local exact = acsguns:FindFirstChild(gunName)
+            if not acsGuns or type(gunName) ~= "string" then return nil end
+            local exact = acsGuns:FindFirstChild(gunName)
             if exact then return exact end
-            local wanted = string.lower(tostring(gunName)):gsub("[^%w]", "")
-            for _, candidate in ipairs(acsguns:GetChildren()) do
-                local candidateName = string.lower(tostring(candidate.Name)):gsub("[^%w]", "")
-                if candidateName == wanted then return candidate end
+            local wanted = string.lower(gunName):gsub("[^%w]", "")
+            for _, candidate in ipairs(acsGuns:GetChildren()) do
+                if string.lower(candidate.Name):gsub("[^%w]", "") == wanted then
+                    return candidate
+                end
             end
             return nil
         end
 
-        local function isGunEquippedByName(gunName)
-            local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
-            if not char or not gunName then return false end
-            local wanted = string.lower(tostring(gunName)):gsub("[^%w]", "")
-            for _, item in ipairs(char:GetChildren()) do
-                if item:IsA("Tool") and App.Features.isWeaponTool(item) then
-                    local itemName = string.lower(tostring(item.Name)):gsub("[^%w]", "")
-                    if itemName == wanted then return true end
+        local function applyToGun(gunConfig)
+            if not gunConfig then return end
+            local candidates = {}
+            if gunConfig:IsA("ModuleScript") then
+                local moduleName = string.lower(gunConfig.Name)
+                if moduleName == "settings" or moduleName == "gunsettings" then
+                    candidates[#candidates + 1] = gunConfig
+                end
+            else
+                for _, moduleName in ipairs({ "Settings", "GunSettings" }) do
+                    local candidate = gunConfig:FindFirstChild(moduleName)
+                    if candidate and candidate:IsA("ModuleScript") then
+                        candidates[#candidates + 1] = candidate
+                    end
                 end
             end
-            return false
+            for _, moduleScript in ipairs(candidates) do
+                local okRequire, settingsTable = pcall(require, moduleScript)
+                if okRequire and type(settingsTable) == "table" then
+                    local okApply, applyErr = pcall(applyMods, settingsTable)
+                    if not okApply then
+                        warn("[rage#1] applyMods failed for " .. moduleScript:GetFullName() .. ": " .. tostring(applyErr))
+                    end
+                end
+            end
         end
 
         local function applyToEquippedWeapons()
-            local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
-            if not char then return end
-            for _, item in ipairs(char:GetChildren()) do
-                if item:IsA("Tool") and App.Features.isWeaponTool(item) then
-                    local config = findAcsGunConfig(item.Name)
+            local character = App.State.LocalPlayer and App.State.LocalPlayer.Character
+            if not character then return end
+            for _, tool in ipairs(character:GetChildren()) do
+                if tool:IsA("Tool") and App.Features.isWeaponTool(tool) then
+                    local config = findAcsGunConfig(tool.Name)
                     if config then applyToGun(config) end
                 end
             end
         end
-        local function anyWeaponModEnabled()
-            local settings = App.State.settings
-            return settings.rageNoRecoil == true or settings.rageNoSpread == true
-                or settings.rageInfiniteAmmo == true or settings.rageRaygun == true
-        end
-        if acsguns then
-            trackRageConn(acsguns.ChildAdded:Connect(function(gun)
-                if not isCurrentGen() or App.State.execState.isSimpleMode then return end
-                if anyWeaponModEnabled() and isGunEquippedByName(gun.Name) then
-                    task.defer(applyToGun, gun)
-                end
-            end))
-            trackRageConn(acsguns.DescendantAdded:Connect(function(descendant)
-                if not isCurrentGen() or App.State.execState.isSimpleMode
-                    or not anyWeaponModEnabled() or not descendant:IsA("ModuleScript") then return end
-                local owner = descendant
-                while owner.Parent and owner.Parent ~= acsguns do
-                    owner = owner.Parent
-                end
-                if owner.Parent == acsguns and isGunEquippedByName(owner.Name) then
-                    task.defer(applyToGun, owner)
-                end
-            end))
-        end
 
         local previousState = nil
-        local lastEquippedWeaponScanAt = 0
-        local scannedRuntimeRecoilTools = setmetatable({}, { __mode = "k" })
-        local scannedRuntimeSpreadTools = setmetatable({}, { __mode = "k" })
-        local equippedToolModuleConnections = setmetatable({}, { __mode = "k" })
+        local lastScanAt = 0
         while isCurrentGen() do
             if App.State.execState.isSimpleMode then break end
             local settings = App.State.settings
-            local currentState = table.concat({
+            local stateKey = table.concat({
                 tostring(settings.rageNoRecoil == true),
                 tostring(settings.rageNoSpread == true),
                 tostring(settings.rageInfiniteAmmo == true),
                 tostring(settings.rageRaygun == true),
             }, ":")
-            local isModActive = anyWeaponModEnabled()
-            if acsguns and currentState ~= previousState then
-                previousState = currentState
-                if isModActive then
+            local anyMod = settings.rageNoRecoil == true or settings.rageNoSpread == true
+                or settings.rageInfiniteAmmo == true or settings.rageRaygun == true
+            local now = os.clock()
+            if stateKey ~= previousState or (anyMod and now - lastScanAt >= 0.65) then
+                previousState = stateKey
+                lastScanAt = now
+                if anyMod then
                     applyToEquippedWeapons()
                 else
                     App.Features.restoreAllWeaponSnapshots()
                 end
             end
-
-            local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
-            local runtimeAmmoEnabled = settings.rageInfiniteAmmo == true
-            local runtimeRecoilEnabled = settings.rageNoRecoil == true
-            local runtimeSpreadEnabled = settings.rageNoSpread == true
-            if char and (runtimeAmmoEnabled or runtimeRecoilEnabled or runtimeSpreadEnabled or settings.rageRaygun == true) then
-                local now = os.clock()
-                local shouldScanEquippedModules = isModActive and (now - lastEquippedWeaponScanAt) >= 0.65
-                if shouldScanEquippedModules then lastEquippedWeaponScanAt = now end
-                for _, tool in ipairs(char:GetChildren()) do
-                    if tool:IsA("Tool") and App.Features.isWeaponTool(tool) then
-                        if runtimeAmmoEnabled then pcall(applyRuntimeAmmoToTool, tool) end
-                        if runtimeRecoilEnabled and not scannedRuntimeRecoilTools[tool] then
-                            scannedRuntimeRecoilTools[tool] = true
-                            pcall(applyRuntimeRecoilToTool, tool)
-                        end
-                        if runtimeSpreadEnabled and not scannedRuntimeSpreadTools[tool] then
-                            scannedRuntimeSpreadTools[tool] = true
-                            pcall(applyRuntimeSpreadToTool, tool)
-                        end
-                        -- Module-based patches are scanned for each equipped weapon,
-                        -- not for every weapon config in ReplicatedStorage.
-                        if runtimeRecoilEnabled or runtimeSpreadEnabled then
-                            if not equippedToolModuleConnections[tool] then
-                                local connection = tool.DescendantAdded:Connect(function(descendant)
-                                    if (App.State.settings.rageNoRecoil ~= true and App.State.settings.rageNoSpread ~= true)
-                                        or not App.State.isScriptActive or not isCurrentGen() then return end
-                                    task.defer(function()
-                                        if not App.State.isScriptActive or not isCurrentGen()
-                                            or (App.State.settings.rageNoRecoil ~= true and App.State.settings.rageNoSpread ~= true) then return end
-                                        if App.State.settings.rageNoRecoil == true then pcall(applyRuntimeRecoilToInstance, descendant) end
-                                        if App.State.settings.rageNoSpread == true then pcall(applyRuntimeSpreadToInstance, descendant) end
-                                        if descendant:IsA("ModuleScript") then
-                                            local config = findAcsGunConfig(tool.Name)
-                                            if config then pcall(applyToGun, config) end
-                                        end
-                                    end)
-                                end)
-                                equippedToolModuleConnections[tool] = connection
-                                trackRageConn(connection)
-                            end
-                        end
-                        if shouldScanEquippedModules then
-                            local config = findAcsGunConfig(tool.Name)
-                            if config then task.defer(applyToGun, config) end
-                        end
-                    end
-                end
-            end
-            if not runtimeAmmoEnabled
-                and (next(runtimeAmmoValueSnapshots) ~= nil or next(runtimeAmmoAttributeSnapshots) ~= nil) then
-                restoreRuntimeAmmoSnapshots()
-            end
-            if not runtimeRecoilEnabled
-                and (next(runtimeRecoilValueSnapshots) ~= nil or next(runtimeRecoilAttributeSnapshots) ~= nil) then
-                restoreRuntimeRecoilSnapshots()
-                table.clear(scannedRuntimeRecoilTools)
-            end
-            if not runtimeSpreadEnabled
-                and (next(runtimeSpreadValueSnapshots) ~= nil or next(runtimeSpreadAttributeSnapshots) ~= nil) then
-                restoreRuntimeSpreadSnapshots()
-                table.clear(scannedRuntimeSpreadTools)
-            end
-            task.wait(runtimeAmmoEnabled and 0.08 or ((runtimeRecoilEnabled or runtimeSpreadEnabled) and 0.12 or 0.25))
+            task.wait(anyMod and 0.2 or 0.35)
         end
         App.Features.restoreAllWeaponSnapshots()
     end))
