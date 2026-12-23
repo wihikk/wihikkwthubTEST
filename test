@@ -1,5 +1,5 @@
--- v2.1 beta 10
-local SCRIPT_VERSION = "v2.1 beta 10"
+-- v2.1 beta 25
+local SCRIPT_VERSION = "v2.1 beta 25"
 local App = {
     SCRIPT_VERSION = SCRIPT_VERSION,
     Services = {},
@@ -792,6 +792,7 @@ local WORKER_SPECS = {
     ["rage#2"] = { keys = { "rageGunKillAura" }, onStop = function() if App.State and App.State.settings then App.State.settings.rageGunKillAura = false end end },
     ["rage#3"] = { keys = { "rageInstantReload" }, onStop = function() if App.Features and App.Features.restoreInstantReload then pcall(App.Features.restoreInstantReload) end end },
     ["rage#4"] = { keys = { "rageCramKillAura" }, onStop = function() if App.State and App.State.settings then App.State.settings.rageCramKillAura = false end end },
+    ["rage#5"] = { keys = { "rageGunShieldAura" }, onStop = function() if App.State and App.State.settings then App.State.settings.rageGunShieldAura = false end end },
 }
 
 local function spawnSupervised(name, fn, opts)
@@ -1768,6 +1769,7 @@ App.State.settings = {
     antiAfk = false, autoExecute = false, quietVehicleEngine = true,
     binds = { aimbot = nil, fly = nil, vehicleFly = nil, noclip = nil, clickTp = nil, customTp = nil, freeCam = nil, tpBase = nil, collectCash = nil, menuKey = Enum.KeyCode.K },
     whitelist = {},
+    blackListUserId = 0, blackListName = "", blackListTeamName = "",
     hitSound = "none",
     hitSoundVolume = 3,
     ca_enabled = false, ca_alwaysShow = false, ca_type = "Dot", ca_colorR = 255, ca_colorG = 255, ca_colorB = 255, ca_size = 5,
@@ -1776,7 +1778,7 @@ App.State.settings = {
     -- see the same keys the Rage page uses. Runtime resets (e.g. activateSimple) are expected.
     rageSilentAim = false, rageWallbang = true, rageWallCheck = false, rageTracers = true,
     rageNoRecoil = false, rageNoSpread = false, rageInfiniteAmmo = false, rageRaygun = false,
-    rageGunKillAura = false, rageCramKillAura = false, rageRocketSpam = false,
+    rageGunKillAura = false, rageGunShieldAura = false, rageCramKillAura = false, rageRocketSpam = false,
     rageGuidedRocketMods = false, rageInstantReload = false, rageStingerOrbit = false
 }
 
@@ -1987,6 +1989,93 @@ App.State.getMyBaseTycoon = function()
     local ownTycoon = tycoons and tycoons:FindFirstChild(teamName) or nil
     if ownTycoon then App.State.myBaseTycoon = ownTycoon end
     return ownTycoon
+end
+
+-- "Enemies" is a single-target filter: empty means unrestricted, selected means
+-- every player/base-targeted feature is restricted to that one player.
+App.Utilities = App.Utilities or {}
+App.Utilities.getBlackListTargetPlayer = function()
+    local settings = App.State.settings or {}
+    local userId = tonumber(settings.blackListUserId) or 0
+    local name = tostring(settings.blackListName or "")
+    for _, player in ipairs(App.Services.Players:GetPlayers()) do
+        if (userId > 0 and tonumber(player.UserId) == userId)
+            or (userId <= 0 and name ~= "" and string.lower(player.Name) == string.lower(name)) then
+            return player
+        end
+    end
+    return nil
+end
+App.Utilities.isBlackListTargetPlayer = function(player)
+    if not player then return false end
+    local settings = App.State.settings or {}
+    local userId = tonumber(settings.blackListUserId) or 0
+    local name = tostring(settings.blackListName or "")
+    if userId <= 0 and name == "" then return true end
+    if userId > 0 then return tonumber(player.UserId) == userId end
+    return string.lower(tostring(player.Name or "")) == string.lower(name)
+end
+App.Utilities.isBlackListTargetBase = function(teamName, ownerName, tycoon)
+    local settings = App.State.settings or {}
+    local userId = tonumber(settings.blackListUserId) or 0
+    local selectedName = tostring(settings.blackListName or "")
+    local selectedTeam = tostring(settings.blackListTeamName or "")
+    if userId <= 0 and selectedName == "" and selectedTeam == "" then return true end
+
+    local targetPlayer = App.Utilities.getBlackListTargetPlayer and App.Utilities.getBlackListTargetPlayer() or nil
+    if targetPlayer then
+        selectedName = targetPlayer.Name
+        if targetPlayer.Team then selectedTeam = targetPlayer.Team.Name end
+    end
+    local ownerText = tostring(ownerName or "")
+    if ownerText ~= "" then
+        if userId > 0 and tonumber(ownerText) == userId then return true end
+        if selectedName ~= "" and string.lower(ownerText) == string.lower(selectedName) then return true end
+    end
+    local baseText = tostring(teamName or "")
+    if baseText == "" and tycoon then baseText = tostring(tycoon.Name or "") end
+    if selectedTeam ~= "" and string.lower(baseText) == string.lower(selectedTeam) then return true end
+    if selectedName ~= "" and string.lower(baseText) == string.lower(selectedName) then return true end
+    if tycoon then
+        local okAttrs, attrs = pcall(function() return tycoon:GetAttributes() end)
+        if okAttrs and type(attrs) == "table" then
+            for key, value in pairs(attrs) do
+                local lower = string.lower(tostring(key))
+                if string.find(lower, "owner", 1, true) or string.find(lower, "player", 1, true) then
+                    local valueText = tostring(value or "")
+                    if (userId > 0 and tonumber(valueText) == userId)
+                        or (selectedName ~= "" and string.lower(valueText) == string.lower(selectedName)) then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+App.State.shared.setBlackListTarget = function(player)
+    local settings = App.State.settings
+    if not player then
+        settings.blackListUserId = 0
+        settings.blackListName = ""
+        settings.blackListTeamName = ""
+    else
+        settings.blackListUserId = tonumber(player.UserId) or 0
+        settings.blackListName = tostring(player.Name or "")
+        settings.blackListTeamName = player.Team and tostring(player.Team.Name) or ""
+    end
+    if App.State.uiUpdaters.blackListTarget then
+        pcall(App.State.uiUpdaters.blackListTarget)
+    end
+end
+App.State.shared.getBlackListTargetLabel = function()
+    local settings = App.State.settings
+    if (tonumber(settings.blackListUserId) or 0) <= 0 and tostring(settings.blackListName or "") == "" then
+        return "All players"
+    end
+    local name = tostring(settings.blackListName or "Unknown player")
+    local team = tostring(settings.blackListTeamName or "")
+    return name .. (team ~= "" and (" [" .. team .. "]") or "")
 end
 
 task.spawn(function()
@@ -6962,6 +7051,7 @@ App.UI.ensureSimpleGunKillAuraToggle = function()
     group.Name = "SimpleGunKillAuraGroup"
     group.LayoutOrder = 9999 -- Immediately above the Hit Sounds group (10000).
     App.UI.Factories.createToggle("Gun Kill Aura", group, "rageGunKillAura")
+    App.UI.Factories.createToggle("Gun Shield Aura", group, "rageGunShieldAura")
     App.UI.ensureKillAuraEnemySelector(group)
     return group
 end
@@ -7021,6 +7111,9 @@ App.State.execState.activateSimple = function()
     end
     if App.UI.ensureSimpleGunKillAuraToggle then
         pcall(App.UI.ensureSimpleGunKillAuraToggle)
+    end
+    if App.State.shared and App.State.shared.refreshNewDesignDockForSimpleMode then
+        pcall(App.State.shared.refreshNewDesignDockForSimpleMode)
     end
     if wasOnRage and App.State.execState.switchCombat then
         App.State.execState.switchCombat()
@@ -7115,6 +7208,25 @@ do
 
     local isServerHopping = false
     local serverTeleportPending = false
+    local serverTeleportTargetId = nil
+
+    -- Keep recently attempted destinations so repeated hops cannot select the
+    -- same server from Roblox's commonly repeated first API page.
+    App.State.shared.recentServerHopIds = App.State.shared.recentServerHopIds or {}
+    App.State.shared.recentServerHopOrder = App.State.shared.recentServerHopOrder or {}
+    App.State.shared.isServerHopRecent = function(serverId)
+        return App.State.shared.recentServerHopIds[tostring(serverId or "")] == true
+    end
+    App.State.shared.markServerHopTarget = function(serverId)
+        local id = tostring(serverId or "")
+        if id == "" or App.State.shared.recentServerHopIds[id] then return end
+        App.State.shared.recentServerHopIds[id] = true
+        table.insert(App.State.shared.recentServerHopOrder, id)
+        while #App.State.shared.recentServerHopOrder > 160 do
+            local expired = table.remove(App.State.shared.recentServerHopOrder, 1)
+            if expired then App.State.shared.recentServerHopIds[expired] = nil end
+        end
+    end
 
     -- One shared page reader is used by both the browser and random Server Hop.
     -- Only public, non-full instances are accepted; the client filters again even
@@ -7485,7 +7597,12 @@ do
     local function sortedServerRecords()
         local sorted = {}
         for _, record in pairs(serverRecords) do
-            sorted[#sorted + 1] = record
+            local playing = tonumber(record and record.playing)
+            local maximum = tonumber(record and record.maxPlayers)
+            if type(record) == "table" and type(record.id) == "string" and record.id ~= ""
+                and playing ~= nil and maximum ~= nil and playing >= 0 and maximum > 0 and playing < maximum then
+                sorted[#sorted + 1] = record
+            end
         end
         table.sort(sorted, function(a, b)
             if serverSortMode == "friends" then
@@ -8048,6 +8165,10 @@ do
             if player ~= App.State.LocalPlayer or not serverTeleportPending then return end
             serverTeleportPending = false
             isServerHopping = false
+            if serverTeleportTargetId and App.State.shared.markServerHopTarget then
+                App.State.shared.markServerHopTarget(serverTeleportTargetId)
+            end
+            serverTeleportTargetId = nil
             if serverWindowOpen then
                 serverStatus.Text = "Teleport failed: " .. tostring(message or result)
             end
@@ -8072,42 +8193,42 @@ do
             local candidates, candidateIds = {}, {}
             local cursor = nil
             local fetchError = nil
-            -- Sample up to three public pages, then choose a genuinely random
-            -- destination from the non-full instances found in those pages.
-            for pageIndex = 1, 3 do
+            -- Sample several pages and avoid every recently attempted JobId.
+            for pageIndex = 1, 8 do
                 if not App.State.isScriptActive or not isCurrentGen() then break end
                 local data, nextCursor, err = fetchPublicServerPage(cursor, "desc")
                 if not data then fetchError = err; break end
                 for _, server in ipairs(data) do
+                    local playing = tonumber(type(server) == "table" and server.playing)
+                    local maximum = tonumber(type(server) == "table" and server.maxPlayers)
                     if type(server) == "table"
-                        and type(server.id) == "string"
-                        and server.id ~= game.JobId
-                        and type(server.playing) == "number"
-                        and type(server.maxPlayers) == "number"
-                        and server.maxPlayers > 0
-                        and server.playing >= 0
-                        and server.playing < server.maxPlayers
-                        and not candidateIds[server.id] then
+                        and type(server.id) == "string" and server.id ~= "" and server.id ~= game.JobId
+                        and playing ~= nil and maximum ~= nil and playing >= 0 and maximum > 0 and playing < maximum
+                        and not candidateIds[server.id]
+                        and not (App.State.shared.isServerHopRecent and App.State.shared.isServerHopRecent(server.id)) then
                         candidateIds[server.id] = true
                         candidates[#candidates + 1] = server.id
                     end
                 end
                 cursor = nextCursor
-                if not cursor or #candidates >= 30 then break end
-                task.wait(0.12)
+                if not cursor or #candidates >= 80 then break end
+                task.wait(0.10)
             end
 
             if #candidates > 0 and App.State.isScriptActive and isCurrentGen() then
-                -- Fisher-Yates shuffle makes retries random too if a candidate fills
-                -- between the API snapshot and TeleportToPlaceInstance.
                 for i = #candidates, 2, -1 do
                     local j = math.random(1, i)
                     candidates[i], candidates[j] = candidates[j], candidates[i]
                 end
                 local teleported = false
-                for i = 1, math.min(3, #candidates) do
+                for i = 1, math.min(6, #candidates) do
+                    local targetId = candidates[i]
+                    -- Mark before attempting: Roblox may accept the call and reject
+                    -- the destination asynchronously, or the instance may fill meanwhile.
+                    if App.State.shared.markServerHopTarget then App.State.shared.markServerHopTarget(targetId) end
+                    serverTeleportTargetId = targetId
                     local okTeleport, teleportError = pcall(function()
-                        App.Services.TeleportService:TeleportToPlaceInstance(game.PlaceId, candidates[i], App.State.LocalPlayer)
+                        App.Services.TeleportService:TeleportToPlaceInstance(game.PlaceId, targetId, App.State.LocalPlayer)
                     end)
                     if okTeleport then
                         teleported = true
@@ -8115,6 +8236,7 @@ do
                         break
                     else
                         fetchError = tostring(teleportError)
+                        serverTeleportTargetId = nil
                     end
                 end
                 if teleported then
@@ -8122,6 +8244,7 @@ do
                         if App.State.isScriptActive and isCurrentGen() then
                             isServerHopping = false
                             serverTeleportPending = false
+                            serverTeleportTargetId = nil
                             App.Services.TweenService:Create(b2, TweenInfo.new(0.15), {
                                 BackgroundColor3 = App.UI.Theme.OffColor,
                                 TextColor3 = App.UI.Theme.TextMain,
@@ -8135,11 +8258,14 @@ do
             if App.State.isScriptActive and isCurrentGen() then
                 isServerHopping = false
                 serverTeleportPending = false
+                serverTeleportTargetId = nil
                 App.Services.TweenService:Create(b2, TweenInfo.new(0.15), {
                     BackgroundColor3 = App.UI.Theme.OffColor,
                     TextColor3 = App.UI.Theme.TextMain,
                 }):Play()
-                local message = #candidates == 0 and "No non-full public servers found" or ("Server Hop failed: " .. tostring(fetchError or "unknown error"))
+                local message = #candidates == 0
+                    and "No unused non-full public servers found"
+                    or ("Server Hop failed: " .. tostring(fetchError or "unknown error"))
                 if App.UI.sendBindNotification then App.UI.sendBindNotification(message, nil, 5) end
                 warn("[ServerHop] " .. message)
             end
@@ -10638,6 +10764,116 @@ end
 
 if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.46) end
 if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.48) end
+
+-- === MODULE: ui/windows/enemies.lua (internal legacy identifiers retained) ===
+do
+    local group = App.UI.Factories.createGroup(App.UI.Pages.MiscLeft)
+    local container = Instance.new("Frame", group)
+    container.Name = "EnemiesButtonContainer"
+    container.Size = UDim2.new(1, 0, 0, 38)
+    container.BackgroundTransparency = 1
+    local button = Instance.new("TextButton", container)
+    button.Size = UDim2.new(1, -24, 0, 26)
+    button.AnchorPoint = Vector2.new(0.5, 0.5)
+    button.Position = UDim2.new(0.5, 0, 0.5, 0)
+    button.Text = "Enemies >"
+    button.TextColor3 = App.UI.Theme.TextMain
+    button.Font = Enum.Font.GothamMedium
+    button.TextSize = 13
+    button.AutoButtonColor = false
+    button.BackgroundColor3 = App.UI.Theme.OffColor
+    Instance.new("UICorner", button).CornerRadius = UDim.new(0, 4)
+    local stroke = Instance.new("UIStroke", button)
+    stroke.Color = App.UI.Theme.Border
+    stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+
+    local shell = App.UI.Factories.createSideWindowShell({
+        name = "BlackListWindow", title = "Enemy", titleSize = 13,
+        height = 373, width = 346, scrollY = 36, scrollHeightOffset = -46, scrollThreshold = 280,
+    })
+    App.UI.Windows.BlackListWindow = shell.Window
+    local windowOpen = false
+    local function clearRows()
+        for _, child in ipairs(shell.Scroll:GetChildren()) do
+            if not child:IsA("UIListLayout") and not child:IsA("UIPadding") then
+                pcall(function() child:Destroy() end)
+            end
+        end
+    end
+    local function makeRow(text, selected, callback)
+        local row = Instance.new("TextButton")
+        row.Size = UDim2.new(1, -8, 0, 30)
+        row.BackgroundColor3 = selected and App.UI.Theme.Accent or App.UI.Theme.OffColor
+        row.TextColor3 = selected and Color3.fromRGB(0, 0, 0) or App.UI.Theme.TextMain
+        row.Font = Enum.Font.GothamMedium
+        row.TextSize = 11
+        row.Text = text
+        row.AutoButtonColor = false
+        row.Parent = shell.Scroll
+        Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
+        local rowStroke = Instance.new("UIStroke", row)
+        rowStroke.Color = selected and App.UI.Theme.Accent or App.UI.Theme.Border
+        rowStroke.Transparency = selected and 0 or 0.25
+        row.MouseButton1Click:Connect(callback)
+        return row
+    end
+    local function refreshRows()
+        clearRows()
+        local status = Instance.new("TextLabel")
+        status.Size = UDim2.new(1, -8, 0, 38)
+        status.BackgroundTransparency = 1
+        status.TextWrapped = true
+        status.TextXAlignment = Enum.TextXAlignment.Left
+        status.TextYAlignment = Enum.TextYAlignment.Center
+        status.Font = Enum.Font.GothamMedium
+        status.TextSize = 11
+        status.TextColor3 = App.UI.Theme.TextSub
+        status.Text = "Enemy target: " .. App.State.shared.getBlackListTargetLabel() .. "\nNo selection = all players"
+        status.Parent = shell.Scroll
+        makeRow("Clear / All players", (tonumber(App.State.settings.blackListUserId) or 0) <= 0 and tostring(App.State.settings.blackListName or "") == "", function()
+            App.State.shared.setBlackListTarget(nil)
+            refreshRows()
+        end)
+        local players = App.Services.Players:GetPlayers()
+        table.sort(players, function(a, b) return string.lower(a.Name) < string.lower(b.Name) end)
+        for _, player in ipairs(players) do
+            if player ~= App.State.LocalPlayer then
+                local isSelected = App.Utilities.isBlackListTargetPlayer(player)
+                    and ((tonumber(App.State.settings.blackListUserId) or 0) > 0 or tostring(App.State.settings.blackListName or "") ~= "")
+                local teamText = player.Team and (" [" .. player.Team.Name .. "]") or " [No Team]"
+                makeRow(player.DisplayName .. "  @" .. player.Name .. teamText .. (isSelected and "  ✓" or ""), isSelected, function()
+                    App.State.shared.setBlackListTarget(player)
+                    refreshRows()
+                end)
+            end
+        end
+    end
+    local function setWindow(open)
+        windowOpen = open == true
+        button.Text = windowOpen and "Enemies <" or "Enemies >"
+        if windowOpen then
+            App.State.execState.openSideWindow("blackList", shell.Window, function() setWindow(false) end)
+            refreshRows()
+        else
+            App.State.execState.closeSideWindow("blackList", shell.Window, function() return windowOpen end)
+        end
+    end
+    button.MouseButton1Click:Connect(function() setWindow(not windowOpen) end)
+    shell.CloseBtn.MouseButton1Click:Connect(function() setWindow(false) end)
+    table.insert(App.State.scriptConnections, App.UI.Frame:GetPropertyChangedSignal("Position"):Connect(function()
+        if App.State.isScriptActive and windowOpen then App.State.execState.placeSideWindow(shell.Window) end
+    end))
+    table.insert(App.State.scriptConnections, App.Services.Players.PlayerAdded:Connect(function()
+        if windowOpen then task.defer(refreshRows) end
+    end))
+    table.insert(App.State.scriptConnections, App.Services.Players.PlayerRemoving:Connect(function()
+        if windowOpen then task.defer(refreshRows) end
+    end))
+    App.State.uiUpdaters.blackListTarget = function()
+        if windowOpen then refreshRows() end
+    end
+end
+
 -- === MODULE: ui/windows/weapon_stealer.lua ===
 perfSetContext("startup", "module: ui/windows/weapon_stealer.lua")
 do
@@ -11233,11 +11469,14 @@ do
         accentG = { type = "number", min = 0, max = 255 },
         accentB = { type = "number", min = 0, max = 255 },
         binds = "table", whitelist = "table",
+        blackListUserId = { type = "number", min = 0, max = 999999999999 },
+        blackListName = { type = "string", maxLength = 32 },
+        blackListTeamName = { type = "string", maxLength = 64 },
         selectedCustomTp = "string", favoriteConfigs = "table", ndCustomTps = "table",
         rageSilentAim = "boolean", rageWallbang = "boolean", rageWallCheck = "boolean",
         rageTracers = "boolean", rageNoRecoil = "boolean", rageNoSpread = "boolean",
         rageInfiniteAmmo = "boolean", rageRaygun = "boolean",
-        rageGunKillAura = "boolean", rageCramKillAura = "boolean", rageRocketSpam = "boolean",
+        rageGunKillAura = "boolean", rageGunShieldAura = "boolean", rageCramKillAura = "boolean", rageRocketSpam = "boolean",
         rageGuidedRocketMods = "boolean", rageInstantReload = "boolean", rageStingerOrbit = "boolean",
     }
     local LEGACY_CONFIG_ALIASES = {
@@ -11542,7 +11781,7 @@ do
             vehicleEsp = true, submarineEsp = true, uavEsp = true, ugvEsp = true, droneEsp = true, explosivesEsp = true,
             hitboxExpander = true, quietVehicleEngine = true, customFovToggle = true, noFallDmg = true,
             fly = true, noclip = true, freeCam = true,
-            rageGunKillAura = true, rageCramKillAura = true, rageSilentAim = true, rageRocketSpam = true
+            rageGunKillAura = true, rageGunShieldAura = true, rageCramKillAura = true, rageSilentAim = true, rageRocketSpam = true
         }
         local deferredAutoPending = {}
 
@@ -13662,7 +13901,8 @@ do
                 { key = "Auto",    label = "Auto",    color = Color3.fromRGB(16, 185, 129), accent = Color3.fromRGB(16, 185, 129) },
                 { key = "Binds",   label = "Binds",   color = Color3.fromRGB(245, 158, 11), accent = Color3.fromRGB(245, 158, 11) },
             }
-            if App.UI.Pages and App.UI.Pages.PageRage then
+            if App.UI.Pages and App.UI.Pages.PageRage
+                and not (App.State.execState and App.State.execState.isSimpleMode) then
                 table.insert(defs, { key = "Rage", label = "Rage", color = Color3.fromRGB(220, 38, 38), accent = Color3.fromRGB(220, 38, 38) })
             end
             table.insert(defs, { key = "Misc", label = "Settings", color = Color3.fromRGB(48, 56, 74), accent = Color3.fromRGB(56, 189, 248) })
@@ -14526,6 +14766,7 @@ do
                 Rage = {
                     { "Silent Aim", "rageSilentAim", "rageSilentAim" },
                     { "Gun Kill Aura", "rageGunKillAura", "rageGunKillAura" },
+                    { "Gun Shield Aura", "rageGunShieldAura", "rageGunShieldAura" },
                     { "C-RAM Kill Aura", "rageCramKillAura", "rageCramKillAura" },
                     { "Rocket Spam", "rageRocketSpam", "rageRocketSpam" },
                     { "Stinger Orbit", "rageStingerOrbit", "rageStingerOrbit" },
@@ -14540,6 +14781,8 @@ do
 
             if not App.State.isWarTycoon then
                 table.insert(pageBindsMap.Combat, 2, { "Team Check", "teamCheck", "teamCheck" })
+            elseif App.State.execState and App.State.execState.isSimpleMode then
+                table.insert(pageBindsMap.Combat, { "Gun Kill Aura", "rageGunKillAura", "rageGunKillAura" })
             end
 
             local hasBindsTab = (pageBindsMap[def.key] ~= nil)
@@ -14747,6 +14990,9 @@ do
                 if not state.sideOpen then return end
                 state.sideOpen = false
                 state.currentSideKey = nil
+                local closedCallback = state.sideOnClose
+                state.sideOnClose = nil
+                if closedCallback then pcall(closedCallback) end
                 setActiveSideChevron(nil)
                 state.sideToken += 1
                 local myST = state.sideToken
@@ -14772,7 +15018,7 @@ do
                 end)
             end
 
-            local function openSidePanel(sideKey, sideTitle, buildFn)
+            local function openSidePanel(sideKey, sideTitle, buildFn, onClose)
                 if state.sideOpen and state.currentSideKey == sideKey then
                     closeSidePanel()
                     return
@@ -14780,8 +15026,14 @@ do
                 state.sideToken += 1
                 local prevFrame = state.currentSideFrame
                 local wasOpen = state.sideOpen
+                if wasOpen and state.currentSideKey ~= sideKey and state.sideOnClose then
+                    local previousClose = state.sideOnClose
+                    state.sideOnClose = nil
+                    pcall(previousClose)
+                end
                 state.sideOpen = true
                 state.currentSideKey = sideKey
+                state.sideOnClose = onClose
                 setActiveSideChevron(sideKey)
 
                 local holder = Instance.new("Frame")
@@ -14858,6 +15110,12 @@ do
                         BackgroundTransparency = 0.72
                     }):Play()
                 end
+            end
+
+            App.State.shared.openNDPlayerSpyPanel = function(buildFn, onClose)
+                openSidePanel("playerSpy", "Player Spy", function(scroll)
+                    if buildFn then buildFn(scroll, createNDButton, createSideInfoText) end
+                end, onClose)
             end
 
             local function addNDSectionHeader(txt)
@@ -15121,14 +15379,39 @@ do
                 if not App.State.isWarTycoon then
                     l, r = createNDRow2(mainScroll, 36)
                     createNDToggle(l, "No Aimbot Friends", "noAimbotOnFriends", accent)
-                    createNDButton(r, "Player Spy", accent, function()
-                        if App.State.shared.togglePlayerSpy then App.State.shared.togglePlayerSpy() end
+                end
+                createNDButton(mainScroll, "Player Spy", accent, function()
+                    if App.State.shared.togglePlayerSpy then App.State.shared.togglePlayerSpy() end
+                end)
+
+                if App.State.isWarTycoon and App.State.execState and App.State.execState.isSimpleMode then
+                addNDSectionHeader("GUN KILL AURA")
+                l, r = createNDRow2(mainScroll, 36)
+                createNDToggle(l, "Gun Kill Aura", "rageGunKillAura", accent)
+                createNDButton(r, "Gun Kill Aura Enemies", accent, function()
+                    openSidePanel("ka_enemies", "Kill Aura Enemies", function(side)
+                        createSideInfoText(side, "Toggle players targeted by Gun Kill Aura.")
+                        App.State.shared.killAuraEnemySelections = App.State.shared.killAuraEnemySelections or {}
+                        local selections = App.State.shared.killAuraEnemySelections
+                        for _, plr in ipairs(App.Services.Players:GetPlayers()) do
+                            if plr ~= App.State.LocalPlayer then
+                                local row = Instance.new("TextButton")
+                                row.Size = UDim2.new(1, -8, 0, 30)
+                                row.BackgroundColor3 = selections[plr.UserId] == false and Color3.fromRGB(35, 40, 52) or accent
+                                row.TextColor3 = Color3.new(1, 1, 1)
+                                row.Text = plr.DisplayName .. " (@" .. plr.Name .. ")"
+                                row.Font = Enum.Font.Gotham
+                                row.TextSize = 12
+                                row.Parent = side
+                                row.MouseButton1Click:Connect(function()
+                                    selections[plr.UserId] = not (selections[plr.UserId] ~= false)
+                                    row.BackgroundColor3 = selections[plr.UserId] == false and Color3.fromRGB(35, 40, 52) or accent
+                                end)
+                            end
+                        end
                     end)
-                else
-                    l, r = createNDRow2(mainScroll, 36)
-                    createNDButton(l, "Player Spy", accent, function()
-                        if App.State.shared.togglePlayerSpy then App.State.shared.togglePlayerSpy() end
-                    end)
+                end)
+                createNDToggle(mainScroll, "Gun Shield Aura", "rageGunShieldAura", accent)
                 end
 
                 l, r = createNDRow2(mainScroll, 34)
@@ -16282,7 +16565,8 @@ do
                 addNDSectionHeader("KILL AURA")
                 l, r = createNDRow2(mainScroll, 36)
                 createNDToggle(l, "Gun Kill Aura", "rageGunKillAura", accent)
-                createNDToggle(r, "CRAM Kill Aura", "rageCramKillAura", accent)
+                createNDToggle(r, "Gun Shield Aura", "rageGunShieldAura", accent)
+                createNDToggle(mainScroll, "CRAM Kill Aura", "rageCramKillAura", accent)
                 local _, chKAE = createNDButton(mainScroll, "Gun Kill Aura Enemies", accent, function()
                     openSidePanel("ka_enemies", "Kill Aura Enemies", function(s)
                         createSideInfoText(s, "Toggle players targeted by Gun Kill Aura.")
@@ -16339,6 +16623,48 @@ do
                 l, r = createNDRow2(mainScroll, 36)
                 createNDToggle(l, "Quiet Vehicle Engine (-75%)", "quietVehicleEngine", accent)
                 createNDToggle(r, "Mute sound in wt menu", "muteMusicUntilTeam", accent)
+
+                addNDSectionHeader("TARGET FILTER")
+                createNDButton(mainScroll, "Enemies  •  " .. App.State.shared.getBlackListTargetLabel(), accent, function()
+                    openSidePanel("blacklist", "Enemy", function(side)
+                        local status = createSideInfoText(side, "Only the selected player will be used by player/base targeting features. Clear selection to restore normal targeting.")
+                        local playerButtons = {}
+                        local players = App.Services.Players:GetPlayers()
+                        table.sort(players, function(a, b) return string.lower(a.Name) < string.lower(b.Name) end)
+                        local function updateVisuals()
+                            if status and status.Parent then
+                                status.Text = "Enemy target: " .. App.State.shared.getBlackListTargetLabel() .. "\nNo selection = all players"
+                            end
+                            for _, plr in ipairs(players) do
+                                local entry = playerButtons[plr.UserId]
+                                if entry and entry.Parent then
+                                    local selected = App.Utilities.isBlackListTargetPlayer(plr)
+                                        and ((tonumber(App.State.settings.blackListUserId) or 0) > 0 or tostring(App.State.settings.blackListName or "") ~= "")
+                                    local label = entry:FindFirstChildWhichIsA("TextLabel")
+                                    if label then label.Text = plr.Name .. (selected and "  ✓" or "") end
+                                    entry.BackgroundTransparency = selected and 0.2 or 0.72
+                                end
+                            end
+                        end
+                        local clearBtn = createNDButton(side, "Clear / All players", Color3.fromRGB(71, 85, 105), function()
+                            App.State.shared.setBlackListTarget(nil)
+                            updateVisuals()
+                        end)
+                        if clearBtn then clearBtn.Size = UDim2.new(1, 0, 0, 32) end
+                        for _, plr in ipairs(players) do
+                            if plr ~= App.State.LocalPlayer then
+                                local selected = App.Utilities.isBlackListTargetPlayer(plr)
+                                    and ((tonumber(App.State.settings.blackListUserId) or 0) > 0 or tostring(App.State.settings.blackListName or "") ~= "")
+                                local team = plr.Team and ("  [" .. plr.Team.Name .. "]") or "  [No Team]"
+                                local entry = createNDButton(side, plr.Name .. team .. (selected and "  ✓" or ""), selected and Color3.fromRGB(34, 197, 94) or accent, function()
+                                    App.State.shared.setBlackListTarget(plr)
+                                    updateVisuals()
+                                end)
+                                playerButtons[plr.UserId] = entry
+                            end
+                        end
+                    end)
+                end)
 
                 addNDSectionHeader("TOOLS & SERVERS")
                 local _, chSrv = createNDButton(mainScroll, "Servers List", accent, function()
@@ -16414,6 +16740,13 @@ do
 
                         local cachedServers = {}
                         local isRefreshing = false
+                        local ndHopInProgress = false
+                        local function isValidPublicServer(sv)
+                            if type(sv) ~= "table" or type(sv.id) ~= "string" or sv.id == "" then return false end
+                            local playing = tonumber(sv.playing)
+                            local maximum = tonumber(sv.maxPlayers)
+                            return playing ~= nil and maximum ~= nil and playing >= 0 and maximum > 0 and playing < maximum
+                        end
                         local function buildServerRow(sv, isCur, orderIdx, animateIn)
                             local pingStr = sv.ping and (tostring(math.floor(sv.ping)) .. "ms") or "--ms"
                             local frList = friendsByJobId[sv.id]
@@ -16480,12 +16813,14 @@ do
                             local currentServer = nil
                             local others = {}
                             for _, sv in ipairs(cachedServers) do
-                                local idStr = tostring(sv.id or "")
-                                local matches = (qLower == "" or string.find(string.lower(idStr), qLower, 1, true) ~= nil)
-                                if sv.id == game.JobId then
-                                    if matches then currentServer = sv end
-                                elseif matches then
-                                    table.insert(others, sv)
+                                if isValidPublicServer(sv) then
+                                    local idStr = tostring(sv.id or "")
+                                    local matches = (qLower == "" or string.find(string.lower(idStr), qLower, 1, true) ~= nil)
+                                    if sv.id == game.JobId then
+                                        if matches then currentServer = sv end
+                                    elseif matches then
+                                        table.insert(others, sv)
+                                    end
                                 end
                             end
                             local livePing = nil
@@ -16503,7 +16838,9 @@ do
                             end
                             if not currentServer and (qLower == "" or string.find(string.lower(tostring(game.JobId)), qLower, 1, true) ~= nil) then
                                 local curCount = #App.Services.Players:GetPlayers()
-                                currentServer = { id = game.JobId, playing = curCount, maxPlayers = App.Services.Players.MaxPlayers or 16, ping = livePing }
+                                local curMax = tonumber(App.Services.Players.MaxPlayers) or 16
+                                local localRecord = { id = game.JobId, playing = curCount, maxPlayers = curMax, ping = livePing }
+                                if isValidPublicServer(localRecord) then currentServer = localRecord end
                             end
                             table.sort(others, function(a, b)
                                 if sortMode == "friends" then
@@ -16595,18 +16932,55 @@ do
                                         end
                                     end
                                 end)
-                                local ok, res = pcall(function()
-                                    local url = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=" .. (sortMode == "asc" and "Asc" or "Desc") .. "&limit=50&excludeFullGames=true"
-                                    return App.Services.HttpService:JSONDecode(game:HttpGet(url))
-                                end)
                                 table.clear(cachedServers)
-                                if ok and type(res) == "table" and type(res.data) == "table" then
-                                    for _, sv in ipairs(res.data) do
-                                        if type(sv) == "table" and sv.id then table.insert(cachedServers, sv) end
+                                local cursor = nil
+                                local fetchOk = true
+                                local pageCount = 0
+                                local normalizedJobQuery = string.gsub(jobIdQuery or "", "^%s*(.-)%s*$", "%1")
+                                local deepJobSearch = #normalizedJobQuery >= 30
+                                local exactJobFound = false
+                                local serverLimit = deepJobSearch and 5000 or 250
+                                local pageLimit = deepJobSearch and 50 or 3
+                                repeat
+                                    local okPage, page = pcall(function()
+                                        local url = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId)
+                                            .. "/servers/Public?sortOrder=" .. (sortMode == "asc" and "Asc" or "Desc")
+                                            .. "&limit=100&excludeFullGames=true"
+                                        if cursor and cursor ~= "" then
+                                            url = url .. "&cursor=" .. App.Services.HttpService:UrlEncode(cursor)
+                                        end
+                                        return App.Services.HttpService:JSONDecode(game:HttpGet(url))
+                                    end)
+                                    if not okPage or type(page) ~= "table" or type(page.data) ~= "table" then
+                                        fetchOk = false
+                                        break
                                     end
-                                    statusLbl.Text = string.format("Loaded %d public servers.", #cachedServers)
+                                    for _, sv in ipairs(page.data) do
+                                        if isValidPublicServer(sv) then
+                                            table.insert(cachedServers, sv)
+                                            if deepJobSearch and sv.id == normalizedJobQuery then
+                                                exactJobFound = true
+                                                break
+                                            end
+                                            if #cachedServers >= serverLimit then break end
+                                        end
+                                    end
+                                    pageCount += 1
+                                    cursor = page.nextPageCursor
+                                until not cursor or cursor == "" or #cachedServers >= serverLimit
+                                    or pageCount >= pageLimit or exactJobFound
+                                if fetchOk and #cachedServers > 0 then
+                                    if deepJobSearch then
+                                        statusLbl.Text = exactJobFound
+                                            and "Exact JobId found."
+                                            or string.format("JobId search checked %d servers (limit %d pages).", #cachedServers, pageLimit)
+                                    else
+                                        statusLbl.Text = string.format("Loaded %d public servers (up to 250).", #cachedServers)
+                                    end
+                                elseif fetchOk then
+                                    statusLbl.Text = "No public servers returned."
                                 else
-                                    statusLbl.Text = "Could not fetch servers right now."
+                                    statusLbl.Text = #cachedServers > 0 and ("Partial list: " .. #cachedServers .. " servers.") or "Could not fetch servers right now."
                                 end
                                 isRefreshing = false
                                 renderServers(true)
@@ -16624,11 +16998,40 @@ do
                         end
                         if hopBtn then
                             table.insert(App.State.scriptConnections, hopBtn.MouseButton1Click:Connect(function()
+                                if isRefreshing or ndHopInProgress then return end
+                                local candidates = {}
                                 for _, sv in ipairs(cachedServers) do
-                                    if sv.id ~= game.JobId and (sv.playing or 0) < (sv.maxPlayers or 16) then
-                                        pcall(function() App.Services.TeleportService:TeleportToPlaceInstance(game.PlaceId, sv.id, App.State.LocalPlayer) end)
-                                        break
+                                    if isValidPublicServer(sv) and sv.id ~= game.JobId
+                                        and not (App.State.shared.isServerHopRecent and App.State.shared.isServerHopRecent(sv.id)) then
+                                        table.insert(candidates, sv.id)
                                     end
+                                end
+                                if #candidates == 0 then
+                                    if App.UI.sendBindNotification then
+                                        App.UI.sendBindNotification("No unused non-full servers. Refresh or wait for new instances.", nil, 5)
+                                    end
+                                    return
+                                end
+                                for i = #candidates, 2, -1 do
+                                    local j = math.random(1, i)
+                                    candidates[i], candidates[j] = candidates[j], candidates[i]
+                                end
+                                local targetId = candidates[1]
+                                if App.State.shared.markServerHopTarget then App.State.shared.markServerHopTarget(targetId) end
+                                ndHopInProgress = true
+                                hopBtn.Text = "Joining..."
+                                local okTeleport, teleportError = pcall(function()
+                                    App.Services.TeleportService:TeleportToPlaceInstance(game.PlaceId, targetId, App.State.LocalPlayer)
+                                end)
+                                if not okTeleport then
+                                    ndHopInProgress = false
+                                    if App.UI.sendBindNotification then App.UI.sendBindNotification("Server Hop failed: " .. tostring(teleportError), nil, 5) end
+                                    if hopBtn and hopBtn.Parent then hopBtn.Text = "Server Hop" end
+                                else
+                                    task.delay(12, function()
+                                        ndHopInProgress = false
+                                        if hopBtn and hopBtn.Parent then hopBtn.Text = "Server Hop" end
+                                    end)
                                 end
                             end))
                         end
@@ -16685,7 +17088,14 @@ do
                                     end
                                 end
                             elseif App.State.settings[k] ~= nil then
-                                App.State.settings[k] = v
+                                local currentValue = App.State.settings[k]
+                                local currentType = type(currentValue)
+                                local incomingType = type(v)
+                                if currentType == incomingType then
+                                    if currentType ~= "table" or (type(v) == "table" and type(currentValue) == "table") then
+                                        App.State.settings[k] = v
+                                    end
+                                end
                             end
                         end
                         App.State.settings.newDesign = keepNewDesign
@@ -16814,10 +17224,55 @@ do
                         local existingConfigs = {}
                         local pendingUpdatedConfigND = nil
                         local selectedConfigNameND = nil
+                        -- Resolve config names case-insensitively and verify the actual file.
+                        -- listfiles() is missing or inconsistent in some lightweight executors,
+                        -- so the button must not rely on the cached list alone.
+                        local function findExistingConfigName(cleanName)
+                            if type(cleanName) ~= "string" or cleanName == "" then return nil end
+                            local wanted = string.lower(cleanName)
+
+                            for existingName in pairs(existingConfigs) do
+                                if string.lower(tostring(existingName)) == wanted then
+                                    return tostring(existingName)
+                                end
+                            end
+
+                            local targetPath = "PlayerCfg_" .. cleanName .. ".json"
+                            if type(isfile) == "function" then
+                                local okExists, exists = pcall(isfile, targetPath)
+                                if okExists and exists == true then return cleanName end
+                            end
+
+                            -- readfile is a useful fallback where isfile() is absent or
+                            -- returns false for files that are nevertheless readable.
+                            if type(readfile) == "function" then
+                                local okRead, raw = pcall(readfile, targetPath)
+                                if okRead and type(raw) == "string" and raw ~= "" then
+                                    return cleanName
+                                end
+                            end
+
+                            -- Last fallback: compare normalized basenames from listfiles().
+                            if type(listfiles) == "function" then
+                                local okList, files = pcall(listfiles, "")
+                                if okList and type(files) == "table" then
+                                    for _, entry in ipairs(files) do
+                                        local normalized = string.gsub(tostring(entry), "\\", "/")
+                                        local baseName = string.match(normalized, "([^/]+)$") or normalized
+                                        local rawName = string.match(baseName, "^[Pp][Ll][Aa][Yy][Ee][Rr][Cc][Ff][Gg]_(.+)%.json$")
+                                        if rawName and string.lower(sanitizeConfigName(rawName)) == wanted then
+                                            return rawName
+                                        end
+                                    end
+                                end
+                            end
+                            return nil
+                        end
+
                         local function updateSaveButtonMode()
                             local clean = sanitizeConfigName(nameBox.Text)
-                            local exists = (clean ~= "" and existingConfigs[clean] == true)
-                            if exists then
+                            local existingName = (clean ~= "") and findExistingConfigName(clean) or nil
+                            if existingName then
                                 createBtn.Text = "Save"
                                 createBtn.BackgroundColor3 = Color3.fromRGB(16, 185, 129)
                             else
@@ -16834,16 +17289,29 @@ do
                                 if App.UI.sendBindNotification then App.UI.sendBindNotification("Invalid config name", "red") end
                                 return false
                             end
-                            local wasExisting = (existingConfigs[clean] == true)
+
+                            -- Keep the original on-disk spelling when the user types a
+                            -- case variant of an existing name (Windows/executor file APIs
+                            -- do not all agree on case sensitivity).
+                            local existingName = findExistingConfigName(clean)
+                            local targetName = existingName or clean
+                            local wasExisting = (existingName ~= nil)
+
                             if type(App.State.shared.saveConfigByName) == "function" then
-                                local okSave, errMsg = App.State.shared.saveConfigByName(clean)
+                                local okSave, errMsg = App.State.shared.saveConfigByName(targetName)
                                 if okSave then
-                                    statusLbl.Text = wasExisting and ("Updated: " .. clean) or ("Saved: " .. clean)
-                                    if wasExisting then pendingUpdatedConfigND = clean end
+                                    existingConfigs[targetName] = true
+                                    selectedConfigNameND = targetName
+                                    pendingUpdatedConfigND = wasExisting and targetName or nil
+                                    statusLbl.Text = wasExisting and ("Updated: " .. targetName) or ("Saved: " .. targetName)
+                                    updateSaveButtonMode()
                                     return true
                                 else
-                                    statusLbl.Text = tostring(errMsg or ("Write failed for: " .. clean))
-                                    return false
+                                    -- Some Light/executor builds expose the shared saver but its
+                                    -- overwrite path can fail. Continue into the verified flat-file
+                                    -- writer below instead of aborting an existing-config update.
+                                    statusLbl.Text = "Shared save failed; trying direct verified save..."
+                                    warn("[config] shared save failed, using direct fallback: " .. tostring(errMsg))
                                 end
                             end
                             -- Safe flat-schema fallback matching Classic format
@@ -16881,7 +17349,7 @@ do
                                 statusLbl.Text = "Failed to encode settings JSON."
                                 return false
                             end
-                            local targetPath = "PlayerCfg_" .. clean .. ".json"
+                            local targetPath = "PlayerCfg_" .. targetName .. ".json"
                             local okW = pcall(writefile, targetPath, encoded)
                             if not okW then
                                 statusLbl.Text = "Write failed for: " .. clean
@@ -16892,8 +17360,11 @@ do
                                 statusLbl.Text = "Save verification failed for: " .. clean
                                 return false
                             end
-                            statusLbl.Text = wasExisting and ("Updated: " .. clean) or ("Saved: " .. clean)
-                            if wasExisting then pendingUpdatedConfigND = clean end
+                            existingConfigs[targetName] = true
+                            selectedConfigNameND = targetName
+                            pendingUpdatedConfigND = wasExisting and targetName or nil
+                            statusLbl.Text = wasExisting and ("Updated: " .. targetName) or ("Saved: " .. targetName)
+                            updateSaveButtonMode()
                             if App.State.shared.refreshConfigs then pcall(App.State.shared.refreshConfigs, true) end
                             return true
                         end
@@ -16927,10 +17398,17 @@ do
                                 return
                             end
                             local names = {}
+                            local seenNamesLower = {}
                             for _, file in ipairs(files) do
-                                local rawName = tostring(file):match("PlayerCfg_([^/\\]+)%.json$")
+                                local normalized = string.gsub(tostring(file), "\\", "/")
+                                local baseName = string.match(normalized, "([^/]+)$") or normalized
+                                local rawName = string.match(baseName, "^[Pp][Ll][Aa][Yy][Ee][Rr][Cc][Ff][Gg]_(.+)%.json$")
                                 if rawName then
-                                    table.insert(names, rawName)
+                                    local lowerName = string.lower(sanitizeConfigName(rawName))
+                                    if not seenNamesLower[lowerName] then
+                                        seenNamesLower[lowerName] = true
+                                        table.insert(names, rawName)
+                                    end
                                     existingConfigs[rawName] = true
                                 end
                             end
@@ -17203,10 +17681,13 @@ do
 
                         table.insert(App.State.scriptConnections, createBtn.MouseButton1Click:Connect(function()
                             local clean = sanitizeConfigName(nameBox.Text)
-                            local wasExisting = (existingConfigs[clean] == true)
+                            local existingName = (clean ~= "") and findExistingConfigName(clean) or nil
+                            local expectedUpdate = (existingName ~= nil)
                             if saveNamedConfig(clean) then
-                                nameBox.Text = clean
-                                rebuildConfigList(wasExisting or (pendingUpdatedConfigND ~= nil))
+                                local savedName = existingName or clean
+                                nameBox.Text = savedName
+                                selectedConfigNameND = savedName
+                                rebuildConfigList(expectedUpdate or (pendingUpdatedConfigND ~= nil))
                             end
                         end))
                         table.insert(App.State.scriptConnections, refreshBtn.MouseButton1Click:Connect(function()
@@ -17809,6 +18290,17 @@ do
 
                 table.insert(iconEntries, entry)
             end
+        end
+
+        App.State.shared.refreshNewDesignDockForSimpleMode = function()
+            if not (App.State.execState and App.State.execState.isSimpleMode) then return end
+            local rageWindow = pageWindows.Rage
+            if rageWindow then
+                pcall(function() if rageWindow.isOpen and rageWindow.close then rageWindow.close() end end)
+                pcall(function() if rageWindow.win then rageWindow.win:Destroy() end end)
+                pageWindows.Rage = nil
+            end
+            pcall(rebuildDockIcons)
         end
 
         setDockOpen = function(open)
@@ -19217,10 +19709,29 @@ do
         local function setSpyWindow(open)
             spyState.windowOpen = open
             if open then
-                App.State.execState.openSideWindow("playerSpy", spyShell.Window, function() setSpyWindow(false) end)
-                App.State.shared.refreshPlayerSpyRows()
+                if App.State.settings.newDesign == true and App.State.shared.openNDPlayerSpyPanel then
+                    App.State.shared.openNDPlayerSpyPanel(function(side, makeButton, addInfo)
+                        addInfo(side, "Select a player to spectate. Reopen this panel to refresh the list.")
+                        for _, plr in ipairs(App.Services.Players:GetPlayers()) do
+                            if plr ~= App.State.LocalPlayer then
+                                local label = plr.DisplayName .. " (@" .. plr.Name .. ")"
+                                if plr.Team then label = label .. "  ·  " .. plr.Team.Name end
+                                makeButton(side, label, App.UI.Theme.Accent, function()
+                                    if plr.Parent == App.Services.Players then startSpyOnPlayer(plr) end
+                                end)
+                            end
+                        end
+                    end, function() spyState.windowOpen = false end)
+                else
+                    App.State.execState.openSideWindow("playerSpy", spyShell.Window, function() setSpyWindow(false) end)
+                    App.State.shared.refreshPlayerSpyRows()
+                end
             else
-                App.State.execState.closeSideWindow("playerSpy", spyShell.Window, function() return spyState.windowOpen end)
+                if App.State.settings.newDesign == true and App.State.shared.openNDPlayerSpyPanel then
+                    App.State.shared.openNDPlayerSpyPanel(function() end, function() spyState.windowOpen = false end)
+                else
+                    App.State.execState.closeSideWindow("playerSpy", spyShell.Window, function() return spyState.windowOpen end)
+                end
             end
         end
         App.State.shared.togglePlayerSpy = function()
@@ -19450,6 +19961,17 @@ do
 
         local function trackAndHideCrosshairInst(inst)
             if not inst or isOwnOverlay(inst) then return end
+            -- The Drawing adapter may create GuiObjects inside PlayerGui. Never
+            -- classify those objects as the game's reticle or hide our own overlay.
+            local ownDrawGui = App.Drawing and App.Drawing.drawGui
+            if ownDrawGui then
+                local isOwnDrawing = (inst == ownDrawGui)
+                if not isOwnDrawing then
+                    local okDescendant, isDescendant = pcall(function() return inst:IsDescendantOf(ownDrawGui) end)
+                    isOwnDrawing = okDescendant and isDescendant == true
+                end
+                if isOwnDrawing then return end
+            end
             if not isCrosshairName(inst.Name) then return end
             local seated = isPlayerSeatedInVehicle()
             if inst:IsA("ScreenGui") then
@@ -19626,8 +20148,9 @@ do
                 return
             end
             scanPlayerGuiCrosshairsAsync()
-            local cam = App.State.Camera or workspace.CurrentCamera
+            local cam = workspace.CurrentCamera or App.State.Camera
             if not cam then return end
+            App.State.Camera = cam
             lastViewportSize = cam.ViewportSize
             local center = Vector2.new(lastViewportSize.X / 2, lastViewportSize.Y / 2)
             local color = Color3.fromRGB(App.State.settings.ca_colorR, App.State.settings.ca_colorG, App.State.settings.ca_colorB)
@@ -19637,7 +20160,7 @@ do
                 local l = newDrawing("Line")
                 if not l then return end
                 l.From = center + from; l.To = center + to
-                l.Color = color; l.Thickness = th; l.Transparency = currentAlpha; l.ZIndex = 1000; l.Visible = visNow
+                l.Color = color; l.Thickness = th; l.Transparency = currentAlpha; pcall(function() l.ZIndex = 1000 end); l.Visible = visNow
                 table.insert(crosshairDrawings, l)
             end
 
@@ -19647,14 +20170,14 @@ do
                 local dot = newDrawing("Circle")
                 if dot then
                     dot.Position = center; dot.Radius = s / 3; dot.Color = color
-                    dot.Filled = true; dot.Transparency = currentAlpha; dot.ZIndex = 1000; dot.Visible = visNow
+                    dot.Filled = true; dot.Transparency = currentAlpha; pcall(function() dot.ZIndex = 1000 end); dot.Visible = visNow
                     table.insert(crosshairDrawings, dot)
                 end
             elseif t == "— · —" then
                 local dot = newDrawing("Circle")
                 if dot then
                     dot.Position = center; dot.Radius = s / 5; dot.Color = color
-                    dot.Filled = true; dot.Transparency = currentAlpha; dot.ZIndex = 1000; dot.Visible = visNow
+                    dot.Filled = true; dot.Transparency = currentAlpha; pcall(function() dot.ZIndex = 1000 end); dot.Visible = visNow
                     table.insert(crosshairDrawings, dot)
                 end
                 addLine(Vector2.new(-s * 1.5, 0), Vector2.new(-s * 0.5, 0), 2)
@@ -19676,14 +20199,14 @@ do
                     sq.Size = Vector2.new(s * 1.2, s * 1.2)
                     sq.Position = center - Vector2.new(s * 0.6, s * 0.6)
                     sq.Color = color; sq.Thickness = 2
-                    sq.Filled = false; sq.Transparency = currentAlpha; sq.ZIndex = 1000; sq.Visible = visNow
+                    sq.Filled = false; sq.Transparency = currentAlpha; pcall(function() sq.ZIndex = 1000 end); sq.Visible = visNow
                     table.insert(crosshairDrawings, sq)
                 end
             elseif t == "Circle" then
                 local circ = newDrawing("Circle")
                 if circ then
                     circ.Position = center; circ.Radius = s * 0.8; circ.Color = color
-                    circ.Thickness = 2; circ.Filled = false; circ.Transparency = currentAlpha; circ.ZIndex = 1000; circ.Visible = visNow
+                    circ.Thickness = 2; circ.Filled = false; circ.Transparency = currentAlpha; pcall(function() circ.ZIndex = 1000 end); circ.Visible = visNow
                     table.insert(crosshairDrawings, circ)
                 end
             end
@@ -19715,7 +20238,8 @@ do
         App.Services.RunService:BindToRenderStep(caBindId, Enum.RenderPriority.Last.Value + 10000, function(dt)
             if not App.State.isScriptActive or not isCurrentGen() then return end
             if App.State.settings.ca_enabled then
-                local cam = App.State.Camera or workspace.CurrentCamera
+                local cam = workspace.CurrentCamera or App.State.Camera
+                if cam and App.State.Camera ~= cam then App.State.Camera = cam end
                 local viewportChanged = cam and (not lastViewportSize or cam.ViewportSize ~= lastViewportSize)
                 if viewportChanged or (#crosshairDrawings == 0 and os.clock() - lastCrosshairBuildAttemptAt >= 0.75) then
                     rebuildCrosshairDrawings()
@@ -19725,14 +20249,16 @@ do
                     local camDist = (cam.CFrame.Position - cam.Focus.Position).Magnitude
                     local lockFirst = App.State.LocalPlayer and App.State.LocalPlayer.CameraMode == Enum.CameraMode.LockFirstPerson
                     local mouseLocked = App.Services.UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
-                    isFirstPerson = lockFirst or camDist <= 1.35 or (camDist <= 1.8 and mouseLocked)
+                    isFirstPerson = lockFirst or camDist <= 1.8 or (camDist <= 3.0 and mouseLocked)
                 end
-                -- Show the custom reticle only in first person unless the user
-                -- explicitly enables the always-show option. Never show it in vehicles.
+                -- Draw the custom reticle only in first person. While the feature is enabled,
+                -- keep the game's reticle suppressed in third person as well: some game builds
+                -- have no third-person reticle, and restoring one here would create an unwanted one.
+                -- Vehicle seats remain excluded to avoid covering vehicle HUD elements.
                 local isInVehicle = isPlayerSeatedInVehicle()
-                local showCustomCrosshair = (isFirstPerson or App.State.settings.ca_alwaysShow == true)
-                    and not isInVehicle and #crosshairDrawings > 0
-                isCustomCrosshairActiveNow = showCustomCrosshair
+                local customCrosshairOwnsReticle = App.State.settings.ca_enabled and not isInVehicle
+                local showCustomCrosshair = isFirstPerson and not isInVehicle and #crosshairDrawings > 0
+                isCustomCrosshairActiveNow = customCrosshairOwnsReticle
                 local targetAlpha = showCustomCrosshair and 1 or 0
                 local fadeSpeed = (targetAlpha > currentAlpha) and 8 or 14
                 currentAlpha = currentAlpha + (targetAlpha - currentAlpha) * math.min(1, (dt or 0.016) * fadeSpeed)
@@ -19744,13 +20270,14 @@ do
                 else
                     for _, d in pairs(crosshairDrawings) do
                         pcall(function()
-                            d.Visible = true
                             d.Transparency = currentAlpha
+                            d.Visible = true
                         end)
                     end
                 end
-                -- Keep the game's reticle/cursor visible in third person and vehicles; suppress only when custom crosshair is active in first person.
-                pcall(suppressCachedCrosshairs, showCustomCrosshair)
+                -- Keep the game reticle hidden for the whole time Custom Crosshair is enabled,
+                -- including third person; only the custom drawing itself is first-person-only.
+                pcall(suppressCachedCrosshairs, customCrosshairOwnsReticle)
                 -- Hide only the cursor icon while the mouse is locked to the center in first person
                 -- (the game's own cursor would be drawn on top of the custom reticle). MouseBehavior is never changed.
                 local menuOpen = App.UI.Frame and App.UI.Frame.Visible
@@ -23994,6 +24521,7 @@ modScope:trackConn(App.Services.RunService.Heartbeat:Connect(function()
                 local isValidTarget = hum and hum.Health > 0
                     and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team)
                     and not App.State.settings.whitelist[player.Name]
+                    and App.Utilities.isBlackListTargetPlayer(player)
 
                 if isValidTarget then
                     local targetPart = getSelectedAimHitbox(char)
@@ -24323,7 +24851,7 @@ do
 
         if App.State.settings.aimbot then
             local isAimHeld = App.Services.UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) or App.State.execState.isMobile
-            if isAimHeld and App.State.activeTarget and App.State.activeTarget.Parent == App.Services.Players and App.State.activeTarget ~= App.State.LocalPlayer and not App.State.settings.whitelist[App.State.activeTarget.Name] and (not App.State.settings.noAimbotOnFriends or not App.State.execState.isFriend(App.State.activeTarget)) then
+            if isAimHeld and App.State.activeTarget and App.State.activeTarget.Parent == App.Services.Players and App.State.activeTarget ~= App.State.LocalPlayer and not App.State.settings.whitelist[App.State.activeTarget.Name] and App.Utilities.isBlackListTargetPlayer(App.State.activeTarget) and (not App.State.settings.noAimbotOnFriends or not App.State.execState.isFriend(App.State.activeTarget)) then
                 local aChar = App.State.activeTarget.Character
                 if aChar then
                     local aCached = App.State.execState.r6Cache[App.State.activeTarget]
@@ -24353,7 +24881,7 @@ do
 
             if not closestForDamage then
                 for _, player in ipairs(App.Services.Players:GetPlayers()) do
-                    if player ~= App.State.LocalPlayer and not App.State.settings.whitelist[player.Name] and (not App.State.settings.noAimbotOnFriends or not App.State.execState.isFriend(player)) then
+                    if player ~= App.State.LocalPlayer and not App.State.settings.whitelist[player.Name] and App.Utilities.isBlackListTargetPlayer(player) and (not App.State.settings.noAimbotOnFriends or not App.State.execState.isFriend(player)) then
                         local char = player.Character
                         if char then
                             local cached = App.State.execState.r6Cache[player]
@@ -26842,6 +27370,35 @@ local function isFriendlyVehicleForEsp(model)
     return value
 end
 
+local function hasBlackListTargetSelection()
+    local settings = App.State.settings or {}
+    return (tonumber(settings.blackListUserId) or 0) > 0
+        or tostring(settings.blackListName or "") ~= ""
+        or tostring(settings.blackListTeamName or "") ~= ""
+end
+
+local function isBlackListTargetVehicleModel(model)
+    if not hasBlackListTargetSelection() then return true end
+    if not model or not model.Parent then return false end
+    local data = App.Features.getEntityData and App.Features.getEntityData(model) or nil
+    local seats = data and data.seats or {}
+    local hasOccupant = false
+    for _, vehicleSeat in ipairs(seats) do
+        if vehicleSeat and vehicleSeat.Parent and vehicleSeat.Occupant then
+            hasOccupant = true
+            local character = vehicleSeat.Occupant.Parent
+            local player = character and App.Services.Players:GetPlayerFromCharacter(character)
+            if player and App.Utilities.isBlackListTargetPlayer(player) then return true end
+        end
+    end
+    -- An occupied vehicle belongs to the occupant for ESP filtering. For an
+    -- empty vehicle, use replicated owner/team metadata from the model itself.
+    if hasOccupant then return false end
+    local owner = model:GetAttribute("Owner") or (data and data.owner)
+    local team = model:GetAttribute("Team") or (data and data.team)
+    return App.Utilities.isBlackListTargetBase(team, owner, model)
+end
+
 local function getVehicleEspTextWidth(value, textSize)
     value = tostring(value or "")
     textSize = tonumber(textSize) or 13
@@ -26873,8 +27430,20 @@ local function updateEntityEspGroup(cam, camPos, cacheList, drawingsList, color,
     end
     for _, model in ipairs(cacheList) do
         if not (model and model.Parent and model:IsA("Model") and (not allowedNames or allowedNames[model.Name])) then continue end
-        seen[model] = true
         local entry = drawingsList[model]
+        if not isBlackListTargetVehicleModel(model) then
+            seen[model] = true
+            if entry then
+                entry.box.Visible = false
+                entry.text.Visible = false
+                entry.healthText.Visible = false
+                if entry.tracer then entry.tracer.Visible = false end
+                entry.chams.Adornee = nil
+                entry.chams.Enabled = false
+            end
+            continue
+        end
+        seen[model] = true
         if not entry then
             local isAliveCheck = getCachedEspEntityHealth(model)
             if not isAliveCheck then continue end
@@ -27476,6 +28045,19 @@ modScope:trackRenderStep(espBindId)
         local newEspCreatedThisFrame = 0
         for _, player in ipairs(espPlayersService:GetPlayers()) do
             if player == App.State.LocalPlayer then continue end
+            if not App.Utilities.isBlackListTargetPlayer(player) then
+                local existingEsp = App.State.espObjects[player]
+                if existingEsp then
+                    for _, key in ipairs({"box", "health", "team", "name", "weapon", "dist", "admin"}) do
+                        local drawing = existingEsp[key]
+                        if drawing then pcall(function() drawing.Visible = false end) end
+                    end
+                    if existingEsp.chams then pcall(function() existingEsp.chams.Adornee = nil; existingEsp.chams.Enabled = false end) end
+                end
+                local existingTracer = App.State.tracerObjects[player]
+                if existingTracer then pcall(function() existingTracer.Visible = false end) end
+                continue
+            end
             local char = player.Character
             local hum = char and char:FindFirstChildOfClass("Humanoid")
             local seatPart = hum and hum.SeatPart
@@ -27781,6 +28363,17 @@ modScope:trackRenderStep(espBindId)
                         if not model or not model.Parent then
                             queueEspFadeOut({ vd.box, vd.text, vd.healthText, vd.occText, vd.occTeam, vd.tracer }, vd.chams)
                             App.State.vehicleDrawings[seat] = nil
+                            return
+                        end
+                        if not isBlackListTargetVehicleModel(model) then
+                            vd.box.Visible = false
+                            vd.text.Visible = false
+                            vd.healthText.Visible = false
+                            vd.occText.Visible = false
+                            if vd.occTeam then vd.occTeam.Visible = false end
+                            if vd.tracer then vd.tracer.Visible = false end
+                            vd.chams.Adornee = nil
+                            vd.chams.Enabled = false
                             return
                         end
                         local isAlive, currentHp, hasHealth = getCachedEspEntityHealth(model)
@@ -34604,7 +35197,7 @@ local function runCollectibleMode(cfg)
                                         while os.clock() - confirmStart < 3.5 and App.State.settings[key]
                                             and App.State.isScriptActive and isCurrentGen() do
                                             if hasPhysicalCollectible() then pickedUp = true; break end
-                                            task.wait(0.05)
+                                            task.wait(0.02)
                                         end
                                     end
                                     if pickedUp then
@@ -35002,6 +35595,7 @@ Farm.workerFns.autoCrates = function()
                         local ownTeamName = App.State.getMyBaseTeamName and App.State.getMyBaseTeamName()
                         if owner == App.State.LocalPlayer.Name
                             or (ownTeamName and tostring(team) == ownTeamName)
+                            or not App.Utilities.isBlackListTargetBase(team, owner, item)
                             or isAutoStealProtectedForFarm(team, owner, part and part.Position) then
                             skippedProtected += 1
                         elseif part then
@@ -35101,7 +35695,8 @@ Farm.workerFns.autoOil = function()
                         local team = item:GetAttribute("Team")
                         local ownTeamName = App.State.getMyBaseTeamName and App.State.getMyBaseTeamName()
                         if owner == App.State.LocalPlayer.Name
-                            or (ownTeamName and tostring(team) == ownTeamName) then
+                            or (ownTeamName and tostring(team) == ownTeamName)
+                            or not App.Utilities.isBlackListTargetBase(team, owner, item) then
                             continue
                         end
                         local part = item:FindFirstChild("MainPart") or item:FindFirstChild("mainpart")
@@ -36436,7 +37031,8 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                     local baseName = tostring(tycoon.Name)
                     local isOwnBase = ownBaseName ~= nil and baseName == tostring(ownBaseName)
                     local policyProtected = not isOwnBase and isAutoStealProtectedForFarm(tycoon.Name, nil, nil)
-                    local protectedBase = isOwnBase or policyProtected
+                    local targetFiltered = not isOwnBase and not App.Utilities.isBlackListTargetBase(tycoon.Name, tycoon:GetAttribute("Owner"), tycoon)
+                    local protectedBase = isOwnBase or policyProtected or targetFiltered
                     local baseLimitReached = isMunitionsBaseAtLimit(baseName)
                     local ignoredUntil = tonumber(m.munitionsIgnoredBases and m.munitionsIgnoredBases[baseName])
                     local temporarilyIgnored = ignoredUntil ~= nil and ignoredUntil > os.clock()
@@ -39576,6 +40172,7 @@ if App.State.isWarTycoon and not App.State.execState.isSimpleMode then
 do
     local RageLGroup = App.UI.Factories.createGroup(App.UI.Pages.RageLeft)
     App.UI.Factories.createToggle("Gun Kill Aura", RageLGroup, "rageGunKillAura")
+    App.UI.Factories.createToggle("Gun Shield Aura", RageLGroup, "rageGunShieldAura")
     App.UI.ensureKillAuraEnemySelector(RageLGroup)
     App.UI.Factories.createToggle("CRAM Kill Aura", RageLGroup, "rageCramKillAura")
 
@@ -39661,7 +40258,7 @@ do
         local center = Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2)
         
         for _, plr in ipairs(App.Services.Players:GetPlayers()) do
-            if plr ~= App.State.LocalPlayer and plr.Character and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or plr.Team ~= App.State.LocalPlayer.Team) and not App.State.settings.whitelist[plr.Name] then
+            if plr ~= App.State.LocalPlayer and App.Utilities.isBlackListTargetPlayer(plr) and plr.Character and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or plr.Team ~= App.State.LocalPlayer.Team) and not App.State.settings.whitelist[plr.Name] then
                 local head = plr.Character:FindFirstChild("Head")
                 local hum = plr.Character:FindFirstChildOfClass("Humanoid")
                 
@@ -39682,9 +40279,13 @@ do
                                 rayParams.FilterType = Enum.RaycastFilterType.Exclude
                                 App.State.execState._rageRayParams = rayParams
                             end
-                            rayParams.FilterDescendantsInstances = {App.State.LocalPlayer.Character, plr.Character}
-                            local res = workspace:Raycast(App.State.Camera.CFrame.Position, head.Position - App.State.Camera.CFrame.Position, rayParams)
-                            if res then valid = false end
+                            rayParams.FilterDescendantsInstances = {App.State.LocalPlayer.Character}
+                            local rayOrigin = App.State.Camera.CFrame.Position
+                            local rayDirection = head.Position - rayOrigin
+                            local res = workspace:Raycast(rayOrigin, rayDirection, rayParams)
+                            if res and not res.Instance:IsDescendantOf(plr.Character) then
+                                valid = false
+                            end
                         end
                         
                         if valid and screenDist < minScreenDist then
@@ -39733,7 +40334,28 @@ do
 
     if hookmetamethod and newcclosure and getnamecallmethod and setnamecallmethod and checkcaller then
     local hookBox = sharedEnv.__PS_NamecallBox
-    if not hookBox then hookBox = {}; sharedEnv.__PS_NamecallBox = hookBox end
+    -- Replace the older v1/v2 dispatcher once, leaving its wrapper with a nil
+    -- handler so it becomes a transparent forwarder underneath this v3 hook.
+    -- This matters for hot reloads: merely changing the handler would leave the
+    -- old wrapper's checkcaller/setnamecallmethod path active for every shot.
+    if type(hookBox) == "table" and hookBox.installed and hookBox.wrapperVersion ~= 3 then
+        hookBox.handler = nil
+        local migratedBox = sharedEnv.__PS_NamecallBox_v3
+        if type(migratedBox) ~= "table" then
+            migratedBox = {}
+            sharedEnv.__PS_NamecallBox_v3 = migratedBox
+        end
+        hookBox = migratedBox
+        sharedEnv.__PS_NamecallBox = hookBox
+    end
+    if type(hookBox) ~= "table" then
+        hookBox = sharedEnv.__PS_NamecallBox_v3
+        if type(hookBox) ~= "table" then
+            hookBox = {}
+            sharedEnv.__PS_NamecallBox_v3 = hookBox
+        end
+        sharedEnv.__PS_NamecallBox = hookBox
+    end
     activeHookBox = hookBox
     hookBox.handler = nil
     hookBox.ownerToken = myHookToken
@@ -39741,23 +40363,54 @@ do
         local okInstall, installedResult = pcall(function()
             local origNc
             origNc = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-                if checkcaller() then return origNc(self, ...) end
+                local method = getnamecallmethod()
+                -- With master Silent Aim disabled, ordinary player weapon remotes
+                -- bypass the dispatcher entirely. SA sub-options (Wallbang,
+                -- Wall Check, Tracers) cannot affect normal FireGun/BulletHit calls.
+                if method == "FireServer" and App.State.settings.rageSilentAim ~= true
+                    and (self == firegunremote or self == bullethitremote) then
+                    -- Keep local hit-marker tracking, but never alter the payload.
+                    if self == bullethitremote and App.Features.markLocalHitTarget then
+                        local okCaller, isCaller = pcall(checkcaller)
+                        if okCaller and not isCaller then
+                            local actualTarget = select(2, ...)
+                            if typeof(actualTarget) == "Instance" and actualTarget:IsA("BasePart") then
+                                pcall(App.Features.markLocalHitTarget, actualTarget, 1.0)
+                            end
+                        end
+                    end
+                    return origNc(self, ...)
+                end
                 local h = hookBox.handler
                 if not h then return origNc(self, ...) end
-                local method = getnamecallmethod()
                 if method ~= "Play" and method ~= "Resume" and method ~= "PlayLocalSound"
                     and method ~= "Fire" and method ~= "FireServer" then
                     return origNc(self, ...)
                 end
-                setnamecallmethod(method)
-                return (h :: any)(origNc, self, ...)
+                -- Do not call setnamecallmethod for an unchanged method. The
+                -- v1.9.9 forwarding path passed ordinary weapon calls straight
+                -- through; resetting the namecall method on every shot is
+                -- unnecessary and risks changing executor-specific dispatch.
+                local callArgs = table.pack(...)
+                local dispatched = table.pack(pcall(function()
+                    return (h :: any)(origNc, self, table.unpack(callArgs, 1, callArgs.n))
+                end))
+                if not dispatched[1] then
+                    -- Fail open: a helper/feature error must not suppress the
+                    -- game's original FireServer/Fire call (including weapon hits).
+                    setnamecallmethod(method)
+                    warn("[namecall] handler error; forwarded original call: " .. tostring(dispatched[2]))
+                    return origNc(self, table.unpack(callArgs, 1, callArgs.n))
+                end
+                return table.unpack(dispatched, 2, dispatched.n)
             end))
             return origNc
         end)
         hookBox.installed = okInstall and type(installedResult) == "function"
         if hookBox.installed then
-            -- Protocol 2 passes the genuine original __namecall function.
-            hookBox.wrapperVersion = 2
+            -- Protocol 3 passes the genuine original __namecall function and
+            -- no longer rewrites the namecall method on ordinary pass-throughs.
+            hookBox.wrapperVersion = 3
         end
     end
     hookBox.handler = function(oldnc, self, ...)
@@ -39766,14 +40419,18 @@ do
         -- Keep both protocols working across hot-reloads, otherwise `self`
         -- gets inserted twice and every Roblox method receives shifted args.
         local function forward(...)
-            if hookBox.wrapperVersion == 2 then
+            -- Protocol 2 and the original pre-v2 wrapper both pass the genuine
+            -- __namecall function. Older saved hook boxes have no version marker,
+            -- so treat nil as the original protocol instead of dropping `self`.
+            if hookBox.wrapperVersion == 3 or hookBox.wrapperVersion == 2 or hookBox.wrapperVersion == nil then
                 return oldnc(self, ...)
             end
+            -- Protocol 1 is the later self-capturing forwarder.
             return oldnc(...)
         end
         local method = getnamecallmethod()
-        if not isCurrentGen() then setnamecallmethod(method); return forward(...) end
-        if checkcaller() then setnamecallmethod(method); return forward(...) end
+        if not isCurrentGen() then return forward(...) end
+        if checkcaller() then return forward(...) end
 
         -- Fast-path hit-marker sound suppression (zero interference when custom hitSound is "none")
         if method == "Play" or method == "Resume" then
@@ -39785,7 +40442,6 @@ do
                     App.Features.recordRecentHitSoundCandidate(self)
                 end
             end
-            setnamecallmethod(method)
             return forward(...)
         elseif method == "PlayLocalSound" and self == App.Services.SoundService then
             if App.State.settings.hitSound ~= "none" then
@@ -39797,24 +40453,29 @@ do
                     App.Features.recordRecentHitSoundCandidate(sound)
                 end
             end
-            setnamecallmethod(method)
             return forward(...)
         end
 
         if method == "FireServer" and self == bullethitremote and App.Features.markLocalHitTarget then
             local actualTarget = select(2, ...)
             if typeof(actualTarget) == "Instance" and actualTarget:IsA("BasePart") then
-                App.Features.markLocalHitTarget(actualTarget, 1.0)
+                pcall(App.Features.markLocalHitTarget, actualTarget, 1.0)
             end
-            setnamecallmethod(method)
+        end
+
+        -- Weapon remotes must remain byte-for-byte pass-through unless Silent
+        -- Aim is explicitly enabled. SA Wallbang/Wall Check/Tracers are options
+        -- only; they must never alter normal firing while the master SA toggle is off.
+        if method == "FireServer"
+            and (self == firegunremote or self == bullethitremote)
+            and App.State.settings.rageSilentAim ~= true then
+            return forward(...)
         end
 
         if App.State.execState.isSimpleMode then
-            setnamecallmethod(method)
             return forward(...)
         end
         if method ~= "Fire" and method ~= "FireServer" then
-            setnamecallmethod(method)
             return forward(...)
         end
 
@@ -39837,7 +40498,6 @@ do
 
                 rargs.Settings = s
             end
-            setnamecallmethod("Fire")
             return forward(table.unpack(args, 1, args.n))
         end
 
@@ -39854,7 +40514,6 @@ do
                 end
                 if pos then t.Position = pos end
             end
-            setnamecallmethod("FireServer")
             return forward(table.unpack(args, 1, args.n))
         end
 
@@ -39877,13 +40536,21 @@ do
                         end
                         args[1] = nd
                     end
-                    setnamecallmethod(method)
                     return forward(table.unpack(args, 1, args.n))
                 end
-                setnamecallmethod(method)
                 return forward(table.unpack(args, 1, args.n))
             elseif self == bullethitremote and saTarget and saTarget.Parent and os.clock() - saTime < 3 then
                 local args = table.pack(...)
+                -- Silent Aim may only rewrite hits that already target a character.
+                -- Static world targets (for example Essentials.Shield.Dome) must
+                -- pass through unchanged, otherwise shield hits get redirected.
+                local originalHit = args[2]
+                local originalModel = (typeof(originalHit) == "Instance" and originalHit:IsA("BasePart"))
+                    and originalHit:FindFirstAncestorOfClass("Model") or nil
+                local originalHumanoid = originalModel and originalModel:FindFirstChildOfClass("Humanoid") or nil
+                if not originalHumanoid then
+                    return forward(table.unpack(args, 1, args.n))
+                end
                 local head = saTarget
                 local hp = head.Position
                 local cam = App.State.Camera or workspace.CurrentCamera
@@ -39894,22 +40561,24 @@ do
                 local delta = hp - origin
                 local dist = delta.Magnitude
                 local dir = dist > 0 and delta.Unit or Vector3.new(0, 0, 1)
-                -- Match the BulletHit path shape used by the local shooter:
-                -- both entries carry origin, direction and full travelled distance.
+                -- Preserve the pre-release BulletHit path protocol: the first
+                -- sample starts at the muzzle with t=0; the second ends at the
+                -- target and carries the projectile travel time.
+                local rawSpeed = type(args[6]) == "table" and tonumber(args[6].BSpeed) or nil
+                local bulletSpeed = (rawSpeed and rawSpeed > 0) and rawSpeed or 2500
+                local travelTime = dist / bulletSpeed
                 args[2] = head
                 args[3] = vecCreate(hp.X, hp.Y, hp.Z)
                 args[4] = {
-                    { vecCreate(origin.X, origin.Y, origin.Z), vecCreate(dir.X, dir.Y, dir.Z), dist },
-                    { vecCreate(origin.X, origin.Y, origin.Z), vecCreate(dir.X, dir.Y, dir.Z), dist },
+                    { vecCreate(origin.X, origin.Y, origin.Z), vecCreate(dir.X, dir.Y, dir.Z), 0 },
+                    { vecCreate(hp.X, hp.Y, hp.Z), vecCreate(dir.X, dir.Y, dir.Z), travelTime },
                 }
                 args[5] = vecCreate(0, 1, 0)
 
                 pcall(createBeamTracer, origin, hp, Color3.fromRGB(125, 120, 255))
-                setnamecallmethod(method)
                 return forward(table.unpack(args, 1, args.n))
             end
         end
-        setnamecallmethod(method)
         return forward(...)
     end
     modScope:trackHookLease(hookBox, myHookToken)
@@ -39925,6 +40594,10 @@ do
     local runtimeRecoilValueConnections = setmetatable({}, { __mode = "k" })
     local runtimeRecoilAttributeConnections = setmetatable({}, { __mode = "k" })
     local runtimeRecoilMutating = setmetatable({}, { __mode = "k" })
+    local runtimeSpreadValueSnapshots = setmetatable({}, { __mode = "k" })
+    local runtimeSpreadAttributeSnapshots = setmetatable({}, { __mode = "k" })
+    local runtimeSpreadValueConnections = setmetatable({}, { __mode = "k" })
+    local runtimeSpreadAttributeConnections = setmetatable({}, { __mode = "k" })
     local RAYGUN_FIRE_RATE = 2400
     local INFINITE_AMMO_VALUE = 999999
 
@@ -39940,7 +40613,12 @@ do
         CameraShake = 0, GunKick = 0, CamKick = 0, WeaponKick = 0,
     }
     local SPREAD_FIELDS = {
-        MinSpread = 0, MaxSpread = 0, AimInaccuracyStepAmount = 0, WalkMultiplier = 0,
+        MinSpread = 0, MaxSpread = 0, Spread = 0, BulletSpread = 0, BaseSpread = 0,
+        HipSpread = 0, AimSpread = 0, AimedSpread = 0, WalkSpread = 0, MovementSpread = 0,
+        JumpSpread = 0, CrouchSpread = 0, Inaccuracy = 0, AimInaccuracy = 0,
+        MinInaccuracy = 0, MaxInaccuracy = 0, BulletInaccuracy = 0,
+        SpreadAmount = 0, SpreadMultiplier = 0, SpreadFactor = 0,
+        AimInaccuracyStepAmount = 0, WalkMultiplier = 0,
     }
     -- Apply only to fields that already exist in the game's ACS settings table.
     -- Snapshot/restore keeps the original gun configuration intact when disabled.
@@ -39952,6 +40630,8 @@ do
         CurrentAmmo = INFINITE_AMMO_VALUE, AmmoInClip = INFINITE_AMMO_VALUE,
         ClipAmmo = INFINITE_AMMO_VALUE, MaxClip = INFINITE_AMMO_VALUE,
     }
+    -- Restore the previous Raygun override requested by the user.
+    -- Snapshot/restore returns every field to its original value when disabled.
     local RAYGUN_FIELDS = {
         FireRate = RAYGUN_FIRE_RATE, ShootRate = RAYGUN_FIRE_RATE,
         RoundsPerMinute = RAYGUN_FIRE_RATE,
@@ -40010,7 +40690,9 @@ do
 
     local function isRecoilFieldName(name)
         local lower = string.lower(tostring(name or ""))
-        if isRecoilRecoveryFieldName(lower) then return false end
+        if isRecoilRecoveryFieldName(lower)
+            or string.find(lower, "damage", 1, true)
+            or string.find(lower, "dmg", 1, true) then return false end
         return string.find(lower, "recoil", 1, true) ~= nil
             or string.find(lower, "punch", 1, true) ~= nil
             or string.find(lower, "kickback", 1, true) ~= nil
@@ -40030,6 +40712,88 @@ do
         if valueType == "Vector3" then return Vector3.zero end
         if valueType == "CFrame" then return CFrame.new() end
         return nil
+    end
+
+    local function isSpreadFieldName(name)
+        local lower = string.lower(tostring(name or ""))
+        if lower == "" or string.find(lower, "recover", 1, true)
+            or string.find(lower, "duration", 1, true) or string.find(lower, "cooldown", 1, true)
+            or string.find(lower, "reset", 1, true)
+            or string.find(lower, "damage", 1, true)
+            or string.find(lower, "dmg", 1, true)
+            or string.find(lower, "penetration", 1, true) then
+            return false
+        end
+        return string.find(lower, "spread", 1, true) ~= nil
+            or string.find(lower, "inaccuracy", 1, true) ~= nil
+            or string.find(lower, "bloom", 1, true) ~= nil
+    end
+
+    local function spreadNeutralValue(value)
+        if type(value) == "number" then return 0 end
+        local valueType = typeof(value)
+        if valueType == "Vector2" then return Vector2.zero end
+        if valueType == "Vector3" then return Vector3.zero end
+        return nil
+    end
+
+    -- FAL Heavy and some other ACS variants expose live spread as ValueObjects or
+    -- attributes rather than fields in their Settings ModuleScript.
+    local function applyRuntimeSpreadToInstance(item)
+        if not item or not item.Parent then return end
+        if item:IsA("ValueBase") and isSpreadFieldName(item.Name) then
+            local okValue, current = pcall(function() return item.Value end)
+            if okValue then
+                local neutral = spreadNeutralValue(current)
+                if neutral ~= nil then
+                    if runtimeSpreadValueSnapshots[item] == nil then runtimeSpreadValueSnapshots[item] = current end
+                    if not runtimeSpreadValueConnections[item] then
+                        local okSignal, signal = pcall(function() return item.Changed end)
+                        if okSignal and signal then
+                            runtimeSpreadValueConnections[item] = signal:Connect(function()
+                                if App.State.settings.rageNoSpread ~= true
+                                    or not App.State.isScriptActive or not isCurrentGen() then return end
+                                local okNow, latest = pcall(function() return item.Value end)
+                                if not okNow then return end
+                                local target = spreadNeutralValue(latest)
+                                if target ~= nil and latest ~= target then pcall(function() (item :: any).Value = target end) end
+                            end)
+                        end
+                    end
+                    if current ~= neutral then pcall(function() (item :: any).Value = neutral end) end
+                end
+            end
+        end
+
+        local okAttrs, attrs = pcall(function() return item:GetAttributes() end)
+        if okAttrs and type(attrs) == "table" then
+            local snapshots = runtimeSpreadAttributeSnapshots[item]
+            local connections = runtimeSpreadAttributeConnections[item]
+            for name, value in pairs(attrs) do
+                if isSpreadFieldName(name) then
+                    local neutral = spreadNeutralValue(value)
+                    if neutral ~= nil then
+                        if not snapshots then snapshots = {}; runtimeSpreadAttributeSnapshots[item] = snapshots end
+                        if snapshots[name] == nil then snapshots[name] = value end
+                        if not connections then connections = {}; runtimeSpreadAttributeConnections[item] = connections end
+                        if not connections[name] then
+                            local okSignal, signal = pcall(function() return item:GetAttributeChangedSignal(name) end)
+                            if okSignal and signal then
+                                connections[name] = signal:Connect(function()
+                                    if App.State.settings.rageNoSpread ~= true
+                                        or not App.State.isScriptActive or not isCurrentGen() then return end
+                                    local okNow, latest = pcall(function() return item:GetAttribute(name) end)
+                                    if not okNow then return end
+                                    local target = spreadNeutralValue(latest)
+                                    if target ~= nil and latest ~= target then pcall(function() item:SetAttribute(name, target) end) end
+                                end)
+                            end
+                        end
+                        if value ~= neutral then pcall(function() item:SetAttribute(name, neutral) end) end
+                    end
+                end
+            end
+        end
     end
 
     -- Some weapons (including variants with unusually strong recoil) expose live
@@ -40124,6 +40888,36 @@ do
         end
     end
 
+    local function applyRuntimeSpreadToTool(tool)
+        if not tool or not tool.Parent then return end
+        applyRuntimeSpreadToInstance(tool)
+        local okDesc, descendants = pcall(function() return tool:GetDescendants() end)
+        if okDesc and type(descendants) == "table" then
+            for _, item in ipairs(descendants) do applyRuntimeSpreadToInstance(item) end
+        end
+    end
+
+    local function restoreRuntimeSpreadSnapshots()
+        for _, connection in pairs(runtimeSpreadValueConnections) do pcall(function() connection:Disconnect() end) end
+        table.clear(runtimeSpreadValueConnections)
+        for _, connections in pairs(runtimeSpreadAttributeConnections) do
+            for _, connection in pairs(connections) do pcall(function() connection:Disconnect() end) end
+        end
+        table.clear(runtimeSpreadAttributeConnections)
+        for valueObject, original in pairs(runtimeSpreadValueSnapshots) do
+            pcall(function() if valueObject and valueObject.Parent then valueObject.Value = original end end)
+        end
+        table.clear(runtimeSpreadValueSnapshots)
+        for instance, attributes in pairs(runtimeSpreadAttributeSnapshots) do
+            pcall(function()
+                if instance and instance.Parent then
+                    for name, original in pairs(attributes) do instance:SetAttribute(name, original) end
+                end
+            end)
+        end
+        table.clear(runtimeSpreadAttributeSnapshots)
+    end
+
     local function restoreRuntimeRecoilSnapshots()
         for item, connection in pairs(runtimeRecoilValueConnections) do
             pcall(function() connection:Disconnect() end)
@@ -40167,19 +40961,33 @@ do
                 snap.__deepRecoil = deepSnapshots
             end
             local visited = {}
-            local function walk(tbl, recoilContext, depth)
+            local function walk(tbl, depth)
                 if type(tbl) ~= "table" or visited[tbl] or depth > 8 then return end
                 visited[tbl] = true
                 for key, value in pairs(tbl) do
                     local isRecoveryField = isRecoilRecoveryFieldName(key)
-                    local fieldIsRecoil = not isRecoveryField and (recoilContext or isRecoilFieldName(key))
-                    -- Top-level fields already handled by RECOIL_FIELDS may use
-                    -- non-zero recovery/reduction values by design.
+                    local lowerKey = string.lower(tostring(key or ""))
+                    local isProtectedStat = string.find(lowerKey, "damage", 1, true)
+                        or string.find(lowerKey, "dmg", 1, true)
+                        or string.find(lowerKey, "ammo", 1, true)
+                        or string.find(lowerKey, "magazine", 1, true)
+                        or string.find(lowerKey, "clip", 1, true)
+                        or string.find(lowerKey, "velocity", 1, true)
+                        or string.find(lowerKey, "penetration", 1, true)
+                        or string.find(lowerKey, "firerate", 1, true)
+                        or string.find(lowerKey, "shotrate", 1, true)
+                        or string.find(lowerKey, "bullet", 1, true)
+                        or string.find(lowerKey, "range", 1, true)
+                    -- Only fields explicitly named as recoil/punch/kick are changed.
+                    -- Merely being nested under a table named "Recoil" is not enough:
+                    -- some weapon configs keep unrelated ballistic stats beside them.
+                    local fieldIsRecoil = not isRecoveryField and not isProtectedStat
+                        and isRecoilFieldName(key)
                     if depth == 0 and RECOIL_FIELDS[key] ~= nil then
                         fieldIsRecoil = false
                     end
                     if type(value) == "table" then
-                        walk(value, fieldIsRecoil, depth + 1)
+                        walk(value, depth + 1)
                     elseif fieldIsRecoil then
                         local neutral = recoilNeutralValue(value)
                         if neutral ~= nil then
@@ -40196,7 +41004,7 @@ do
                     end
                 end
             end
-            walk(settingsTable, false, 0)
+            walk(settingsTable, 0)
         elseif type(deepSnapshots) == "table" then
             for tbl, tableSnapshot in pairs(deepSnapshots) do
                 if type(tbl) == "table" and type(tableSnapshot) == "table" then
@@ -40209,9 +41017,54 @@ do
         end
     end
 
+    -- Broad recursive spread pass for weapon packs whose settings use nested
+    -- tables or custom names (FAL Heavy in particular does not expose every field
+    -- in the same flat ACS layout as the standard rifles).
+    local function applyNestedSpread(settingsTable, snap, enabled)
+        if type(settingsTable) ~= "table" then return end
+        local deepSnapshots = snap.__deepSpread
+        if enabled then
+            if type(deepSnapshots) ~= "table" then deepSnapshots = {}; snap.__deepSpread = deepSnapshots end
+            local visited = {}
+            local function walk(tbl, depth)
+                if type(tbl) ~= "table" or visited[tbl] or depth > 8 then return end
+                visited[tbl] = true
+                for key, value in pairs(tbl) do
+                    if type(value) == "table" then
+                        walk(value, depth + 1)
+                    elseif isSpreadFieldName(key) then
+                        local neutral = spreadNeutralValue(value)
+                        if neutral ~= nil then
+                            local tableSnapshot = deepSnapshots[tbl]
+                            if type(tableSnapshot) ~= "table" then tableSnapshot = {}; deepSnapshots[tbl] = tableSnapshot end
+                            if tableSnapshot[key] == nil then tableSnapshot[key] = value end
+                            tbl[key] = neutral
+                        end
+                    end
+                end
+            end
+            walk(settingsTable, 0)
+        elseif type(deepSnapshots) == "table" then
+            for tbl, tableSnapshot in pairs(deepSnapshots) do
+                if type(tbl) == "table" and type(tableSnapshot) == "table" then
+                    for key, original in pairs(tableSnapshot) do pcall(function() tbl[key] = original end) end
+                end
+            end
+            snap.__deepSpread = nil
+        end
+    end
+
     local function isAmmoFieldName(name)
         local lower = string.lower(tostring(name or ""))
-        if lower == "" or string.find(lower, "magnitude", 1, true) then return false end
+        if lower == "" or string.find(lower, "magnitude", 1, true)
+            or string.find(lower, "damage", 1, true)
+            or string.find(lower, "dmg", 1, true)
+            or string.find(lower, "type", 1, true)
+            or string.find(lower, "velocity", 1, true)
+            or string.find(lower, "penetration", 1, true)
+            or string.find(lower, "price", 1, true)
+            or string.find(lower, "cost", 1, true)
+            or string.find(lower, "id", 1, true) then return false end
         if string.find(lower, "ammo", 1, true)
             or string.find(lower, "magazine", 1, true)
             or string.find(lower, "clip", 1, true) then
@@ -40321,6 +41174,7 @@ do
         end
 
         applyFieldMap(snap, settingsTable, SPREAD_FIELDS, noSpr)
+        applyNestedSpread(settingsTable, snap, noSpr)
         applyFieldMap(snap, settingsTable, AMMO_FIELDS, infAmmo)
         applyFieldMap(snap, settingsTable, RAYGUN_FIELDS, raygun)
     end
@@ -40330,6 +41184,7 @@ do
             local ok, err = pcall(function()
                 if type(settingsTable) == "table" then
                     applyNestedRecoil(settingsTable, snap, false)
+                    applyNestedSpread(settingsTable, snap, false)
                     if type(settingsTable.VRecoil) == "table" then
                         restoreIndex(snap, "VRecoil_1", settingsTable.VRecoil, 1)
                         restoreIndex(snap, "VRecoil_2", settingsTable.VRecoil, 2)
@@ -40349,6 +41204,7 @@ do
         table.clear(weaponSnapshots)
         restoreRuntimeAmmoSnapshots()
         restoreRuntimeRecoilSnapshots()
+        restoreRuntimeSpreadSnapshots()
     end
 
     modScope:trackTask(spawnSupervised("rage#1", function()
@@ -40376,17 +41232,12 @@ do
                         if descendant:IsA("ModuleScript") then
                             local moduleName = string.lower(descendant.Name)
                             if moduleName == "settings" or moduleName == "gunsettings"
-                                or string.find(moduleName, "setting", 1, true)
-                                or string.find(moduleName, "config", 1, true)
-                                or string.find(moduleName, "stats", 1, true)
                                 or string.find(moduleName, "weaponsettings", 1, true)
                                 or string.find(moduleName, "gunconfig", 1, true)
                                 or string.find(moduleName, "weaponconfig", 1, true)
-                                or string.find(moduleName, "recoil", 1, true)
-                                or string.find(moduleName, "firearm", 1, true)
-                                or string.find(moduleName, "ballistic", 1, true)
                                 or string.find(moduleName, "weaponstats", 1, true)
-                                or string.find(moduleName, "gunstats", 1, true) then
+                                or string.find(moduleName, "gunstats", 1, true)
+                                or string.find(moduleName, "ballistic", 1, true) then
                                 addCandidate(descendant)
                             end
                         end
@@ -40401,6 +41252,42 @@ do
                 end
             end
         end
+
+        local function findAcsGunConfig(gunName)
+            if not acsguns or not gunName then return nil end
+            local exact = acsguns:FindFirstChild(gunName)
+            if exact then return exact end
+            local wanted = string.lower(tostring(gunName)):gsub("[^%w]", "")
+            for _, candidate in ipairs(acsguns:GetChildren()) do
+                local candidateName = string.lower(tostring(candidate.Name)):gsub("[^%w]", "")
+                if candidateName == wanted then return candidate end
+            end
+            return nil
+        end
+
+        local function isGunEquippedByName(gunName)
+            local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
+            if not char or not gunName then return false end
+            local wanted = string.lower(tostring(gunName)):gsub("[^%w]", "")
+            for _, item in ipairs(char:GetChildren()) do
+                if item:IsA("Tool") and App.Features.isWeaponTool(item) then
+                    local itemName = string.lower(tostring(item.Name)):gsub("[^%w]", "")
+                    if itemName == wanted then return true end
+                end
+            end
+            return false
+        end
+
+        local function applyToEquippedWeapons()
+            local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
+            if not char then return end
+            for _, item in ipairs(char:GetChildren()) do
+                if item:IsA("Tool") and App.Features.isWeaponTool(item) then
+                    local config = findAcsGunConfig(item.Name)
+                    if config then applyToGun(config) end
+                end
+            end
+        end
         local function anyWeaponModEnabled()
             local settings = App.State.settings
             return settings.rageNoRecoil == true or settings.rageNoSpread == true
@@ -40409,7 +41296,9 @@ do
         if acsguns then
             trackRageConn(acsguns.ChildAdded:Connect(function(gun)
                 if not isCurrentGen() or App.State.execState.isSimpleMode then return end
-                if anyWeaponModEnabled() then task.defer(applyToGun, gun) end
+                if anyWeaponModEnabled() and isGunEquippedByName(gun.Name) then
+                    task.defer(applyToGun, gun)
+                end
             end))
             trackRageConn(acsguns.DescendantAdded:Connect(function(descendant)
                 if not isCurrentGen() or App.State.execState.isSimpleMode
@@ -40418,14 +41307,16 @@ do
                 while owner.Parent and owner.Parent ~= acsguns do
                     owner = owner.Parent
                 end
-                if owner.Parent == acsguns then task.defer(applyToGun, owner) end
+                if owner.Parent == acsguns and isGunEquippedByName(owner.Name) then
+                    task.defer(applyToGun, owner)
+                end
             end))
         end
 
         local previousState = nil
         local lastEquippedWeaponScanAt = 0
-        local scannedEquippedTools = setmetatable({}, { __mode = "k" })
         local scannedRuntimeRecoilTools = setmetatable({}, { __mode = "k" })
+        local scannedRuntimeSpreadTools = setmetatable({}, { __mode = "k" })
         local equippedToolModuleConnections = setmetatable({}, { __mode = "k" })
         while isCurrentGen() do
             if App.State.execState.isSimpleMode then break end
@@ -40440,7 +41331,7 @@ do
             if acsguns and currentState ~= previousState then
                 previousState = currentState
                 if isModActive then
-                    for _, gun in ipairs(acsguns:GetChildren()) do applyToGun(gun) end
+                    applyToEquippedWeapons()
                 else
                     App.Features.restoreAllWeaponSnapshots()
                 end
@@ -40449,36 +41340,47 @@ do
             local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
             local runtimeAmmoEnabled = settings.rageInfiniteAmmo == true
             local runtimeRecoilEnabled = settings.rageNoRecoil == true
-            if char and (runtimeAmmoEnabled or runtimeRecoilEnabled) then
+            local runtimeSpreadEnabled = settings.rageNoSpread == true
+            if char and (runtimeAmmoEnabled or runtimeRecoilEnabled or runtimeSpreadEnabled or settings.rageRaygun == true) then
                 local now = os.clock()
-                local shouldScanEquippedModules = runtimeRecoilEnabled and (now - lastEquippedWeaponScanAt) >= 0.65
+                local shouldScanEquippedModules = isModActive and (now - lastEquippedWeaponScanAt) >= 0.65
                 if shouldScanEquippedModules then lastEquippedWeaponScanAt = now end
                 for _, tool in ipairs(char:GetChildren()) do
                     if tool:IsA("Tool") and App.Features.isWeaponTool(tool) then
                         if runtimeAmmoEnabled then pcall(applyRuntimeAmmoToTool, tool) end
-                        if runtimeRecoilEnabled then
-                            if not scannedRuntimeRecoilTools[tool] then
-                                scannedRuntimeRecoilTools[tool] = true
-                                pcall(applyRuntimeRecoilToTool, tool)
-                            end
+                        if runtimeRecoilEnabled and not scannedRuntimeRecoilTools[tool] then
+                            scannedRuntimeRecoilTools[tool] = true
+                            pcall(applyRuntimeRecoilToTool, tool)
+                        end
+                        if runtimeSpreadEnabled and not scannedRuntimeSpreadTools[tool] then
+                            scannedRuntimeSpreadTools[tool] = true
+                            pcall(applyRuntimeSpreadToTool, tool)
+                        end
+                        -- Module-based patches are scanned for each equipped weapon,
+                        -- not for every weapon config in ReplicatedStorage.
+                        if runtimeRecoilEnabled or runtimeSpreadEnabled then
                             if not equippedToolModuleConnections[tool] then
                                 local connection = tool.DescendantAdded:Connect(function(descendant)
-                                    if App.State.settings.rageNoRecoil ~= true
+                                    if (App.State.settings.rageNoRecoil ~= true and App.State.settings.rageNoSpread ~= true)
                                         or not App.State.isScriptActive or not isCurrentGen() then return end
                                     task.defer(function()
                                         if not App.State.isScriptActive or not isCurrentGen()
-                                            or App.State.settings.rageNoRecoil ~= true then return end
-                                        pcall(applyRuntimeRecoilToInstance, descendant)
-                                        if descendant:IsA("ModuleScript") then pcall(applyToGun, tool) end
+                                            or (App.State.settings.rageNoRecoil ~= true and App.State.settings.rageNoSpread ~= true) then return end
+                                        if App.State.settings.rageNoRecoil == true then pcall(applyRuntimeRecoilToInstance, descendant) end
+                                        if App.State.settings.rageNoSpread == true then pcall(applyRuntimeSpreadToInstance, descendant) end
+                                        if descendant:IsA("ModuleScript") then
+                                            local config = findAcsGunConfig(tool.Name)
+                                            if config then pcall(applyToGun, config) end
+                                        end
                                     end)
                                 end)
                                 equippedToolModuleConnections[tool] = connection
                                 trackRageConn(connection)
                             end
-                            if shouldScanEquippedModules and not scannedEquippedTools[tool] then
-                                scannedEquippedTools[tool] = true
-                                task.defer(applyToGun, tool)
-                            end
+                        end
+                        if shouldScanEquippedModules then
+                            local config = findAcsGunConfig(tool.Name)
+                            if config then task.defer(applyToGun, config) end
                         end
                     end
                 end
@@ -40490,10 +41392,14 @@ do
             if not runtimeRecoilEnabled
                 and (next(runtimeRecoilValueSnapshots) ~= nil or next(runtimeRecoilAttributeSnapshots) ~= nil) then
                 restoreRuntimeRecoilSnapshots()
-                table.clear(scannedEquippedTools)
                 table.clear(scannedRuntimeRecoilTools)
             end
-            task.wait(runtimeAmmoEnabled and 0.08 or 0.25)
+            if not runtimeSpreadEnabled
+                and (next(runtimeSpreadValueSnapshots) ~= nil or next(runtimeSpreadAttributeSnapshots) ~= nil) then
+                restoreRuntimeSpreadSnapshots()
+                table.clear(scannedRuntimeSpreadTools)
+            end
+            task.wait(runtimeAmmoEnabled and 0.08 or ((runtimeRecoilEnabled or runtimeSpreadEnabled) and 0.12 or 0.25))
         end
         App.Features.restoreAllWeaponSnapshots()
     end))
@@ -40545,9 +41451,6 @@ do
         if not bhRemote then return end
 
         local gunSettings = getAcsGunSettings(gunTool)
-        if App.State.settings.rageRaygun == true and type(gunSettings) == "table" then
-            gunSettings.FireRate = RAYGUN_FIRE_RATE
-        end
         local hitPos = targetPart.Position
         local origin = (gunTool:FindFirstChild("Handle") and gunTool.Handle.Position) or (char:FindFirstChild("Head") and char.Head.Position) or root.Position
         local _delta = hitPos - origin
@@ -40559,14 +41462,17 @@ do
             local okFg, errFg = pcall(function() fgRemote:FireServer({ [1] = dir }, gunTool, visualModel, origin, false) end)
             if not okFg then warnOnce("fg", "[gunkill] FireGun failed: " .. tostring(errFg)) end
         end
+        -- Match the payload layout from v1.9.9, where damage was confirmed
+        -- to register. The newer interpolated path was never runtime-verified.
         local bulletPath = {
             [1] = { [1] = origin, [2] = dir, [3] = dist },
             [2] = { [1] = origin, [2] = dir, [3] = dist }
         }
-        pcall(function()
+        local okHit, errHit = pcall(function()
             if App.Features.markLocalHitTarget then App.Features.markLocalHitTarget(targetPart, 1.0) end
             bhRemote:FireServer(gunTool, targetPart, hitPos, bulletPath, Vector3.new(0, 1, 0), gunSettings)
         end)
+        if not okHit then warnOnce("bh", "[gunkill] BulletHit failed: " .. tostring(errHit)) end
     end
 
     modScope:trackTask(spawnSupervised("rage#2", function()
@@ -40579,6 +41485,7 @@ do
                         for _, player in ipairs(App.Services.Players:GetPlayers()) do
                             if not isCurrentGen() or App.State.execState.isSimpleMode or not App.State.settings.rageGunKillAura then break end
                             if player ~= App.State.LocalPlayer
+                                and App.Utilities.isBlackListTargetPlayer(player)
                                 and (not App.State.shared.isKillAuraEnemySelected or App.State.shared.isKillAuraEnemySelected(player))
                                 and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team)
                                 and (not App.State.settings.whitelist or not App.State.settings.whitelist[player.Name]) then
@@ -40590,7 +41497,7 @@ do
                                         local dist = ((myRoot :: any).Position - (targetPart :: any).Position).Magnitude
                                         if dist <= 2500 then
                                             shootTarget(targetPart)
-                                            task.wait(App.State.settings.rageRaygun == true and 0.025 or 0.05)
+                                            task.wait(App.State.settings.rageRaygun == true and 0.015 or 0.02)
                                         end
                                     end
                                 end
@@ -40598,7 +41505,7 @@ do
                         end
                     end
                 end)
-                task.wait(0.02)
+                task.wait(0.01)
             else
                 task.wait(0.3)
             end
@@ -40711,6 +41618,7 @@ end
         local closest, best = nil, math.huge
         for _, plr in ipairs(App.Services.Players:GetPlayers()) do
             if plr ~= App.State.LocalPlayer
+                and App.Utilities.isBlackListTargetPlayer(plr)
                 and plr.Character
                 and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or plr.Team ~= App.State.LocalPlayer.Team)
                 and (not App.State.settings.whitelist or not App.State.settings.whitelist[plr.Name])
@@ -40956,6 +41864,7 @@ end
 
         for _, p in ipairs(App.Services.Players:GetPlayers()) do
             if p ~= App.State.LocalPlayer
+                and App.Utilities.isBlackListTargetPlayer(p)
                 and p.Character
                 and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or p.Team ~= App.State.LocalPlayer.Team)
                 and (not App.State.settings.whitelist or not App.State.settings.whitelist[p.Name])
@@ -40978,6 +41887,7 @@ end
                         local ownerName = v:GetAttribute("Owner")
                         if ownerName ~= App.State.LocalPlayer.Name
                             and (not ownerName or not App.State.settings.whitelist or not App.State.settings.whitelist[ownerName])
+                            and App.Utilities.isBlackListTargetBase(v:GetAttribute("Team"), ownerName, v)
                             and (not App.Utilities.shouldApplyCombatTeamCheck() or not App.State.LocalPlayer.Team or v:GetAttribute("Team") ~= App.State.LocalPlayer.Team.Name) then
                             local p = v:IsA("Model") and (v.PrimaryPart or v:FindFirstChildWhichIsA("BasePart")) or v
                             if p and p:IsA("BasePart") then
@@ -41031,6 +41941,254 @@ end)
 
 -- === MODULE: features/simple_gun_kill_aura.lua ===
 -- Runs only in Simple Mode. The full Rage page and its other features stay disabled.
+-- === MODULE: features/gun_shield_aura.lua ===
+App.Modules.run("features/gun_shield_aura", function(modScope)
+    local ReplicatedStorage = App.Services.ReplicatedStorage
+    local settingsCache = {}
+    local loggedDomeTargets = setmetatable({}, { __mode = "k" })
+
+    local function compactName(value)
+        return string.lower(tostring(value or "")):gsub("[^%w]", "")
+    end
+
+    local function getEquippedGun()
+        local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
+        if not char then return nil, nil end
+        for _, item in ipairs(char:GetChildren()) do
+            if item:IsA("Tool") and App.Features.isWeaponTool(item)
+                and not string.find(string.lower(item.Name), "rpg", 1, true) then
+                return item, char:FindFirstChild("S" .. item.Name) or item
+            end
+        end
+        return nil, nil
+    end
+
+    local function getGunSettings(tool)
+        if not tool then return nil end
+        local cached = settingsCache[tool.Name]
+        if cached then return cached end
+        local configs = ReplicatedStorage:FindFirstChild("Configurations")
+        local acsGuns = configs and configs:FindFirstChild("ACS_Guns")
+        local gunConfig = acsGuns and acsGuns:FindFirstChild(tool.Name)
+        if not gunConfig and acsGuns then
+            local wanted = compactName(tool.Name)
+            for _, candidate in ipairs(acsGuns:GetChildren()) do
+                if compactName(candidate.Name) == wanted then gunConfig = candidate; break end
+            end
+        end
+        if gunConfig then
+            local candidates, seen = {}, {}
+            local function addSettingsCandidate(moduleScript)
+                if moduleScript and moduleScript:IsA("ModuleScript") and not seen[moduleScript] then
+                    seen[moduleScript] = true
+                    candidates[#candidates + 1] = moduleScript
+                end
+            end
+            addSettingsCandidate(gunConfig:FindFirstChild("Settings"))
+            addSettingsCandidate(gunConfig:FindFirstChild("GunSettings"))
+            local okDesc, descendants = pcall(function() return gunConfig:GetDescendants() end)
+            if okDesc then
+                for _, descendant in ipairs(descendants) do
+                    if descendant:IsA("ModuleScript") then
+                        local moduleName = string.lower(descendant.Name)
+                        if moduleName == "settings" or moduleName == "gunsettings"
+                            or string.find(moduleName, "weaponsettings", 1, true)
+                            or string.find(moduleName, "gunconfig", 1, true)
+                            or string.find(moduleName, "weaponconfig", 1, true)
+                            or string.find(moduleName, "weaponstats", 1, true)
+                            or string.find(moduleName, "gunstats", 1, true)
+                            or string.find(moduleName, "ballistic", 1, true) then
+                            addSettingsCandidate(descendant)
+                        end
+                    end
+                end
+            end
+            for _, moduleScript in ipairs(candidates) do
+                local ok, data = pcall(require, moduleScript)
+                if ok and type(data) == "table" then
+                    settingsCache[tool.Name] = data
+                    return data
+                end
+            end
+        end
+        -- Keep the fallback aligned with the working Gun Kill Aura settings.
+        -- Do not cache it: ACS_Guns may still be loading when the module starts.
+        return { FireRate = 750, MaxSpread = 40, MinSpread = 0, Mode = "Auto", Distance = 3200, BSpeed = 2200 }
+    end
+
+    local function getTycoonsFolder()
+        local root = workspace:FindFirstChild("Tycoon") or workspace:FindFirstChild("tycoon")
+        return root and (root:FindFirstChild("Tycoons") or root:FindFirstChild("tycoons")) or nil
+    end
+
+    local function getDomeTarget(tycoon)
+        if not tycoon then return nil, nil end
+        local essentials = tycoon:FindFirstChild("Essentials") or tycoon:FindFirstChild("essentials")
+        local shield = essentials and (essentials:FindFirstChild("Shield") or essentials:FindFirstChild("shield"))
+        if not shield then return nil, nil end
+
+        local dome = shield:FindFirstChild("Dome") or shield:FindFirstChild("dome")
+            or shield:FindFirstChild("Dome", true) or shield:FindFirstChild("dome", true)
+        if not dome then return nil, nil end
+
+        -- If Dome itself is a physical part, it is the authoritative target.
+        if dome:IsA("BasePart") then
+            return dome, dome.Position
+        end
+
+        local parts = {}
+        local okParts, descendants = pcall(function() return dome:GetDescendants() end)
+        if not okParts or type(descendants) ~= "table" then return nil, nil end
+        for _, descendant in ipairs(descendants) do
+            if descendant:IsA("BasePart") then
+                parts[#parts + 1] = descendant
+            end
+        end
+        if #parts == 0 then return nil, nil end
+
+        local namedDomeParts, visibleParts = {}, {}
+        for _, part in ipairs(parts) do
+            local name = string.lower(tostring(part.Name))
+            local helperPart = string.find(name, "root", 1, true)
+                or string.find(name, "hitbox", 1, true)
+                or string.find(name, "base", 1, true)
+                or string.find(name, "pivot", 1, true)
+                or string.find(name, "platform", 1, true)
+                or string.find(name, "floor", 1, true)
+            if not helperPart and part.Transparency < 0.95 and part.Size.Magnitude >= 0.5 then
+                visibleParts[#visibleParts + 1] = part
+                if string.find(name, "dome", 1, true) or string.find(name, "shield", 1, true) then
+                    namedDomeParts[#namedDomeParts + 1] = part
+                end
+            end
+        end
+
+        local candidates = (#namedDomeParts > 0) and namedDomeParts or visibleParts
+        if #candidates == 0 then
+            -- Some shield meshes are intentionally transparent. Keep a last-resort
+            -- fallback, but still reject obvious base/pivot helper parts.
+            for _, part in ipairs(parts) do
+                local name = string.lower(tostring(part.Name))
+                local helperPart = string.find(name, "root", 1, true)
+                    or string.find(name, "hitbox", 1, true)
+                    or string.find(name, "base", 1, true)
+                    or string.find(name, "pivot", 1, true)
+                    or string.find(name, "platform", 1, true)
+                    or string.find(name, "floor", 1, true)
+                if not helperPart and part.Size.Magnitude >= 0.5 then
+                    candidates[#candidates + 1] = part
+                end
+            end
+        end
+        if #candidates == 0 then return nil, nil end
+
+        table.sort(candidates, function(a, b)
+            if a.Position.Y == b.Position.Y then
+                return a.Size.Magnitude > b.Size.Magnitude
+            end
+            return a.Position.Y > b.Position.Y
+        end)
+        local targetPart = candidates[1]
+        return targetPart, targetPart.Position
+    end
+
+    local function fireAtDome(tool, visualModel, dome, hitPosition)
+        if not tool or not dome or not dome.Parent then return false end
+        local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not char or not root then return false end
+        local bulletSystem = ReplicatedStorage:FindFirstChild("BulletFireSystem")
+        local fireRemote = bulletSystem and bulletSystem:FindFirstChild("FireGun")
+        local hitRemote = bulletSystem and bulletSystem:FindFirstChild("BulletHit")
+        if not fireRemote or not hitRemote then return false end
+
+        local gunSettings = getGunSettings(tool)
+        local origin = (tool:FindFirstChild("Handle") and tool.Handle.Position)
+            or (char:FindFirstChild("Head") and char.Head.Position) or root.Position
+        local hitPos = (typeof(hitPosition) == "Vector3" and hitPosition) or dome.Position
+        local delta = hitPos - origin
+        local distance = delta.Magnitude
+        if distance <= 1e-4 then return false end
+        local direction = delta.Unit
+
+        local okFire, fireErr = pcall(function()
+            fireRemote:FireServer({ [1] = direction }, tool, visualModel or tool, origin, false)
+        end)
+        if not okFire then
+            warn("[gun shield aura] FireGun failed: " .. tostring(fireErr))
+            return false
+        end
+        -- Keep FireGun and BulletHit in the same execution sequence and use
+        -- the payload shape from the known-working v1.9.9 gun routine.
+        local bulletPath = {
+            [1] = { [1] = origin, [2] = direction, [3] = distance },
+            [2] = { [1] = origin, [2] = direction, [3] = distance },
+        }
+        local okHit, hitErr = pcall(function()
+            hitRemote:FireServer(tool, dome, hitPos, bulletPath, Vector3.new(0, 1, 0), gunSettings)
+        end)
+        if not okHit then warn("[gun shield aura] BulletHit failed: " .. tostring(hitErr)) end
+        return okHit
+    end
+
+    -- Independent supervised worker: Gun Shield Aura can run alongside the
+    -- separate rage#2 Gun Kill Aura worker; neither feature gates the other.
+    local worker = spawnSupervised("rage#5", function(handle)
+        while isCurrentGen() and not handle.cancelled do
+            if App.State.isWarTycoon and App.State.settings.rageGunShieldAura == true then
+                local tycoons = getTycoonsFolder()
+                local tool, visualModel = getEquippedGun()
+                local localPlayer = App.State.LocalPlayer
+                -- The tycoon folder is keyed by team name (e.g. Tycoons.Omega).
+                -- Prefer the live Team.Name; the cached base resolver can lag behind a team swap.
+                local liveTeamName = localPlayer and localPlayer.Team and tostring(localPlayer.Team.Name) or nil
+                local ownBase = (liveTeamName and liveTeamName ~= "" and string.lower(liveTeamName) ~= "loading")
+                    and liveTeamName or (App.State.getMyBaseTeamName and App.State.getMyBaseTeamName() or nil)
+                local ownTycoon = (tycoons and ownBase) and tycoons:FindFirstChild(tostring(ownBase)) or nil
+                local localUserId = localPlayer and tostring(localPlayer.UserId) or nil
+                local localPlayerName = localPlayer and tostring(localPlayer.Name) or nil
+                -- Never fire until the local team/base identity is known.
+                if tycoons and tool and ownBase and tostring(ownBase) ~= "" then
+                    for _, tycoon in ipairs(tycoons:GetChildren()) do
+                        if not isCurrentGen() or handle.cancelled or App.State.settings.rageGunShieldAura ~= true then break end
+                        local owner = tycoon:GetAttribute("Owner")
+                        local tycoonTeam = tycoon:GetAttribute("Team")
+                        local ownerText = tostring(owner or "")
+                        local teamText = tostring(tycoonTeam or "")
+                        local ownBaseMatch = (ownTycoon ~= nil and tycoon == ownTycoon)
+                            or string.lower(tostring(tycoon.Name)) == string.lower(tostring(ownBase))
+                            or (localPlayerName ~= nil and string.lower(ownerText) == string.lower(localPlayerName))
+                            or (localUserId ~= nil and ownerText == localUserId)
+                            or (teamText ~= "" and string.lower(teamText) == string.lower(tostring(ownBase)))
+                        -- Respect the Enemies selector for base-targeted features:
+                        -- with no selection all hostile bases remain eligible; with
+                        -- a selected player/team only that player's base is targeted.
+                        if not ownBaseMatch
+                            and App.Utilities.isBlackListTargetBase(tycoonTeam, owner, tycoon) then
+                            local dome, domeHitPosition = getDomeTarget(tycoon)
+                            if dome and domeHitPosition then
+                                local targetPath = "unknown"
+                                pcall(function() targetPath = dome:GetFullName() end)
+                                if loggedDomeTargets[tycoon] ~= targetPath then
+                                    loggedDomeTargets[tycoon] = targetPath
+                                    warn(string.format("[gun shield aura] target=%s position=(%.1f, %.1f, %.1f)",
+                                        targetPath, domeHitPosition.X, domeHitPosition.Y, domeHitPosition.Z))
+                                end
+                                fireAtDome(tool, visualModel, dome, domeHitPosition)
+                                task.wait(0.02)
+                            end
+                        end
+                    end
+                end
+                task.wait(0.03)
+            else
+                task.wait(0.3)
+            end
+        end
+    end, { keys = { "rageGunShieldAura" } })
+    modScope:trackTask(worker)
+end)
+
 App.Modules.run("features/simple_gun_kill_aura", function(modScope)
     if not App.State.isWarTycoon then return end
 
@@ -41090,10 +42248,11 @@ App.Modules.run("features/simple_gun_kill_aura", function(modScope)
             [1] = { [1] = origin, [2] = direction, [3] = distance },
             [2] = { [1] = origin, [2] = direction, [3] = distance },
         }
-        pcall(function()
+        local okHit, errHit = pcall(function()
             if App.Features.markLocalHitTarget then App.Features.markLocalHitTarget(targetPart, 1.0) end
             hitRemote:FireServer(gunTool, targetPart, hitPos, bulletPath, Vector3.new(0, 1, 0), getSimpleGunSettings(gunTool))
         end)
+        if not okHit then warnOnce("simple_gunkaura_hit", "[simple gunkill] BulletHit failed: " .. tostring(errHit)) end
     end
 
     local worker = spawnSupervised("simple#gunKillAura", function(handle)
@@ -41106,6 +42265,7 @@ App.Modules.run("features/simple_gun_kill_aura", function(modScope)
                         for _, player in ipairs(App.Services.Players:GetPlayers()) do
                             if not isCurrentGen() or handle.cancelled or not App.State.execState.isSimpleMode or not App.State.settings.rageGunKillAura then break end
                             if player ~= App.State.LocalPlayer
+                                and App.Utilities.isBlackListTargetPlayer(player)
                                 and (not App.State.shared.isKillAuraEnemySelected or App.State.shared.isKillAuraEnemySelected(player))
                                 and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team)
                                 and (not App.State.settings.whitelist or not App.State.settings.whitelist[player.Name]) then
@@ -41116,7 +42276,7 @@ App.Modules.run("features/simple_gun_kill_aura", function(modScope)
                                     if targetPart and hum and hum.Health > 0 then
                                         if ((myRoot :: any).Position - (targetPart :: any).Position).Magnitude <= 2500 then
                                             shootSimpleTarget(targetPart)
-                                            task.wait(0.05)
+                                            task.wait(0.02)
                                         end
                                     end
                                 end
@@ -41124,7 +42284,7 @@ App.Modules.run("features/simple_gun_kill_aura", function(modScope)
                         end
                     end
                 end)
-                task.wait(0.02)
+                task.wait(0.01)
             else
                 task.wait(0.25)
             end
