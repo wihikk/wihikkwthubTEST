@@ -1,5 +1,5 @@
--- v2.1 beta 31
-local SCRIPT_VERSION = "v2.1 beta 31"
+-- v2.1 beta 34
+local SCRIPT_VERSION = "v2.1 beta 34"
 
 -- Auto Execute is a user-level preference, not a config-owned toggle. A separate
 -- state file prevents an old config containing autoExecute=true from silently
@@ -16597,11 +16597,11 @@ do
                 createNDToggle(r, "SA Tracers", "rageTracers", accent)
                 addNDSectionHeader("WEAPON MODS")
                 l, r = createNDRow2(mainScroll, 36)
-                createNDToggle(l, "No Recoil", "rageNoRecoil", accent)
-                createNDToggle(r, "No Spread", "rageNoSpread", accent)
+                createNDToggle(l, "No Recoil (paused)", "rageNoRecoil", accent)
+                createNDToggle(r, "No Spread (paused)", "rageNoSpread", accent)
                 l, r = createNDRow2(mainScroll, 36)
-                createNDToggle(l, "Infinite Ammo", "rageInfiniteAmmo", accent)
-                createNDToggle(r, "Raygun", "rageRaygun", accent)
+                createNDToggle(l, "Infinite Ammo (paused)", "rageInfiniteAmmo", accent)
+                createNDToggle(r, "Raygun (paused)", "rageRaygun", accent)
                 addNDSectionHeader("KILL AURA")
                 l, r = createNDRow2(mainScroll, 36)
                 createNDToggle(l, "Gun Kill Aura", "rageGunKillAura", accent)
@@ -28003,9 +28003,90 @@ local playerEspVehicleFolderSpecs = {
     { name = "Vehicle Workspace", key = "vehicle" },
     { name = "Hovercraft Workspace", key = "hovercraft" },
 }
+local vehicleEspOccupantCache = setmetatable({}, { __mode = "k" })
+local function getVehicleEspOccupant(vehicleModel, primarySeat)
+    if not vehicleModel or not vehicleModel.Parent then return nil end
+
+    -- Prefer the registered VehicleSeat when it already reports an occupant.
+    if primarySeat and primarySeat.Parent then
+        local ok, occupant = pcall(function() return primarySeat.Occupant end)
+        if ok and occupant and occupant.Parent then
+            vehicleEspOccupantCache[vehicleModel] = {
+                at = os.clock(),
+                seat = primarySeat,
+                occupant = occupant,
+            }
+            return occupant
+        end
+    end
+
+    -- Some vehicles expose a decorative/registered VehicleSeat while the actual
+    -- player is seated on a secondary Seat elsewhere in the same model.
+    -- Cache the lookup briefly because this is called from the ESP render loop.
+    local now = os.clock()
+    local cached = vehicleEspOccupantCache[vehicleModel]
+    if cached and (now - (cached.at or 0)) < 0.20 then
+        local cachedSeat = cached.seat
+        if cachedSeat and cachedSeat.Parent and cachedSeat:IsDescendantOf(vehicleModel) then
+            local ok, occupant = pcall(function() return cachedSeat.Occupant end)
+            if ok and occupant and occupant.Parent then return occupant end
+        end
+        local cachedOccupant = cached.occupant
+        local occupiedPart = cachedOccupant and cachedOccupant.Parent and cachedOccupant.SeatPart
+        if occupiedPart and occupiedPart.Parent and occupiedPart:IsDescendantOf(vehicleModel) then
+            return cachedOccupant
+        end
+        if not cachedSeat and not cachedOccupant then
+            return nil
+        end
+    end
+
+    local foundSeat, foundOccupant
+    local ok, descendants = pcall(function() return vehicleModel:GetDescendants() end)
+    if ok and type(descendants) == "table" then
+        for _, item in ipairs(descendants) do
+            if item:IsA("Seat") or item:IsA("VehicleSeat") then
+                local seatOk, occupant = pcall(function() return item.Occupant end)
+                if seatOk and occupant and occupant.Parent then
+                    foundSeat, foundOccupant = item, occupant
+                    break
+                end
+            end
+        end
+    end
+
+    -- Final fallback for custom vehicle rigs: derive the occupant from the
+    -- character's Humanoid.SeatPart when the Seat.Occupant property is not set.
+    if not foundOccupant then
+        for _, player in ipairs(App.Services.Players:GetPlayers()) do
+            local character = player.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            local occupiedPart = humanoid and humanoid.SeatPart
+            if occupiedPart and occupiedPart.Parent and occupiedPart:IsDescendantOf(vehicleModel) then
+                foundSeat = (occupiedPart:IsA("Seat") or occupiedPart:IsA("VehicleSeat")) and occupiedPart or nil
+                foundOccupant = humanoid
+                break
+            end
+        end
+    end
+
+    vehicleEspOccupantCache[vehicleModel] = {
+        at = now,
+        seat = foundSeat,
+        occupant = foundOccupant,
+    }
+    return foundOccupant
+end
+
 local playerEspVehicleSeatCategoryCache = setmetatable({}, { __mode = "k" })
 local function getPlayerEspVehicleSeatCategory(seatPart)
-    if not seatPart or not seatPart:IsA("VehicleSeat") then return nil end
+    -- Humanoid.SeatPart is a BasePart. Standard rigs use Seat/VehicleSeat,
+    -- while custom vehicle interiors can expose a plain Part as the seat anchor.
+    if not seatPart or not seatPart:IsA("BasePart") then
+        return nil
+    end
+
+    local gameSystems = workspace:FindFirstChild("Game Systems")
     local vehicleModel = seatPart:FindFirstAncestorOfClass("Model")
     if not vehicleModel then return nil end
     local lowerModelName = string.lower(vehicleModel.Name)
@@ -28013,6 +28094,7 @@ local function getPlayerEspVehicleSeatCategory(seatPart)
         or string.find(lowerModelName, "dronecontroller", 1, true) then
         return nil
     end
+
     local pendingCategories = App.State.vehicleEspPendingCategories
     local currentCategories = App.State.vehicleCategories
     local mappedCategory = (pendingCategories and pendingCategories[seatPart])
@@ -28023,32 +28105,106 @@ local function getPlayerEspVehicleSeatCategory(seatPart)
     if cached and cached.folder and cached.folder.Parent and seatPart:IsDescendantOf(cached.folder) then
         return cached.key
     end
+    if cached and cached.model and cached.model.Parent and cached.model == vehicleModel then
+        return cached.key
+    end
     playerEspVehicleSeatCategoryCache[seatPart] = nil
 
-    local gameSystems = workspace:FindFirstChild("Game Systems")
-    if not gameSystems then return nil end
-    for _, spec in ipairs(playerEspVehicleFolderSpecs) do
-        local folder = gameSystems:FindFirstChild(spec.name) or gameSystems:FindFirstChild(string.lower(spec.name))
-        if folder and seatPart:IsDescendantOf(folder) then
-            playerEspVehicleSeatCategoryCache[seatPart] = { key = spec.key, folder = folder }
-            return spec.key
+    -- Resolve the category from the workspace folder before using the generic
+    -- fallback, so a seat inside a plane is not incorrectly treated as a car.
+    if gameSystems then
+        for _, spec in ipairs(playerEspVehicleFolderSpecs) do
+            local folder = gameSystems:FindFirstChild(spec.name)
+                or gameSystems:FindFirstChild(string.lower(spec.name))
+            if folder and seatPart:IsDescendantOf(folder) then
+                playerEspVehicleSeatCategoryCache[seatPart] = {
+                    key = spec.key,
+                    folder = folder,
+                    model = vehicleModel,
+                }
+                return spec.key
+            end
         end
     end
-    -- Some vehicle variants are nested directly under Game Systems or use a folder
-    -- name not covered by the category table. Vehicle ESP's fallback scanner treats
-    -- those seats as generic vehicles, so Player ESP must do the same to avoid overlap.
-    if seatPart:IsDescendantOf(gameSystems)
-        or (App.State.vehicleModelSet and App.State.vehicleModelSet[vehicleModel]) then
+
+    -- A character can be seated on a secondary Seat that is not itself in the
+    -- Vehicle ESP scan. Match its containing model against the registered vehicle
+    -- models, then inherit the category from that model's scanned VehicleSeat.
+    local modelSet = App.State.vehicleModelSet
+    local registeredVehicleModel = nil
+    local ancestor = seatPart.Parent
+    while ancestor and ancestor ~= workspace do
+        if ancestor:IsA("Model") and modelSet and modelSet[ancestor] then
+            registeredVehicleModel = ancestor
+            break
+        end
+        ancestor = ancestor.Parent
+    end
+
+    if registeredVehicleModel then
+        local visibleSeats = App.State.vehicleEspPendingVehicles or App.State.vehicles or {}
+        local visibleCategories = pendingCategories or currentCategories or {}
+        for _, registeredSeat in ipairs(visibleSeats) do
+            if registeredSeat and registeredSeat.Parent
+                and registeredSeat:IsDescendantOf(registeredVehicleModel) then
+                local category = visibleCategories[registeredSeat]
+                    or (currentCategories and currentCategories[registeredSeat])
+                if type(category) == "string" then
+                    playerEspVehicleSeatCategoryCache[seatPart] = {
+                        key = category,
+                        model = registeredVehicleModel,
+                    }
+                    return category
+                end
+            end
+        end
+        playerEspVehicleSeatCategoryCache[seatPart] = {
+            key = "vehicle",
+            model = registeredVehicleModel,
+        }
         return "vehicle"
     end
+
+    -- Generic vehicles and variants can be nested directly under Game Systems.
+    -- Do not classify arbitrary seats elsewhere in Workspace as vehicles.
+    if gameSystems and seatPart:IsDescendantOf(gameSystems) then
+        playerEspVehicleSeatCategoryCache[seatPart] = {
+            key = "vehicle",
+            folder = gameSystems,
+            model = vehicleModel,
+        }
+        return "vehicle"
+    end
+
     return nil
 end
 
 local function shouldSuppressPlayerEspForVehicle(humanoid)
     if not App.State.settings.vehicleEsp or not humanoid then return false end
+
+    local category
     local seatPart = humanoid.SeatPart
-    if not seatPart or not seatPart:IsA("VehicleSeat") then return false end
-    local category = getPlayerEspVehicleSeatCategory(seatPart)
+    if seatPart then
+        category = getPlayerEspVehicleSeatCategory(seatPart)
+    end
+
+    -- Fallback for custom vehicle rigs where SeatPart is temporarily unset or
+    -- points at an interior Seat that is not part of the Vehicle ESP seat list.
+    if not category then
+        local visibleSeats = App.State.vehicleEspPendingVehicles or App.State.vehicles or {}
+        for _, registeredSeat in ipairs(visibleSeats) do
+            if registeredSeat and registeredSeat.Parent then
+                local ok, occupant = pcall(function() return registeredSeat.Occupant end)
+                if ok and occupant == humanoid then
+                    category = (App.State.vehicleEspPendingCategories and App.State.vehicleEspPendingCategories[registeredSeat])
+                        or (App.State.vehicleCategories and App.State.vehicleCategories[registeredSeat])
+                        or "vehicle"
+                    break
+                end
+            end
+        end
+    end
+
     if not category then return false end
     local filters = App.State.settings.vehicleEspTypes
     return type(filters) ~= "table" or filters[category] ~= false
@@ -28524,8 +28680,9 @@ modScope:trackRenderStep(espBindId)
                         local occColor = Color3.fromRGB(200, 200, 200)
                         local occupantTeam = ""
                         local occTeamColor = Color3.new(1, 1, 1)
-                        if seat.Occupant then
-                            local occChar = seat.Occupant.Parent
+                        local occupantHumanoid = getVehicleEspOccupant(model, seat)
+                        if occupantHumanoid then
+                            local occChar = occupantHumanoid.Parent
                             local occPlr = App.Services.Players:GetPlayerFromCharacter(occChar)
                             if occPlr then
                                 local tName = occPlr.Team and occPlr.Team.Name or "No Team"
@@ -40323,10 +40480,10 @@ do
     App.UI.Factories.createToggle("SA Wall Check", RageLGroup2, "rageWallCheck")
     
     local RageRGroup = App.UI.Factories.createGroup(App.UI.Pages.RageRight)
-    App.UI.Factories.createToggle("No Recoil", RageRGroup, "rageNoRecoil")
-    App.UI.Factories.createToggle("No Spread", RageRGroup, "rageNoSpread")
-    App.UI.Factories.createToggle("Infinite Ammo", RageRGroup, "rageInfiniteAmmo")
-    App.UI.Factories.createToggle("Raygun", RageRGroup, "rageRaygun")
+    App.UI.Factories.createToggle("No Recoil (paused)", RageRGroup, "rageNoRecoil")
+    App.UI.Factories.createToggle("No Spread (paused)", RageRGroup, "rageNoSpread")
+    App.UI.Factories.createToggle("Infinite Ammo (paused)", RageRGroup, "rageInfiniteAmmo")
+    App.UI.Factories.createToggle("Raygun (paused)", RageRGroup, "rageRaygun")
 
     local RageRGroup2 = App.UI.Factories.createGroup(App.UI.Pages.RageRight)
     App.UI.Factories.createToggle("RPG Spam", RageRGroup2, "rageRocketSpam")
@@ -40498,200 +40655,19 @@ do
     print("[namecall] diagnostic passthrough active; all hub namecall handlers detached")
 
 do
-    local NIL_VAL = {}
-    local weaponSnapshots = setmetatable({}, { __mode = "k" })
-    local RAYGUN_FIRE_RATE = 2400
-    local INFINITE_AMMO_VALUE = 999999
-
-    -- Keep weapon edits deliberately narrow: only known fields directly in the
-    -- equipped weapon's Settings/GunSettings module are eligible. No recursive
-    -- walks through unrelated tables, ValueObjects, or Tool attributes.
-    local RECOIL_FIELDS = {
-        VPunchBase = 0, HPunchBase = 0, DPunchBase = 0, RecoilPunch = 0,
-        MinRecoilPower = 0, MaxRecoilPower = 0, RecoilPowerStepAmount = 0,
-        PunchRecover = 1, AimRecover = 1, AimRecoilReduction = 20,
-        SwayBase = 0, BDrop = 0,
-    }
-    local SPREAD_FIELDS = {
-        MinSpread = 0, MaxSpread = 0,
-        AimInaccuracyStepAmount = 0, WalkMultiplier = 0,
-    }
-    local AMMO_FIELDS = {
-        Ammo = INFINITE_AMMO_VALUE, StoredAmmo = INFINITE_AMMO_VALUE,
-        Mag = INFINITE_AMMO_VALUE, ClipSize = INFINITE_AMMO_VALUE,
-        MagazineSize = INFINITE_AMMO_VALUE, MaxAmmo = INFINITE_AMMO_VALUE,
-        AmmoPerMag = INFINITE_AMMO_VALUE, ReserveAmmo = INFINITE_AMMO_VALUE,
-        CurrentAmmo = INFINITE_AMMO_VALUE, AmmoInClip = INFINITE_AMMO_VALUE,
-        ClipAmmo = INFINITE_AMMO_VALUE, MaxClip = INFINITE_AMMO_VALUE,
-    }
-    local RAYGUN_FIELDS = {
-        FireRate = RAYGUN_FIRE_RATE, ShootRate = RAYGUN_FIRE_RATE,
-        RoundsPerMinute = RAYGUN_FIRE_RATE,
-        FireInterval = 0.025, ShotDelay = 0.025,
-    }
-
-    local function snapField(snap, tbl, key)
-        if snap[key] == nil then
-            if tbl[key] == nil then snap[key] = NIL_VAL else snap[key] = tbl[key] end
-        end
-    end
-    local function restoreField(snap, tbl, key)
-        local original = snap[key]
-        if original ~= nil then
-            if original == NIL_VAL then tbl[key] = nil else tbl[key] = original end
-            snap[key] = nil
-        end
-    end
-    local function snapIndex(snap, snapKey, tbl, index)
-        if snap[snapKey] == nil then
-            if tbl[index] == nil then snap[snapKey] = NIL_VAL else snap[snapKey] = tbl[index] end
-        end
-    end
-    local function restoreIndex(snap, snapKey, tbl, index)
-        local original = snap[snapKey]
-        if original ~= nil then
-            if original == NIL_VAL then tbl[index] = nil else tbl[index] = original end
-            snap[snapKey] = nil
-        end
-    end
-    local function applyFieldMap(snap, tbl, fields, enabled)
-        for key, value in pairs(fields) do
-            if enabled then
-                -- Do not inject settings keys that the weapon does not define.
-                if tbl[key] ~= nil and type(tbl[key]) == type(value) then
-                    snapField(snap, tbl, key)
-                    tbl[key] = value
-                end
-            else
-                restoreField(snap, tbl, key)
-            end
-        end
-    end
-
-    local function applyRecoilArray(snap, snapPrefix, value)
-        if type(value) ~= "table" then return end
-        for index = 1, 2 do
-            if type(value[index]) == "number" then
-                local snapKey = snapPrefix .. "_" .. tostring(index)
-                snapIndex(snap, snapKey, value, index)
-                value[index] = 0
-            end
-        end
-    end
-    local function restoreRecoilArray(snap, snapPrefix, value)
-        if type(value) ~= "table" then return end
-        for index = 1, 2 do
-            restoreIndex(snap, snapPrefix .. "_" .. tostring(index), value, index)
-        end
-    end
-
-    local function applyMods(settingsTable)
-        if type(settingsTable) ~= "table" then return end
-        local settings = App.State.settings
-        local noRecoil = settings.rageNoRecoil == true
-        local noSpread = settings.rageNoSpread == true
-        local infiniteAmmo = settings.rageInfiniteAmmo == true
-        local raygun = settings.rageRaygun == true
-        local anyMod = noRecoil or noSpread or infiniteAmmo or raygun
-        local snap = weaponSnapshots[settingsTable]
-        if not snap then
-            if not anyMod then return end
-            snap = {}
-            weaponSnapshots[settingsTable] = snap
-        end
-
-        if noRecoil then
-            applyRecoilArray(snap, "VRecoil", settingsTable.VRecoil)
-            applyRecoilArray(snap, "HRecoil", settingsTable.HRecoil)
-            applyFieldMap(snap, settingsTable, RECOIL_FIELDS, true)
-        else
-            restoreRecoilArray(snap, "VRecoil", settingsTable.VRecoil)
-            restoreRecoilArray(snap, "HRecoil", settingsTable.HRecoil)
-            applyFieldMap(snap, settingsTable, RECOIL_FIELDS, false)
-        end
-
-        applyFieldMap(snap, settingsTable, SPREAD_FIELDS, noSpread)
-        applyFieldMap(snap, settingsTable, AMMO_FIELDS, infiniteAmmo)
-        applyFieldMap(snap, settingsTable, RAYGUN_FIELDS, raygun)
-    end
-
+    -- Damage-safe diagnostic mode:
+    -- Do not mutate shared ACS_Guns ModuleScript return tables. The same tables
+    -- are consumed by the weapon client pipeline and may be included in hit
+    -- validation data. No Recoil / No Spread / Infinite Ammo / Raygun are
+    -- temporarily paused until they can be implemented without editing this
+    -- shared configuration object.
     App.Features.restoreAllWeaponSnapshots = function()
-        for settingsTable, snap in pairs(weaponSnapshots) do
-            local ok, err = pcall(function()
-                if type(settingsTable) ~= "table" then return end
-                restoreRecoilArray(snap, "VRecoil", settingsTable.VRecoil)
-                restoreRecoilArray(snap, "HRecoil", settingsTable.HRecoil)
-                for key in pairs(RECOIL_FIELDS) do restoreField(snap, settingsTable, key) end
-                for key in pairs(SPREAD_FIELDS) do restoreField(snap, settingsTable, key) end
-                for key in pairs(AMMO_FIELDS) do restoreField(snap, settingsTable, key) end
-                for key in pairs(RAYGUN_FIELDS) do restoreField(snap, settingsTable, key) end
-            end)
-            if not ok then warn("[rage:restoreAllWeaponSnapshots] " .. tostring(err)) end
-        end
-        table.clear(weaponSnapshots)
+        -- No shared weapon settings are modified in this build.
     end
 
     modScope:trackTask(spawnSupervised("rage#1", function()
-        local configurations = ReplicatedStorage:WaitForChild("Configurations", 5)
-        if not isCurrentGen() then return end
-        local acsGuns = configurations and configurations:WaitForChild("ACS_Guns", 5)
-        if not isCurrentGen() then return end
-
-        local function findAcsGunConfig(gunName)
-            if not acsGuns or type(gunName) ~= "string" then return nil end
-            local exact = acsGuns:FindFirstChild(gunName)
-            if exact then return exact end
-            local wanted = string.lower(gunName):gsub("[^%w]", "")
-            for _, candidate in ipairs(acsGuns:GetChildren()) do
-                if string.lower(candidate.Name):gsub("[^%w]", "") == wanted then
-                    return candidate
-                end
-            end
-            return nil
-        end
-
-        local function applyToGun(gunConfig)
-            if not gunConfig then return end
-            local candidates = {}
-            if gunConfig:IsA("ModuleScript") then
-                local moduleName = string.lower(gunConfig.Name)
-                if moduleName == "settings" or moduleName == "gunsettings" then
-                    candidates[#candidates + 1] = gunConfig
-                end
-            else
-                for _, moduleName in ipairs({ "Settings", "GunSettings" }) do
-                    local candidate = gunConfig:FindFirstChild(moduleName)
-                    if candidate and candidate:IsA("ModuleScript") then
-                        candidates[#candidates + 1] = candidate
-                    end
-                end
-            end
-            for _, moduleScript in ipairs(candidates) do
-                local okRequire, settingsTable = pcall(require, moduleScript)
-                if okRequire and type(settingsTable) == "table" then
-                    local okApply, applyErr = pcall(applyMods, settingsTable)
-                    if not okApply then
-                        warn("[rage#1] applyMods failed for " .. moduleScript:GetFullName() .. ": " .. tostring(applyErr))
-                    end
-                end
-            end
-        end
-
-        local function applyToEquippedWeapons()
-            local character = App.State.LocalPlayer and App.State.LocalPlayer.Character
-            if not character then return end
-            for _, tool in ipairs(character:GetChildren()) do
-                if tool:IsA("Tool") and App.Features.isWeaponTool(tool) then
-                    local config = findAcsGunConfig(tool.Name)
-                    if config then applyToGun(config) end
-                end
-            end
-        end
-
         local previousState = nil
-        local lastScanAt = 0
-        while isCurrentGen() do
-            if App.State.execState.isSimpleMode then break end
+        while isCurrentGen() and not App.State.execState.isSimpleMode do
             local settings = App.State.settings
             local stateKey = table.concat({
                 tostring(settings.rageNoRecoil == true),
@@ -40699,21 +40675,15 @@ do
                 tostring(settings.rageInfiniteAmmo == true),
                 tostring(settings.rageRaygun == true),
             }, ":")
-            local anyMod = settings.rageNoRecoil == true or settings.rageNoSpread == true
-                or settings.rageInfiniteAmmo == true or settings.rageRaygun == true
-            local now = os.clock()
-            if stateKey ~= previousState or (anyMod and now - lastScanAt >= 0.65) then
+            if stateKey ~= previousState then
                 previousState = stateKey
-                lastScanAt = now
-                if anyMod then
-                    applyToEquippedWeapons()
-                else
-                    App.Features.restoreAllWeaponSnapshots()
+                if settings.rageNoRecoil == true or settings.rageNoSpread == true
+                    or settings.rageInfiniteAmmo == true or settings.rageRaygun == true then
+                    warn("[weaponmods] paused in damage-safe diagnostic mode; shared ACS settings were not changed")
                 end
             end
-            task.wait(anyMod and 0.2 or 0.35)
+            task.wait(0.35)
         end
-        App.Features.restoreAllWeaponSnapshots()
     end))
 
     local function getEquippedGun()
