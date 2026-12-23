@@ -1,5 +1,31 @@
--- v2.1 beta 25
-local SCRIPT_VERSION = "v2.1 beta 25"
+local SCRIPT_VERSION = "v2.1 beta 28"
+
+local AUTO_EXEC_PREF_FILE = "wt_hub_autoexec_state.txt"
+local function readAutoExecPreference()
+    if type(isfile) ~= "function" or type(readfile) ~= "function" then return nil end
+    local okExists, exists = pcall(isfile, AUTO_EXEC_PREF_FILE)
+    if not okExists or exists ~= true then return nil end
+    local okRead, value = pcall(readfile, AUTO_EXEC_PREF_FILE)
+    if not okRead or type(value) ~= "string" then return nil end
+    local normalized = string.lower((value:gsub("%s+", "")))
+    if normalized == "0" or normalized == "false" or normalized == "off" then return false end
+    if normalized == "1" or normalized == "true" or normalized == "on" then return true end
+    return nil
+end
+
+local function writeAutoExecPreference(enabled)
+    if type(writefile) ~= "function" then return false, "writefile unavailable" end
+    local value = enabled == true and "1" or "0"
+    local okWrite, writeErr = pcall(writefile, AUTO_EXEC_PREF_FILE, value)
+    if not okWrite then return false, tostring(writeErr) end
+    if type(readfile) == "function" then
+        local okRead, verify = pcall(readfile, AUTO_EXEC_PREF_FILE)
+        if not okRead or type(verify) ~= "string" or string.gsub(verify, "%s+", "") ~= value then
+            return false, "preference write verification failed"
+        end
+    end
+    return true
+end
 local App = {
     SCRIPT_VERSION = SCRIPT_VERSION,
     Services = {},
@@ -1176,7 +1202,7 @@ App.State.preflight = {
     hasFileApi = (type(isfile) == "function" and type(readfile) == "function" and type(writefile) == "function"),
     hasDeleteApi = type(delfile) == "function",
     hasListfiles = type(listfiles) == "function",
-    hasHookMetamethod = (type(hookmetamethod) == "function" and type(newcclosure) == "function" and type(getnamecallmethod) == "function" and type(setnamecallmethod) == "function" and type(checkcaller) == "function"),
+    hasHookMetamethod = (type(hookmetamethod) == "function" and type(newcclosure) == "function" and type(getnamecallmethod) == "function" and type(checkcaller) == "function"),
     hasGethui = type(gethui) == "function",
     hasHttpGet = (type(game.HttpGet) == "function"),
     hasSynProtectGui = (sharedEnv ~= nil and type(sharedEnv.syn) == "table" and type(sharedEnv.syn.protect_gui) == "function"),
@@ -11727,6 +11753,13 @@ do
             end
         end
 
+        -- A manual Auto Execute choice has priority over every loaded config.
+        -- In particular, a stale config value of true must not undo a manual OFF.
+        local persistedAutoExecute = readAutoExecPreference()
+        if persistedAutoExecute ~= nil then
+            pending.autoExecute = persistedAutoExecute
+        end
+
         -- Old configs from before beta 3.36 defaulted Munitions delivery to Store.
         -- Migrate that legacy default once; schema 2 preserves a user's later choice.
         if (schemaVer == nil or schemaVer < 2) and pending.munitionsDestination == "store" then
@@ -11931,7 +11964,10 @@ do
                         perfSetContext("deferred-config", "apply " .. tostring(ak))
                         local okApply, applyErr = true, nil
                         if App.State.uiUpdaters[ak] then
+                            local wasDeferredConfigApply = App.State.isApplyingDeferredConfig
+                            App.State.isApplyingDeferredConfig = true
                             okApply, applyErr = pcall(App.State.uiUpdaters[ak], av)
+                            App.State.isApplyingDeferredConfig = wasDeferredConfigApply
                         elseif App.Features and App.Features.Farm and App.Features.Farm.onToggleChanged then
                             okApply, applyErr = pcall(App.Features.Farm.onToggleChanged, ak, av)
                         end
@@ -12292,7 +12328,7 @@ do
             return
         end
         if App.Features and App.Features.syncAutoExecute then
-            pcall(App.Features.syncAutoExecute, App.State.settings.autoExecute)
+            pcall(App.Features.syncAutoExecute, App.State.settings.autoExecute, "reset")
         end
         if App.UI.sendBindNotification then App.UI.sendBindNotification("All settings restored to defaults", "green") end
         print("[settings] Reset All Settings completed")
@@ -17136,7 +17172,7 @@ do
                     App.State.isApplyingConfig = false
                     if okReset then
                         if App.Features and App.Features.syncAutoExecute then
-                            pcall(App.Features.syncAutoExecute, App.State.settings.autoExecute)
+                            pcall(App.Features.syncAutoExecute, App.State.settings.autoExecute, "reset")
                         end
                         if App.UI.sendBindNotification then
                             App.UI.sendBindNotification("All functions reset to defaults", "green")
@@ -20699,8 +20735,7 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
     -- Keep native zoom ownership latched while the player scrolls in a vehicle.
     -- Declared before the property watcher so it can ignore intermediate game FOV steps.
     nativeZoomLatchUntil = 0
-    -- Briefly give the vehicle camera controller exclusive ownership after seat entry
-    -- and the first wheel event; otherwise Custom FOV can overwrite its first zoom step.
+    -- When vehicle zoom is allowed, the native vehicle camera retains full ownership.
     vehicleWheelGraceUntil = 0
     local lastSeatPart = nil
     local fovWatcherSeatPart = nil
@@ -21039,11 +21074,19 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
                 fovWatcherSeatPart = watcherSeat
                 seatTransitionUntil = math.max(seatTransitionUntil, watcherNow + 0.95)
             end
+            if watcherSeat and not App.State.settings.disableVehicleZoom then
+                -- Vehicle sights may use non-FOV camera transforms too. Do not write
+                -- Custom FOV over the game's native vehicle aiming camera.
+                wasNativeFovControl = true
+                previousFovContext = "vehicle_zoom"
+                lastScriptFov = nil
+                return
+            end
             local watcherTarget = watcherSeat and 120
                 or math.clamp(tonumber(App.State.settings.customFovValue) or 70, 5, 120)
-            -- Vehicle entry commonly makes the game write 70 FOV. That is a neutral
-            -- camera reset, not a sight zoom: immediately restore the Custom FOV value.
-            -- Genuine vehicle zoom remains available below 70 FOV.
+            -- When Disable Vehicle Zoom is ON, vehicle entry commonly makes the game
+            -- write 70 FOV. Treat that as a neutral reset and restore the configured FOV;
+            -- genuine vehicle zoom remains available when the option is OFF (native pass-through above).
             if watcherSeat and not bomberSightActive and cam.FieldOfView >= 69.99 then
                 lastScriptFov = watcherTarget
                 setCameraFovSafe(cam, watcherTarget)
@@ -21333,13 +21376,43 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
             local seatPart = hum and hum.SeatPart or nil
             local inVehicle = seatPart ~= nil
             local holdingWeapon = App.Features.isWeaponEquipped()
-            -- In a vehicle, Custom FOV owns the neutral third-person view at 120.
-            -- Any genuine native FOV below 70 remains available as a vehicle sight zoom.
             local configuredFov = math.clamp(tonumber(App.State.settings.customFovValue) or 70, 5, 120)
             local targetFov = configuredFov
             local curFov = cam.FieldOfView
             local now = os.clock()
             local startupInVehicle = false
+
+            if inVehicle and not App.State.settings.disableVehicleZoom then
+                -- Native vehicle aiming is not always represented by FOV < 70. The
+                -- game may animate CameraSubject/CFrame or use a sight camera. Fully
+                -- release FOV ownership while vehicle zoom is allowed.
+                weaponScopeActive = false
+                weaponAimExitPending = false
+                weaponAimToggleExitCandidate = false
+                weaponAimReleaseUntil = 0
+                lastWeaponAimFov = nil
+                weaponFovReturnTransition = nil
+                weaponFovReturnGuardUntil = 0
+                wasNativeFovControl = true
+                previousFovContext = "vehicle_zoom"
+                lastScriptFov = nil
+                currentFovAllowZoom = true
+                fovAnimFrom = nil
+                fovAnimStart = 0
+                fovAnimEnd = 0
+                fovAnimVelocity = 0
+                fovAnimLastUpdate = 0
+                lastSeatPart = seatPart
+                fovWatcherSeatPart = seatPart
+                -- Mark the custom-FOV session as suspended, not something to restore
+                -- over the native vehicle camera when the toggle is changed in-seat.
+                fr.camera = nil
+                fr.baseFov = nil
+                fr.restored = true
+                fr.fovWasCustom = false
+                fovDbg("vehicle_native_fov_passthrough", cam, targetFov, seatPart)
+                return
+            end
 
             if inVehicle or not holdingWeapon or App.State.settings.disableGunZoom then
                 weaponScopeActive = false
@@ -21851,8 +21924,8 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
         end
     end)
 
-    -- Failsafe: в транспорте Custom FOV возвращает нейтральный обзор на 120,
-    -- но не вмешивается, пока штатный прицел действительно уменьшает FOV ниже 70.
+    -- Failsafe: удерживает заданный Custom FOV только при включённом Disable Vehicle Zoom.
+    -- При разрешённом vehicle zoom управление камерой полностью остаётся у игры.
     local function vehicleFovEnforce()
         if not App.State.isScriptActive or not App.State.settings.customFovToggle then return end
         if wasNativeFovControl or bomberSightActive then return end
@@ -21861,13 +21934,11 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
         local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not hum or hum.Health <= 0 or not hum.SeatPart then return end
+        -- With vehicle zoom allowed, the game owns every aspect of the vehicle sight
+        -- camera. Do not force the configured neutral FOV even when it is above 70.
+        if not App.State.settings.disableVehicleZoom then return end
         local now = os.clock()
         if now < nativeZoomLatchUntil or now < seatTransitionUntil or now < vehicleWheelGraceUntil then return end
-        local allowVehZoom = not App.State.settings.disableVehicleZoom
-        if allowVehZoom and cam.FieldOfView < 69.99 then
-            -- Any value below neutral 70 is treated as an intentional vehicle sight zoom.
-            return
-        end
         if fovAnimFrom ~= nil then return end
         local target = math.clamp(tonumber(App.State.settings.customFovValue) or 70, 5, 120)
         local cur = cam.FieldOfView
@@ -23600,10 +23671,16 @@ do
 
         local function getAutoExecCode()
             local kind, target = resolveAutoExecTarget()
+            local preferenceGate = 'local _p=' .. string.format("%q", AUTO_EXEC_PREF_FILE)
+                .. '; if type(isfile)=="function" and type(readfile)=="function" then '
+                .. 'local _okE,_exists=pcall(isfile,_p); if _okE and _exists then '
+                .. 'local _okR,_value=pcall(readfile,_p); '
+                .. 'if _okR and string.gsub(tostring(_value),"%s+","")=="0" then return end '
+                .. 'end end; '
             if kind == "url" and type(target) == "string" then
-                return string.format('loadstring(game:HttpGet(%q))()', target)
+                return preferenceGate .. string.format('loadstring(game:HttpGet(%q))()', target)
             elseif kind == "file" and type(target) == "string" then
-                return string.format('if type(isfile)=="function" and type(readfile)=="function" and isfile(%q) then local fn=loadstring(readfile(%q)); if type(fn)=="function" then fn() end end', target, target)
+                return preferenceGate .. string.format('if type(isfile)=="function" and type(readfile)=="function" and isfile(%q) then local fn=loadstring(readfile(%q)); if type(fn)=="function" then fn() end end', target, target)
             end
             return nil
         end
@@ -23637,28 +23714,51 @@ do
 
         local function syncAutoExecFile(enabled, code)
             local folders = { "../autoexec", "autoexec" }
-            local shouldWrite = (enabled and type(code) == "string" and #code > 0)
+            local disabledStub = "-- WT Hub Auto Execute is disabled by the saved preference.\nreturn"
             for _, folder in ipairs(folders) do
-                local okDir, existsDir = pcall(function()
-                    return type(isfolder) == "function" and isfolder(folder)
-                end)
-                if okDir and existsDir then
-                    local fpath = folder .. "/" .. autoExecFileName
-                    if shouldWrite then
-                        if type(writefile) == "function" then
+                local fpath = folder .. "/" .. autoExecFileName
+                if enabled == true then
+                    if type(code) == "string" and #code > 0 and type(writefile) == "function" then
+                        local canWrite = true
+                        if type(isfolder) == "function" then
+                            local okDir, existsDir = pcall(isfolder, folder)
+                            canWrite = okDir and existsDir == true
+                        end
+                        if canWrite then
                             local same = false
                             if type(isfile) == "function" and type(readfile) == "function" then
-                                local okR, cur = pcall(function() return isfile(fpath) and readfile(fpath) or nil end)
+                                local okR, cur = pcall(function()
+                                    return isfile(fpath) and readfile(fpath) or nil
+                                end)
                                 same = okR and cur == code
                             end
-                            if not same then pcall(writefile, fpath, code) end
+                            if not same then
+                                local okWrite, writeErr = pcall(writefile, fpath, code)
+                                if not okWrite then
+                                    warn("[autoexec] failed to write " .. fpath .. ": " .. tostring(writeErr))
+                                end
+                            end
                         end
-                    else
-                        if type(isfile) == "function" and type(delfile) == "function" then
-                            pcall(function()
-                                local okEx, ex = pcall(isfile, fpath)
-                                if okEx and ex then delfile(fpath) end
-                            end)
+                    end
+                else
+                    -- Try deletion even when isfolder() is missing/inaccurate. Some
+                    -- executors report the folder incorrectly while delfile still works.
+                    local removed = false
+                    if type(delfile) == "function" then
+                        local okDelete = pcall(delfile, fpath)
+                        removed = okDelete
+                    end
+                    local stillExists = false
+                    if type(isfile) == "function" then
+                        local okExists, exists = pcall(isfile, fpath)
+                        stillExists = okExists and exists == true
+                    end
+                    if type(writefile) == "function" and (not removed or stillExists) then
+                        -- A stale autoexec entry must not keep launching the hub if
+                        -- the executor refuses to delete it. Replace it with a no-op.
+                        local okStub, stubErr = pcall(writefile, fpath, disabledStub)
+                        if not okStub then
+                            warn("[autoexec] failed to disable stale launcher " .. fpath .. ": " .. tostring(stubErr))
                         end
                     end
                 end
@@ -23669,10 +23769,22 @@ do
         local autoExecSyncToken = 0
         -- Deferred + debounced. Config-loaded states are applied after the UI/load lifecycle settles,
         -- then use the same initial queue path as a manual enable.
-        App.Features.syncAutoExecute = function(state)
+        App.Features.syncAutoExecute = function(state, source)
+            local enabled = (state == true)
+            local isConfigApply = source == "config"
+                or App.State.isApplyingConfig == true
+                or App.State.isApplyingDeferredConfig == true
+            local shouldPersistChoice = source == "user" or source == "reset"
+                or (source == nil and not isConfigApply and source ~= "startup")
+            if shouldPersistChoice then
+                local prefOk, prefErr = writeAutoExecPreference(enabled)
+                if not prefOk then
+                    warn("[autoexec] could not persist user preference: " .. tostring(prefErr))
+                end
+            end
             autoExecSyncToken = autoExecSyncToken + 1
             local myToken = autoExecSyncToken
-            local fromConfig = (App.State.isApplyingConfig == true)
+            local fromConfig = isConfigApply
             task.spawn(function()
                 if fromConfig then
                     local waited = 0
@@ -23764,19 +23876,31 @@ do
         end
 
         App.UI.Factories.createToggle("Auto Execute", g, "autoExecute", function(state)
-            App.Features.syncAutoExecute(state)
+            local source = (App.State.isApplyingConfig == true or App.State.isApplyingDeferredConfig == true)
+                and "config" or "user"
+            App.Features.syncAutoExecute(state, source)
         end)
-        -- The config can be applied before this toggle and its updater exist. Re-sync
-        -- once the UI/config lifecycle is settled so a saved ON state is not skipped.
+        -- The config can be applied before this toggle and its updater exist. Reconcile
+        -- both ON and OFF after loading: OFF must remove/neutralize a stale launcher.
         task.spawn(function()
-            local deadline = os.clock() + 20
+            local deadline = os.clock() + 30
             while (not App.State.isLoaded or App.State.isApplyingConfig == true)
                 and os.clock() < deadline and App.State.isScriptActive and isCurrentGen() do
                 task.wait(0.10)
             end
-            if App.State.isScriptActive and isCurrentGen() and App.State.settings.autoExecute == true then
-                App.Features.syncAutoExecute(true)
+            if not (App.State.isScriptActive and isCurrentGen()) then return end
+            local persisted = readAutoExecPreference()
+            if persisted ~= nil then
+                App.State.settings.autoExecute = persisted
+                local updater = App.State.uiUpdaters and App.State.uiUpdaters.autoExecute
+                if type(updater) == "function" then
+                    local oldSync = App.UI._syncingToggleVisual
+                    App.UI._syncingToggleVisual = true
+                    pcall(updater, persisted)
+                    App.UI._syncingToggleVisual = oldSync
+                end
             end
+            App.Features.syncAutoExecute(App.State.settings.autoExecute == true, "startup")
         end)
     end
 
@@ -29369,8 +29493,49 @@ App.Modules.run("features/autofarm", function(modScope)
     end)
 
 if App.State.isWarTycoon then
+-- A target blocked by isPlayerNearby is shared across every Auto feature and
+-- remains skipped for 60 seconds. Weak keys prevent destroyed targets from
+-- being kept alive by this cache.
+local AUTO_NEARBY_TARGET_IGNORE_SECONDS = 60
+local autoNearbyTargetIgnoreUntil = setmetatable({}, { __mode = "k" })
+local autoNearbyTargetIgnoreCleanupAt = 0
+
+local function getAutoNearbyTargetKey(targetModel)
+    if typeof(targetModel) ~= "Instance" then return nil end
+    if targetModel:IsA("Model") then return targetModel end
+    return targetModel:FindFirstAncestorOfClass("Model") or targetModel
+end
+
 local function isPlayerNearby(pos, maxDist, ignorePlayer, checkLOS, targetModel, context)
-    return App.Features.isPlayerNearby(pos, maxDist, ignorePlayer, checkLOS, targetModel, context)
+    local now = os.clock()
+    local targetKey = getAutoNearbyTargetKey(targetModel)
+
+    -- Expire entries periodically instead of walking the cache on every Auto
+    -- iteration. The cache uses weak keys, so removed Instances can be collected.
+    if now >= autoNearbyTargetIgnoreCleanupAt then
+        for cachedTarget, expiresAt in pairs(autoNearbyTargetIgnoreUntil) do
+            if type(expiresAt) ~= "number" or expiresAt <= now or cachedTarget.Parent == nil then
+                autoNearbyTargetIgnoreUntil[cachedTarget] = nil
+            end
+        end
+        autoNearbyTargetIgnoreCleanupAt = now + 15
+    end
+
+    if targetKey then
+        local ignoredUntil = autoNearbyTargetIgnoreUntil[targetKey]
+        if type(ignoredUntil) == "number" and ignoredUntil > now then
+            return true
+        end
+        if ignoredUntil ~= nil then
+            autoNearbyTargetIgnoreUntil[targetKey] = nil
+        end
+    end
+
+    local nearby = App.Features.isPlayerNearby(pos, maxDist, ignorePlayer, checkLOS, targetModel, context)
+    if nearby and targetKey then
+        autoNearbyTargetIgnoreUntil[targetKey] = now + AUTO_NEARBY_TARGET_IGNORE_SECONDS
+    end
+    return nearby
 end
 
 local function isLocalPlayerInVehicle()
@@ -40332,107 +40497,127 @@ do
     end
     local vecCreate = (vector and vector.create) or Vector3.new
 
-    if hookmetamethod and newcclosure and getnamecallmethod and setnamecallmethod and checkcaller then
-    local hookBox = sharedEnv.__PS_NamecallBox
-    -- Replace the older v1/v2 dispatcher once, leaving its wrapper with a nil
-    -- handler so it becomes a transparent forwarder underneath this v3 hook.
-    -- This matters for hot reloads: merely changing the handler would leave the
-    -- old wrapper's checkcaller/setnamecallmethod path active for every shot.
-    if type(hookBox) == "table" and hookBox.installed and hookBox.wrapperVersion ~= 3 then
-        hookBox.handler = nil
-        local migratedBox = sharedEnv.__PS_NamecallBox_v3
-        if type(migratedBox) ~= "table" then
-            migratedBox = {}
-            sharedEnv.__PS_NamecallBox_v3 = migratedBox
-        end
-        hookBox = migratedBox
-        sharedEnv.__PS_NamecallBox = hookBox
-    end
-    if type(hookBox) ~= "table" then
-        hookBox = sharedEnv.__PS_NamecallBox_v3
-        if type(hookBox) ~= "table" then
-            hookBox = {}
-            sharedEnv.__PS_NamecallBox_v3 = hookBox
-        end
-        sharedEnv.__PS_NamecallBox = hookBox
-    end
-    activeHookBox = hookBox
-    hookBox.handler = nil
-    hookBox.ownerToken = myHookToken
-    if not hookBox.installed then
-        local okInstall, installedResult = pcall(function()
-            local origNc
-            origNc = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-                local method = getnamecallmethod()
-                -- With master Silent Aim disabled, ordinary player weapon remotes
-                -- bypass the dispatcher entirely. SA sub-options (Wallbang,
-                -- Wall Check, Tracers) cannot affect normal FireGun/BulletHit calls.
-                if method == "FireServer" and App.State.settings.rageSilentAim ~= true
-                    and (self == firegunremote or self == bullethitremote) then
-                    -- Keep local hit-marker tracking, but never alter the payload.
-                    if self == bullethitremote and App.Features.markLocalHitTarget then
-                        local okCaller, isCaller = pcall(checkcaller)
-                        if okCaller and not isCaller then
-                            local actualTarget = select(2, ...)
-                            if typeof(actualTarget) == "Instance" and actualTarget:IsA("BasePart") then
-                                pcall(App.Features.markLocalHitTarget, actualTarget, 1.0)
-                            end
-                        end
-                    end
-                    return origNc(self, ...)
-                end
-                local h = hookBox.handler
-                if not h then return origNc(self, ...) end
-                if method ~= "Play" and method ~= "Resume" and method ~= "PlayLocalSound"
-                    and method ~= "Fire" and method ~= "FireServer" then
-                    return origNc(self, ...)
-                end
-                -- Do not call setnamecallmethod for an unchanged method. The
-                -- v1.9.9 forwarding path passed ordinary weapon calls straight
-                -- through; resetting the namecall method on every shot is
-                -- unnecessary and risks changing executor-specific dispatch.
-                local callArgs = table.pack(...)
-                local dispatched = table.pack(pcall(function()
-                    return (h :: any)(origNc, self, table.unpack(callArgs, 1, callArgs.n))
-                end))
-                if not dispatched[1] then
-                    -- Fail open: a helper/feature error must not suppress the
-                    -- game's original FireServer/Fire call (including weapon hits).
-                    setnamecallmethod(method)
-                    warn("[namecall] handler error; forwarded original call: " .. tostring(dispatched[2]))
-                    return origNc(self, table.unpack(callArgs, 1, callArgs.n))
-                end
-                return table.unpack(dispatched, 2, dispatched.n)
-            end))
-            return origNc
-        end)
-        hookBox.installed = okInstall and type(installedResult) == "function"
-        if hookBox.installed then
-            -- Protocol 3 passes the genuine original __namecall function and
-            -- no longer rewrites the namecall method on ordinary pass-throughs.
-            hookBox.wrapperVersion = 3
-        end
-    end
-    hookBox.handler = function(oldnc, self, ...)
-        -- Older releases installed a wrapper whose first argument is a
-        -- self-capturing forwarder. Newer wrappers pass the original function.
-        -- Keep both protocols working across hot-reloads, otherwise `self`
-        -- gets inserted twice and every Roblox method receives shifted args.
-        local function forward(...)
-            -- Protocol 2 and the original pre-v2 wrapper both pass the genuine
-            -- __namecall function. Older saved hook boxes have no version marker,
-            -- so treat nil as the original protocol instead of dropping `self`.
-            if hookBox.wrapperVersion == 3 or hookBox.wrapperVersion == 2 or hookBox.wrapperVersion == nil then
-                return oldnc(self, ...)
+    if hookmetamethod and newcclosure and getnamecallmethod and checkcaller then
+        -- Protocol 5 is a stable dispatcher: the installed __namecall wrapper
+        -- captures no App/settings/module state. All generation-specific behavior
+        -- lives in hookBox.handler, which is replaced on each script reload.
+        local previousHookBox = sharedEnv.__PS_NamecallBox
+        local legacyV4Box = sharedEnv.__PS_NamecallBox_v4
+        local hookBox = sharedEnv.__PS_NamecallBox_v5
+        if type(hookBox) ~= "table" or (hookBox.installed and hookBox.wrapperVersion ~= 5) then
+            if type(hookBox) == "table" then
+                hookBox.handler = nil
+                hookBox.ownerToken = nil
             end
-            -- Protocol 1 is the later self-capturing forwarder.
+            hookBox = {}
+            sharedEnv.__PS_NamecallBox_v5 = hookBox
+        end
+        if type(previousHookBox) == "table" and previousHookBox ~= hookBox then
+            previousHookBox.handler = nil
+            previousHookBox.ownerToken = nil
+        end
+        if type(legacyV4Box) == "table" and legacyV4Box ~= hookBox then
+            legacyV4Box.handler = nil
+            legacyV4Box.ownerToken = nil
+        end
+        sharedEnv.__PS_NamecallBox = hookBox
+        activeHookBox = hookBox
+        hookBox.handler = nil
+        hookBox.ownerToken = myHookToken
+
+        local function isGunFireRemote(instance)
+            if instance == firegunremote or instance == bullethitremote then return true end
+            if typeof(instance) ~= "Instance" then return false end
+            local ok, result = pcall(function()
+                return instance:IsA("RemoteEvent")
+                    and instance.Parent == bfs_hook
+                    and (instance.Name == "FireGun" or instance.Name == "BulletHit")
+            end)
+            return ok and result == true
+        end
+
+        local function isFireGunRemote(instance)
+            if instance == firegunremote then return true end
+            if typeof(instance) ~= "Instance" then return false end
+            local ok, result = pcall(function()
+                return instance:IsA("RemoteEvent")
+                    and instance.Parent == bfs_hook
+                    and instance.Name == "FireGun"
+            end)
+            return ok and result == true
+        end
+
+        local function isBulletHitRemote(instance)
+            if instance == bullethitremote then return true end
+            if typeof(instance) ~= "Instance" then return false end
+            local ok, result = pcall(function()
+                return instance:IsA("RemoteEvent")
+                    and instance.Parent == bfs_hook
+                    and instance.Name == "BulletHit"
+            end)
+            return ok and result == true
+        end
+
+        if not hookBox.installed then
+            local okInstall, installedResult = pcall(function()
+                local origNc
+                origNc = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+                    local okMethod, method = pcall(getnamecallmethod)
+                    if not okMethod then return origNc(self, ...) end
+                    if method ~= "FireServer" and method ~= "Fire"
+                        and method ~= "Play" and method ~= "Resume" and method ~= "PlayLocalSound" then
+                        return origNc(self, ...)
+                    end
+
+                    -- The runtime guard is required because the handler is nil while
+                    -- a generation is swapping. The explicit any cast avoids Luau's
+                    -- false-positive NotCallable inference from that nil initializer.
+                    local handlerValue: any = hookBox.handler
+                    if type(handlerValue) ~= "function" then return origNc(self, ...) end
+
+                    local callArgs = table.pack(...)
+                    local originalWasCalled = false
+                    local function callOriginal(...)
+                        originalWasCalled = true
+                        return origNc(self, ...)
+                    end
+                    local dispatched = table.pack(pcall(function()
+                        return handlerValue(callOriginal, self, table.unpack(callArgs, 1, callArgs.n))
+                    end))
+                    if not dispatched[1] then
+                        local targetName = "?"
+                        pcall(function()
+                            if typeof(self) == "Instance" then targetName = self:GetFullName() end
+                        end)
+                        warn(string.format(
+                            "[namecall] handler error: method=%s target=%s originalCalled=%s error=%s",
+                            tostring(method), tostring(targetName), tostring(originalWasCalled), tostring(dispatched[2])
+                        ))
+                        -- If the handler called the original and then failed, rethrow
+                        -- rather than sending the same remote twice.
+                        if originalWasCalled then error(dispatched[2], 0) end
+                        return callOriginal(table.unpack(callArgs, 1, callArgs.n))
+                    end
+                    return table.unpack(dispatched, 2, dispatched.n)
+                end))
+                return origNc
+            end)
+            hookBox.installed = okInstall and type(installedResult) == "function"
+            if hookBox.installed then hookBox.wrapperVersion = 5 end
+            if not okInstall then
+                warn("[namecall] hook installation failed: " .. tostring(installedResult))
+            end
+        end
+
+    hookBox.handler = function(oldnc, self, ...)
+        -- Protocol 4 passes a forwarder already bound to this namecall's self.
+        local function forward(...)
             return oldnc(...)
         end
         local method = getnamecallmethod()
         if not isCurrentGen() then return forward(...) end
         if checkcaller() then return forward(...) end
 
-        -- Fast-path hit-marker sound suppression (zero interference when custom hitSound is "none")
         if method == "Play" or method == "Resume" then
             if App.State.settings.hitSound ~= "none" and typeof(self) == "Instance" and self.ClassName == "Sound" then
                 if App.Features.shouldSuppressGameHitSound and App.Features.shouldSuppressGameHitSound(self) then
@@ -40456,126 +40641,102 @@ do
             return forward(...)
         end
 
-        if method == "FireServer" and self == bullethitremote and App.Features.markLocalHitTarget then
+        if method == "FireServer" and isBulletHitRemote(self) and App.Features.markLocalHitTarget then
             local actualTarget = select(2, ...)
             if typeof(actualTarget) == "Instance" and actualTarget:IsA("BasePart") then
                 pcall(App.Features.markLocalHitTarget, actualTarget, 1.0)
             end
         end
 
-        -- Weapon remotes must remain byte-for-byte pass-through unless Silent
-        -- Aim is explicitly enabled. SA Wallbang/Wall Check/Tracers are options
-        -- only; they must never alter normal firing while the master SA toggle is off.
-        if method == "FireServer"
-            and (self == firegunremote or self == bullethitremote)
-            and App.State.settings.rageSilentAim ~= true then
-            return forward(...)
-        end
-
-        if App.State.execState.isSimpleMode then
-            return forward(...)
-        end
-        if method ~= "Fire" and method ~= "FireServer" then
-            return forward(...)
-        end
+        if App.State.execState.isSimpleMode then return forward(...) end
+        if method ~= "Fire" and method ~= "FireServer" then return forward(...) end
 
         if App.State.settings.rageGuidedRocketMods and self == firebindable_hook and method == "Fire" then
             local args = table.pack(...)
             local rargs = args[2]
             if type(rargs) == "table" and type(rargs.Settings) == "table" then
-                local s = {}
-                for k, v in pairs(rargs.Settings) do s[k] = v end
-
-                if s.TurnSpeed ~= nil then s.TurnSpeed = 1 end
-                if s.WireTurnSpeed ~= nil then s.WireTurnSpeed = 1 end
-                if s.ActivateDistance ~= nil then s.ActivateDistance = 0 end
-
-                if s.velocity ~= nil then s.velocity = 1200 end
-                if s.CloseVelocity ~= nil then s.CloseVelocity = 1200 end
-
-                if s.Acceleration ~= nil then s.Acceleration = 500 end
-                if s.gravity ~= nil then s.gravity = Vector3.zero end
-
-                rargs.Settings = s
+                local settingsCopy = {}
+                for k, v in pairs(rargs.Settings) do settingsCopy[k] = v end
+                if settingsCopy.TurnSpeed ~= nil then settingsCopy.TurnSpeed = 1 end
+                if settingsCopy.WireTurnSpeed ~= nil then settingsCopy.WireTurnSpeed = 1 end
+                if settingsCopy.ActivateDistance ~= nil then settingsCopy.ActivateDistance = 0 end
+                if settingsCopy.velocity ~= nil then settingsCopy.velocity = 1200 end
+                if settingsCopy.CloseVelocity ~= nil then settingsCopy.CloseVelocity = 1200 end
+                if settingsCopy.Acceleration ~= nil then settingsCopy.Acceleration = 500 end
+                if settingsCopy.gravity ~= nil then settingsCopy.gravity = Vector3.zero end
+                rargs.Settings = settingsCopy
             end
             return forward(table.unpack(args, 1, args.n))
         end
 
         if App.State.settings.rageGuidedRocketMods and self == hithremote_hook and method == "FireServer" then
             local args = table.pack(...)
-            local t = args[1]
-            if type(t) == "table" and typeof(t.Target) == "Instance" then
-                local tgt, pos = t.Target, nil
-                if tgt:IsA("BasePart") then
-                    pos = tgt.Position
-                elseif tgt:IsA("Model") then
-                    local part = tgt:FindFirstChild("HumanoidRootPart") or tgt.PrimaryPart
-                    pos = part and part.Position or tgt:GetPivot().Position
+            local targetData = args[1]
+            if type(targetData) == "table" and typeof(targetData.Target) == "Instance" then
+                local target, position = targetData.Target, nil
+                if target:IsA("BasePart") then
+                    position = target.Position
+                elseif target:IsA("Model") then
+                    local part = target:FindFirstChild("HumanoidRootPart") or target.PrimaryPart
+                    position = part and part.Position or target:GetPivot().Position
                 end
-                if pos then t.Position = pos end
+                if position then targetData.Position = position end
             end
             return forward(table.unpack(args, 1, args.n))
         end
 
         if App.State.settings.rageSilentAim and method == "FireServer" then
-            if self == firegunremote then
+            if isFireGunRemote(self) then
                 local args = table.pack(...)
-                local okT, tgt = pcall(getSilentAimTarget)
-                if not okT then tgt = nil end
-                saTarget = tgt
+                local okTarget, target = pcall(getSilentAimTarget)
+                if not okTarget then target = nil end
+                saTarget = target
                 saTime = os.clock()
-                if tgt and tgt.Parent then
-                    local cam = App.State.Camera or workspace.CurrentCamera
-                    local origin = tovec3(args[4]) or (cam and cam.CFrame.Position) or Vector3.zero
-                    local delta = tgt.Position - origin
-                    local dir = delta.Magnitude > 0 and delta.Unit or Vector3.new(0, 0, 1)
+                if target and target.Parent then
+                    local camera = App.State.Camera or workspace.CurrentCamera
+                    local origin = tovec3(args[4]) or (camera and camera.CFrame.Position) or Vector3.zero
+                    local delta = target.Position - origin
+                    local direction = delta.Magnitude > 0 and delta.Unit or Vector3.new(0, 0, 1)
                     if type(args[1]) == "table" then
-                        local nd = {}
+                        local newDirections = {}
                         for i = 1, math.max(#args[1], 1) do
-                            nd[i] = vecCreate(dir.X, dir.Y, dir.Z)
+                            newDirections[i] = vecCreate(direction.X, direction.Y, direction.Z)
                         end
-                        args[1] = nd
+                        args[1] = newDirections
                     end
                     return forward(table.unpack(args, 1, args.n))
                 end
                 return forward(table.unpack(args, 1, args.n))
-            elseif self == bullethitremote and saTarget and saTarget.Parent and os.clock() - saTime < 3 then
+            elseif isBulletHitRemote(self) and saTarget and saTarget.Parent and os.clock() - saTime < 3 then
                 local args = table.pack(...)
-                -- Silent Aim may only rewrite hits that already target a character.
-                -- Static world targets (for example Essentials.Shield.Dome) must
-                -- pass through unchanged, otherwise shield hits get redirected.
                 local originalHit = args[2]
                 local originalModel = (typeof(originalHit) == "Instance" and originalHit:IsA("BasePart"))
                     and originalHit:FindFirstAncestorOfClass("Model") or nil
                 local originalHumanoid = originalModel and originalModel:FindFirstChildOfClass("Humanoid") or nil
-                if not originalHumanoid then
-                    return forward(table.unpack(args, 1, args.n))
-                end
-                local head = saTarget
-                local hp = head.Position
-                local cam = App.State.Camera or workspace.CurrentCamera
-                local origin = (cam and cam.CFrame.Position) or Vector3.zero
+                if not originalHumanoid then return forward(table.unpack(args, 1, args.n)) end
+
+                local targetHead = saTarget
+                local hitPosition = targetHead.Position
+                local camera = App.State.Camera or workspace.CurrentCamera
+                local origin = (camera and camera.CFrame.Position) or Vector3.zero
                 if type(args[4]) == "table" and args[4][1] and args[4][1][1] then
                     origin = tovec3(args[4][1][1]) or origin
                 end
-                local delta = hp - origin
-                local dist = delta.Magnitude
-                local dir = dist > 0 and delta.Unit or Vector3.new(0, 0, 1)
-                -- Preserve the pre-release BulletHit path protocol: the first
-                -- sample starts at the muzzle with t=0; the second ends at the
-                -- target and carries the projectile travel time.
+                local delta = hitPosition - origin
+                local distance = delta.Magnitude
+                local direction = distance > 0 and delta.Unit or Vector3.new(0, 0, 1)
                 local rawSpeed = type(args[6]) == "table" and tonumber(args[6].BSpeed) or nil
                 local bulletSpeed = (rawSpeed and rawSpeed > 0) and rawSpeed or 2500
-                local travelTime = dist / bulletSpeed
-                args[2] = head
-                args[3] = vecCreate(hp.X, hp.Y, hp.Z)
+                local travelTime = distance / bulletSpeed
+
+                args[2] = targetHead
+                args[3] = vecCreate(hitPosition.X, hitPosition.Y, hitPosition.Z)
                 args[4] = {
-                    { vecCreate(origin.X, origin.Y, origin.Z), vecCreate(dir.X, dir.Y, dir.Z), 0 },
-                    { vecCreate(hp.X, hp.Y, hp.Z), vecCreate(dir.X, dir.Y, dir.Z), travelTime },
+                    { vecCreate(origin.X, origin.Y, origin.Z), vecCreate(direction.X, direction.Y, direction.Z), 0 },
+                    { vecCreate(hitPosition.X, hitPosition.Y, hitPosition.Z), vecCreate(direction.X, direction.Y, direction.Z), travelTime },
                 }
                 args[5] = vecCreate(0, 1, 0)
-
-                pcall(createBeamTracer, origin, hp, Color3.fromRGB(125, 120, 255))
+                pcall(createBeamTracer, origin, hitPosition, Color3.fromRGB(125, 120, 255))
                 return forward(table.unpack(args, 1, args.n))
             end
         end
@@ -41497,7 +41658,7 @@ do
                                         local dist = ((myRoot :: any).Position - (targetPart :: any).Position).Magnitude
                                         if dist <= 2500 then
                                             shootTarget(targetPart)
-                                            task.wait(App.State.settings.rageRaygun == true and 0.015 or 0.02)
+                                            task.wait(0.01)
                                         end
                                     end
                                 end
@@ -42022,65 +42183,70 @@ App.Modules.run("features/gun_shield_aura", function(modScope)
     end
 
     local function getDomeTarget(tycoon)
-        if not tycoon then return nil, nil end
+        if not tycoon then return nil, nil, nil end
         local essentials = tycoon:FindFirstChild("Essentials") or tycoon:FindFirstChild("essentials")
         local shield = essentials and (essentials:FindFirstChild("Shield") or essentials:FindFirstChild("shield"))
-        if not shield then return nil, nil end
+        if not shield then return nil, nil, nil end
 
         local dome = shield:FindFirstChild("Dome") or shield:FindFirstChild("dome")
             or shield:FindFirstChild("Dome", true) or shield:FindFirstChild("dome", true)
-        if not dome then return nil, nil end
+        if not dome then return nil, nil, nil end
 
-        -- If Dome itself is a physical part, it is the authoritative target.
+        -- A BasePart named Dome is the exact authoritative instance from the
+        -- game's hierarchy. Do not replace it with a nearby base component.
         if dome:IsA("BasePart") then
-            return dome, dome.Position
+            return dome, dome.Position, dome
         end
 
         local parts = {}
         local okParts, descendants = pcall(function() return dome:GetDescendants() end)
-        if not okParts or type(descendants) ~= "table" then return nil, nil end
+        if not okParts or type(descendants) ~= "table" then return nil, nil, dome end
         for _, descendant in ipairs(descendants) do
-            if descendant:IsA("BasePart") then
-                parts[#parts + 1] = descendant
-            end
+            if descendant:IsA("BasePart") then parts[#parts + 1] = descendant end
         end
-        if #parts == 0 then return nil, nil end
+        if #parts == 0 then return nil, nil, dome end
 
-        local namedDomeParts, visibleParts = {}, {}
+        local hitboxParts, primaryParts, namedDomeParts, visibleParts, fallbackParts = {}, {}, {}, {}, {}
+        local primaryPart = dome:IsA("Model") and dome.PrimaryPart or nil
         for _, part in ipairs(parts) do
             local name = string.lower(tostring(part.Name))
+            local isHitbox = string.find(name, "hitbox", 1, true)
+                or string.find(name, "collision", 1, true)
+                or string.find(name, "shieldhit", 1, true)
             local helperPart = string.find(name, "root", 1, true)
-                or string.find(name, "hitbox", 1, true)
                 or string.find(name, "base", 1, true)
                 or string.find(name, "pivot", 1, true)
                 or string.find(name, "platform", 1, true)
                 or string.find(name, "floor", 1, true)
-            if not helperPart and part.Transparency < 0.95 and part.Size.Magnitude >= 0.5 then
-                visibleParts[#visibleParts + 1] = part
-                if string.find(name, "dome", 1, true) or string.find(name, "shield", 1, true) then
-                    namedDomeParts[#namedDomeParts + 1] = part
+            if part.Size.Magnitude >= 0.5 then
+                if isHitbox then
+                    -- An explicitly named collision part is more likely to be
+                    -- the server-recognized shield target than its visual mesh.
+                    hitboxParts[#hitboxParts + 1] = part
+                elseif not helperPart then
+                    fallbackParts[#fallbackParts + 1] = part
+                    if part == primaryPart then primaryParts[#primaryParts + 1] = part end
+                    if string.find(name, "dome", 1, true) or string.find(name, "shield", 1, true) then
+                        namedDomeParts[#namedDomeParts + 1] = part
+                    end
+                    if part.Transparency < 0.95 then visibleParts[#visibleParts + 1] = part end
                 end
             end
         end
 
-        local candidates = (#namedDomeParts > 0) and namedDomeParts or visibleParts
-        if #candidates == 0 then
-            -- Some shield meshes are intentionally transparent. Keep a last-resort
-            -- fallback, but still reject obvious base/pivot helper parts.
-            for _, part in ipairs(parts) do
-                local name = string.lower(tostring(part.Name))
-                local helperPart = string.find(name, "root", 1, true)
-                    or string.find(name, "hitbox", 1, true)
-                    or string.find(name, "base", 1, true)
-                    or string.find(name, "pivot", 1, true)
-                    or string.find(name, "platform", 1, true)
-                    or string.find(name, "floor", 1, true)
-                if not helperPart and part.Size.Magnitude >= 0.5 then
-                    candidates[#candidates + 1] = part
-                end
-            end
+        local candidates
+        if #hitboxParts > 0 then
+            candidates = hitboxParts
+        elseif #primaryParts > 0 then
+            candidates = primaryParts
+        elseif #namedDomeParts > 0 then
+            candidates = namedDomeParts
+        elseif #visibleParts > 0 then
+            candidates = visibleParts
+        else
+            candidates = fallbackParts
         end
-        if #candidates == 0 then return nil, nil end
+        if #candidates == 0 then return nil, nil, dome end
 
         table.sort(candidates, function(a, b)
             if a.Position.Y == b.Position.Y then
@@ -42089,7 +42255,8 @@ App.Modules.run("features/gun_shield_aura", function(modScope)
             return a.Position.Y > b.Position.Y
         end)
         local targetPart = candidates[1]
-        return targetPart, targetPart.Position
+        if not targetPart:IsDescendantOf(dome) then return nil, nil, dome end
+        return targetPart, targetPart.Position, dome
     end
 
     local function fireAtDome(tool, visualModel, dome, hitPosition)
@@ -42165,22 +42332,25 @@ App.Modules.run("features/gun_shield_aura", function(modScope)
                         -- a selected player/team only that player's base is targeted.
                         if not ownBaseMatch
                             and App.Utilities.isBlackListTargetBase(tycoonTeam, owner, tycoon) then
-                            local dome, domeHitPosition = getDomeTarget(tycoon)
+                            local dome, domeHitPosition, domeRoot = getDomeTarget(tycoon)
                             if dome and domeHitPosition then
-                                local targetPath = "unknown"
-                                pcall(function() targetPath = dome:GetFullName() end)
-                                if loggedDomeTargets[tycoon] ~= targetPath then
-                                    loggedDomeTargets[tycoon] = targetPath
-                                    warn(string.format("[gun shield aura] target=%s position=(%.1f, %.1f, %.1f)",
-                                        targetPath, domeHitPosition.X, domeHitPosition.Y, domeHitPosition.Z))
+                                local targetPath, shieldPath, targetClass = "unknown", "unknown", "unknown"
+                                pcall(function() targetPath = dome:GetFullName(); targetClass = dome.ClassName end)
+                                pcall(function() if domeRoot then shieldPath = domeRoot:GetFullName() end end)
+                                local diagnosticKey = shieldPath .. "|" .. targetPath
+                                if loggedDomeTargets[tycoon] ~= diagnosticKey then
+                                    loggedDomeTargets[tycoon] = diagnosticKey
+                                    warn(string.format("[gun shield aura] tycoon=%s shield=%s target=%s class=%s position=(%.1f, %.1f, %.1f)",
+                                        tycoon:GetFullName(), shieldPath, targetPath, targetClass,
+                                        domeHitPosition.X, domeHitPosition.Y, domeHitPosition.Z))
                                 end
                                 fireAtDome(tool, visualModel, dome, domeHitPosition)
-                                task.wait(0.02)
+                                task.wait(0.01)
                             end
                         end
                     end
                 end
-                task.wait(0.03)
+                task.wait(0.01)
             else
                 task.wait(0.3)
             end
