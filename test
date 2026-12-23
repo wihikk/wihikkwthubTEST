@@ -1,5 +1,9 @@
-local SCRIPT_VERSION = "v2.1 beta 28"
+-- v2.1 beta 29
+local SCRIPT_VERSION = "v2.1 beta 29"
 
+-- Auto Execute is a user-level preference, not a config-owned toggle. A separate
+-- state file prevents an old config containing autoExecute=true from silently
+-- re-enabling it after the user has manually switched it off.
 local AUTO_EXEC_PREF_FILE = "wt_hub_autoexec_state.txt"
 local function readAutoExecPreference()
     if type(isfile) ~= "function" or type(readfile) ~= "function" then return nil end
@@ -40498,116 +40502,143 @@ do
     local vecCreate = (vector and vector.create) or Vector3.new
 
     if hookmetamethod and newcclosure and getnamecallmethod and checkcaller then
-        -- Protocol 5 is a stable dispatcher: the installed __namecall wrapper
-        -- captures no App/settings/module state. All generation-specific behavior
-        -- lives in hookBox.handler, which is replaced on each script reload.
-        local previousHookBox = sharedEnv.__PS_NamecallBox
-        local legacyV4Box = sharedEnv.__PS_NamecallBox_v4
-        local hookBox = sharedEnv.__PS_NamecallBox_v5
-        if type(hookBox) ~= "table" or (hookBox.installed and hookBox.wrapperVersion ~= 5) then
-            if type(hookBox) == "table" then
-                hookBox.handler = nil
-                hookBox.ownerToken = nil
-            end
-            hookBox = {}
-            sharedEnv.__PS_NamecallBox_v5 = hookBox
-        end
-        if type(previousHookBox) == "table" and previousHookBox ~= hookBox then
-            previousHookBox.handler = nil
-            previousHookBox.ownerToken = nil
-        end
-        if type(legacyV4Box) == "table" and legacyV4Box ~= hookBox then
-            legacyV4Box.handler = nil
-            legacyV4Box.ownerToken = nil
-        end
-        sharedEnv.__PS_NamecallBox = hookBox
-        activeHookBox = hookBox
-        hookBox.handler = nil
-        hookBox.ownerToken = myHookToken
+    -- beta28's Protocol 5 wrapper remains installed at the top of the hook chain.
+    -- Keep it permanently transparent and reuse the older Protocol 4 dispatcher,
+    -- which has a strict fast path for ordinary FireServer calls.
+    local protocol5Box = sharedEnv.__PS_NamecallBox_v5
+    if type(protocol5Box) == "table" then
+        protocol5Box.handler = nil
+        protocol5Box.ownerToken = nil
+    end
 
-        local function isGunFireRemote(instance)
-            if instance == firegunremote or instance == bullethitremote then return true end
-            if typeof(instance) ~= "Instance" then return false end
-            local ok, result = pcall(function()
-                return instance:IsA("RemoteEvent")
-                    and instance.Parent == bfs_hook
-                    and (instance.Name == "FireGun" or instance.Name == "BulletHit")
-            end)
-            return ok and result == true
-        end
+    -- Protocol 4 uses a self-bound forwarder. The handler no longer needs to
+    -- guess whether hookmetamethod returned a raw __namecall or a bound wrapper.
+    -- Older wrappers are left installed but their handlers are detached, making
+    -- them transparent pass-through layers underneath this one.
+    local previousHookBox = sharedEnv.__PS_NamecallBox
+    if type(previousHookBox) == "table" and previousHookBox.installed
+        and previousHookBox.wrapperVersion ~= 4 then
+        previousHookBox.handler = nil
+        previousHookBox.ownerToken = nil
+    end
 
-        local function isFireGunRemote(instance)
-            if instance == firegunremote then return true end
-            if typeof(instance) ~= "Instance" then return false end
-            local ok, result = pcall(function()
-                return instance:IsA("RemoteEvent")
-                    and instance.Parent == bfs_hook
-                    and instance.Name == "FireGun"
-            end)
-            return ok and result == true
+    local hookBox = sharedEnv.__PS_NamecallBox_v4
+    if type(hookBox) ~= "table" or (hookBox.installed and hookBox.wrapperVersion ~= 4) then
+        if type(hookBox) == "table" then
+            hookBox.handler = nil
+            hookBox.ownerToken = nil
         end
+        hookBox = {}
+        sharedEnv.__PS_NamecallBox_v4 = hookBox
+    end
+    sharedEnv.__PS_NamecallBox = hookBox
+    activeHookBox = hookBox
+    hookBox.handler = nil
+    hookBox.ownerToken = myHookToken
 
-        local function isBulletHitRemote(instance)
-            if instance == bullethitremote then return true end
-            if typeof(instance) ~= "Instance" then return false end
-            local ok, result = pcall(function()
-                return instance:IsA("RemoteEvent")
-                    and instance.Parent == bfs_hook
-                    and instance.Name == "BulletHit"
-            end)
-            return ok and result == true
-        end
+    local function isGunFireRemote(instance)
+        if instance == firegunremote or instance == bullethitremote then return true end
+        if typeof(instance) ~= "Instance" then return false end
+        local ok, result = pcall(function()
+            return instance:IsA("RemoteEvent")
+                and instance.Parent == bfs_hook
+                and (instance.Name == "FireGun" or instance.Name == "BulletHit")
+        end)
+        return ok and result == true
+    end
 
-        if not hookBox.installed then
-            local okInstall, installedResult = pcall(function()
-                local origNc
-                origNc = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
-                    local okMethod, method = pcall(getnamecallmethod)
-                    if not okMethod then return origNc(self, ...) end
-                    if method ~= "FireServer" and method ~= "Fire"
-                        and method ~= "Play" and method ~= "Resume" and method ~= "PlayLocalSound" then
+    local function isFireGunRemote(instance)
+        if instance == firegunremote then return true end
+        if typeof(instance) ~= "Instance" then return false end
+        local ok, result = pcall(function()
+            return instance:IsA("RemoteEvent")
+                and instance.Parent == bfs_hook
+                and instance.Name == "FireGun"
+        end)
+        return ok and result == true
+    end
+
+    local function isBulletHitRemote(instance)
+        if instance == bullethitremote then return true end
+        if typeof(instance) ~= "Instance" then return false end
+        local ok, result = pcall(function()
+            return instance:IsA("RemoteEvent")
+                and instance.Parent == bfs_hook
+                and instance.Name == "BulletHit"
+        end)
+        return ok and result == true
+    end
+
+    if not hookBox.installed then
+        local okInstall, installedResult = pcall(function()
+            local origNc
+            origNc = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+                local okMethod, method = pcall(getnamecallmethod)
+                if not okMethod then return origNc(self, ...) end
+
+                -- Every FireServer call is passed straight through unless one
+                -- of the two features that genuinely needs interception is on:
+                -- Silent Aim for the gun remotes, or Guided Rocket Mods for its
+                -- own rocket remote. This protects ordinary weapon damage even
+                -- when remote instances were recreated after the hook was made.
+                if method == "FireServer" then
+                    local silentAimNeedsHook = App.State.settings.rageSilentAim == true
+                        and isGunFireRemote(self)
+                    local guidedRocketNeedsHook = App.State.settings.rageGuidedRocketMods == true
+                        and self == hithremote_hook
+                    if not silentAimNeedsHook and not guidedRocketNeedsHook then
                         return origNc(self, ...)
                     end
-
-                    -- The runtime guard is required because the handler is nil while
-                    -- a generation is swapping. The explicit any cast avoids Luau's
-                    -- false-positive NotCallable inference from that nil initializer.
-                    local handlerValue: any = hookBox.handler
-                    if type(handlerValue) ~= "function" then return origNc(self, ...) end
-
-                    local callArgs = table.pack(...)
-                    local originalWasCalled = false
-                    local function callOriginal(...)
-                        originalWasCalled = true
+                elseif method == "Fire" then
+                    if not (App.State.settings.rageGuidedRocketMods == true and self == firebindable_hook) then
                         return origNc(self, ...)
                     end
-                    local dispatched = table.pack(pcall(function()
-                        return handlerValue(callOriginal, self, table.unpack(callArgs, 1, callArgs.n))
-                    end))
-                    if not dispatched[1] then
-                        local targetName = "?"
-                        pcall(function()
-                            if typeof(self) == "Instance" then targetName = self:GetFullName() end
-                        end)
-                        warn(string.format(
-                            "[namecall] handler error: method=%s target=%s originalCalled=%s error=%s",
-                            tostring(method), tostring(targetName), tostring(originalWasCalled), tostring(dispatched[2])
-                        ))
-                        -- If the handler called the original and then failed, rethrow
-                        -- rather than sending the same remote twice.
-                        if originalWasCalled then error(dispatched[2], 0) end
-                        return callOriginal(table.unpack(callArgs, 1, callArgs.n))
-                    end
-                    return table.unpack(dispatched, 2, dispatched.n)
+                elseif method == "Play" or method == "Resume" or method == "PlayLocalSound" then
+                    if App.State.settings.hitSound == "none" then return origNc(self, ...) end
+                else
+                    return origNc(self, ...)
+                end
+
+                local handler = hookBox.handler
+                if type(handler) ~= "function" then return origNc(self, ...) end
+
+                local callArgs = table.pack(...)
+                local originalWasCalled = false
+                local function callOriginal(...)
+                    originalWasCalled = true
+                    return origNc(self, ...)
+                end
+                local dispatched = table.pack(pcall(function()
+                    return handler(callOriginal, self, table.unpack(callArgs, 1, callArgs.n))
                 end))
-                return origNc
-            end)
-            hookBox.installed = okInstall and type(installedResult) == "function"
-            if hookBox.installed then hookBox.wrapperVersion = 5 end
-            if not okInstall then
-                warn("[namecall] hook installation failed: " .. tostring(installedResult))
-            end
+
+                if not dispatched[1] then
+                    local targetName = "?"
+                    pcall(function()
+                        if typeof(self) == "Instance" then targetName = self:GetFullName() end
+                    end)
+                    warn(string.format(
+                        "[namecall] handler error: method=%s target=%s originalCalled=%s error=%s",
+                        tostring(method), tostring(targetName), tostring(originalWasCalled), tostring(dispatched[2])
+                    ))
+                    -- Never send a RemoteEvent twice if the original call itself
+                    -- was the source of the exception.
+                    if originalWasCalled then error(dispatched[2], 0) end
+                    return callOriginal(table.unpack(callArgs, 1, callArgs.n))
+                end
+                return table.unpack(dispatched, 2, dispatched.n)
+            end))
+            return origNc
+        end)
+        hookBox.installed = okInstall and type(installedResult) == "function"
+        if hookBox.installed then hookBox.wrapperVersion = 4 end
+        if not okInstall then
+            warn("[namecall] hook installation failed: " .. tostring(installedResult))
         end
+    end
+
+    hookBox.dispatchMode = "selective-fireserver-bypass"
+    print("[namecall] normal FireServer calls bypass feature handler while Silent Aim is off")
 
     hookBox.handler = function(oldnc, self, ...)
         -- Protocol 4 passes a forwarder already bound to this namecall's self.
