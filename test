@@ -1,5 +1,5 @@
--- v2.1 beta 34
-local SCRIPT_VERSION = "v2.1 beta 34"
+-- v2.1 beta 38
+local SCRIPT_VERSION = "v2.1 beta 38"
 
 -- Auto Execute is a user-level preference, not a config-owned toggle. A separate
 -- state file prevents an old config containing autoExecute=true from silently
@@ -873,6 +873,13 @@ local function spawnSupervised(name, fn, opts)
         local firstErr = nil
         local stopReason = "normal_exit"
         while isCurrentGen() and not handle.cancelled do
+            if string.sub(tostring(name), 1, 9) == "autofarm#" then
+                while isCurrentGen() and not handle.cancelled and App.State.isScriptActive
+                    and App.State.isAutoTeamReady and not App.State.isAutoTeamReady() do
+                    task.wait(0.15)
+                end
+                if handle.cancelled or not isCurrentGen() then break end
+            end
             local runStart = os.clock()
             local ok, err = xpcall(function() return fn(handle) end, function(e)
                 return (debug and debug.traceback) and debug.traceback(tostring(e), 2) or tostring(e)
@@ -1262,7 +1269,17 @@ App.State.execState.isFriend = function(plr, onResolved)
     es.friendInFlight[uid] = true
     es.friendRetryAt[uid] = os.clock() + 30
     task.spawn(function()
-        local ok, res = pcall(function() local _lp: any = App.State.LocalPlayer; return (type(_lp.IsFriendsWithAsync) == "function" and _lp:IsFriendsWithAsync(uid) or _lp["IsFriendsWith"](_lp, uid)) end)
+        local ok, res = pcall(function()
+            local _lp: any = App.State.LocalPlayer
+            if type(_lp.IsFriendsWithAsync) == "function" then
+                return _lp:IsFriendsWithAsync(uid)
+            end
+            local legacyCheck = _lp["IsFriendsWith"]
+            if type(legacyCheck) == "function" then
+                return legacyCheck(_lp, uid)
+            end
+            error("no supported friend-check API")
+        end)
         es.friendInFlight[uid] = nil
         if not isCurrentGen() then
             if es.friendCallbacks then es.friendCallbacks[uid] = nil end
@@ -1284,6 +1301,102 @@ App.State.execState.isFriend = function(plr, onResolved)
         end
     end)
     return false
+end
+
+-- A combat target is eligible only after the asynchronous friends check has
+-- positively resolved it as a non-friend. Unknown/error states fail closed.
+App.Features.isConfirmedNonFriendPlayer = function(plr)
+    if not plr or plr == App.State.LocalPlayer then return false end
+    local uid = tonumber(plr.UserId)
+    if not uid or uid <= 0 then return false end
+    local execState = App.State.execState
+    local cached = execState.friendCache and execState.friendCache[uid]
+    if cached == nil and type(execState.isFriend) == "function" then
+        pcall(execState.isFriend, plr)
+        cached = execState.friendCache and execState.friendCache[uid]
+    end
+    return cached == false
+end
+
+App.Features.isFriendOwnedTycoon = function(tycoon, ownerValue, teamValue)
+    if not tycoon then return false end
+    local function norm(value)
+        if typeof(value) == "Instance" then
+            local okName, name = pcall(function() return value.Name end)
+            if okName then return string.lower(tostring(name or "")) end
+        end
+        return string.lower((tostring(value or ""):gsub("^%s*(.-)%s*$", "%1")))
+    end
+    local ownerKey = norm(ownerValue)
+    local teamKey = norm(teamValue)
+    local tycoonKey = norm(tycoon.Name)
+    for _, player in ipairs(App.Services.Players:GetPlayers()) do
+        if player ~= App.State.LocalPlayer then
+            local playerName = norm(player.Name)
+            local displayName = norm(player.DisplayName)
+            local userId = tostring(player.UserId or "")
+            local playerTeam = player.Team and norm(player.Team.Name) or ""
+            local matchesOwner = ownerKey ~= "" and (ownerKey == playerName or ownerKey == displayName or ownerKey == userId)
+            local matchesTeam = (teamKey ~= "" and playerTeam ~= "" and teamKey == playerTeam)
+                or (tycoonKey ~= "" and playerTeam ~= "" and tycoonKey == playerTeam)
+            if matchesOwner or matchesTeam then
+                local uid = tonumber(player.UserId)
+                local cached = uid and App.State.execState.friendCache and App.State.execState.friendCache[uid] or nil
+                if cached == true then return true end
+                if cached == nil then
+                    if type(App.State.execState.isFriend) == "function" then
+                        pcall(App.State.execState.isFriend, player)
+                    end
+                    -- Unknown friend state is treated as protected until resolved.
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+-- Auto farm workers remain dormant while the local Team is nil/Loading. Every
+-- transition to a real team starts a fresh five-second stabilization window.
+App.State.autoTeamGate = App.State.autoTeamGate or { team = nil, readyAt = nil, lastName = "Loading" }
+local function isLoadingTeamObject(team)
+    if team == nil then return true end
+    local name = ""
+    pcall(function() name = tostring(team.Name or "") end)
+    name = string.lower((name:gsub("^%s*(.-)%s*$", "%1")))
+    return name == "" or name == "loading"
+end
+local function updateAutoTeamGate(team, reason)
+    local gate = App.State.autoTeamGate
+    gate.team = team
+    if isLoadingTeamObject(team) then
+        gate.readyAt = nil
+        gate.lastName = "Loading"
+        if App.State.debugFarm then print("[auto-team] waiting for non-Loading team") end
+    else
+        local name = "Unknown"
+        pcall(function() name = tostring(team.Name or "Unknown") end)
+        gate.lastName = name
+        gate.readyAt = os.clock() + 5
+        if App.State.debugFarm then print(string.format("[auto-team] team=%s; autos start in 5s (%s)", name, tostring(reason or "team-change"))) end
+    end
+end
+local initialAutoTeam = App.State.LocalPlayer and App.State.LocalPlayer.Team or nil
+updateAutoTeamGate(initialAutoTeam, "startup")
+App.State.isAutoTeamReady = function()
+    local lp = App.State.LocalPlayer
+    local currentTeam = lp and lp.Team or nil
+    local gate = App.State.autoTeamGate
+    if currentTeam ~= gate.team then
+        updateAutoTeamGate(currentTeam, "observed-change")
+    end
+    if isLoadingTeamObject(currentTeam) or type(gate.readyAt) ~= "number" then return false end
+    return os.clock() >= gate.readyAt
+end
+if App.State.LocalPlayer then
+    table.insert(App.State.scriptConnections, App.State.LocalPlayer:GetPropertyChangedSignal("Team"):Connect(function()
+        updateAutoTeamGate(App.State.LocalPlayer and App.State.LocalPlayer.Team or nil, "Team-property")
+    end))
 end
 App.State.execState.mobileScale = App.State.execState.isMobile and math.clamp(math.min(App.State.Camera.ViewportSize.X / 740, App.State.Camera.ViewportSize.Y / 680), 0.45, 0.85) or 1
 App.State.execState.triggerPrompt = function(prompt, extraHold)
@@ -3209,219 +3322,91 @@ local function isAutoStealProtected(teamName, ownerName, itemPosition)
 end
 App.Features.isAutoStealProtected = isAutoStealProtected
 
-App.Features.createNearbyCheckContext = function(ignorePlayer, referencePosition)
-    local localPlayer = App.State.LocalPlayer
-    local localChar = localPlayer and localPlayer.Character
-    local localRoot = localChar and localChar:FindFirstChild("HumanoidRootPart")
-    local localRootPosition = typeof(referencePosition) == "Vector3"
-        and referencePosition or (localRoot and localRoot.Position or nil)
-    local context = {
-        localPlayer = localPlayer,
+-- Nearby-player detection is deliberately distance-only.
+-- The former implementation mixed target distance, distance from the local player,
+-- long-range line-of-sight checks (up to 1200 studs), and cached context flags.
+-- Those rules caused distant false positives and LOS-based close-range false negatives.
+local AUTO_PLAYER_NEARBY_RADIUS = 50
+
+-- Kept as a lightweight compatibility context for existing Auto workers.
+-- Player positions are refreshed by isPlayerNearby on every check; no stale
+-- forceBlocked value or snapshot of old player positions is stored here.
+App.Features.createNearbyCheckContext = function(ignorePlayer, _referencePosition)
+    return {
         ignorePlayer = ignorePlayer,
-        localCharacter = localChar,
-        localRootPosition = localRootPosition,
-        players = {},
-        forceBlocked = false,
-        rayParams = RaycastParams.new(),
+        createdAt = os.clock(),
     }
-    context.rayParams.FilterType = Enum.RaycastFilterType.Exclude
-    context.rayParams.IgnoreWater = true
-    for _, player in ipairs(App.Services.Players:GetPlayers()) do
-        if player ~= ignorePlayer and player ~= localPlayer then
-            local ignoredFriend = App.State.settings.ignoreFriendsNearby == true
+end
+
+local function getPlayerDistanceToPoint(character, humanoid, targetPosition)
+    if not character or not character.Parent then return math.huge end
+    if humanoid and humanoid.Health <= 0 then return math.huge end
+
+    local nearestDistance = math.huge
+    local seenParts = {}
+    local function considerPart(part)
+        if not part or not part:IsA("BasePart") or not part.Parent or seenParts[part] then return end
+        seenParts[part] = true
+        local distance = (part.Position - targetPosition).Magnitude
+        if distance < nearestDistance then
+            nearestDistance = distance
+        end
+    end
+
+    -- Use both the avatar root and the actual seat position. In vehicles these
+    -- can differ enough that checking only HumanoidRootPart misses a passenger.
+    considerPart(character:FindFirstChild("HumanoidRootPart"))
+    if humanoid then
+        considerPart(humanoid.RootPart)
+        considerPart(humanoid.SeatPart)
+    end
+    if nearestDistance == math.huge then
+        considerPart(character.PrimaryPart)
+        considerPart(character:FindFirstChild("Head"))
+        considerPart(character:FindFirstChild("UpperTorso"))
+        considerPart(character:FindFirstChild("Torso"))
+    end
+    if nearestDistance == math.huge then
+        local okPivot, pivot = pcall(function()
+            return character:GetPivot()
+        end)
+        if okPivot then
+            nearestDistance = (pivot.Position - targetPosition).Magnitude
+        end
+    end
+    return nearestDistance
+end
+
+App.Features.isPlayerNearby = function(pos, maxDist, ignorePlayer, _checkLOS, _targetModel, _context)
+    if typeof(pos) ~= "Vector3" then return false end
+
+    local playersService = App.Services and App.Services.Players
+    if not playersService then return false end
+
+    -- Callers historically pass 200 for a broad search. Clamp that value to a
+    -- genuinely nearby radius so distant players do not suppress every Auto task.
+    local requestedRadius = tonumber(maxDist)
+    local radius = AUTO_PLAYER_NEARBY_RADIUS
+    if requestedRadius ~= nil then
+        if requestedRadius <= 0 then return false end
+        radius = math.min(requestedRadius, AUTO_PLAYER_NEARBY_RADIUS)
+    end
+    if radius <= 0 then return false end
+
+    local localPlayer = App.State.LocalPlayer
+    local settings = App.State.settings
+    for _, player in ipairs(playersService:GetPlayers()) do
+        if player ~= localPlayer and player ~= ignorePlayer and player.Parent then
+            local ignoredFriend = settings and settings.ignoreFriendsNearby == true
                 and App.Features.queueNearbyFriendLookup(player, false)
             if not ignoredFriend then
                 local character = player.Character
-                local root = character and character:FindFirstChild("HumanoidRootPart")
-                local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-                if root and humanoid and humanoid.Health > 0 then
-                    local seat = humanoid.SeatPart
-                    local distanceFromUs = localRootPosition and ((root :: any).Position - localRootPosition).Magnitude or math.huge
-                    if distanceFromUs <= 150 then context.forceBlocked = true end
-                    context.players[#context.players + 1] = {
-                        player = player,
-                        character = character,
-                        root = root,
-                        humanoid = humanoid,
-                        seat = seat,
-                        eyePart = character:FindFirstChild("Head") or root,
-                        distanceFromUs = distanceFromUs,
-                    }
-                end
-            end
-        end
-    end
-    return context
-end
-
--- Models close to an interaction can sit between the observer and the target
--- (for example, the crate/base model that owns the ProximityPrompt). Exclude those
--- nearby non-character models from the LOS ray, but never exclude another player's
--- character: that is the object this check must be able to detect.
-local function collectNearbyInteractionModels(position, targetModel, localCharacter)
-    local models = {}
-    local seen = {}
-    local playerCharacters = {}
-    local excludedCharacters = {}
-
-    local players = App.Services and App.Services.Players
-    if players then
-        for _, player in ipairs(players:GetPlayers()) do
-            local character = player.Character
-            if character then
-                playerCharacters[#playerCharacters + 1] = character
-                excludedCharacters[#excludedCharacters + 1] = character
-            end
-        end
-    end
-    if localCharacter then
-        local alreadyExcluded = false
-        for _, character in ipairs(excludedCharacters) do
-            if character == localCharacter then
-                alreadyExcluded = true
-                break
-            end
-        end
-        if not alreadyExcluded then
-            excludedCharacters[#excludedCharacters + 1] = localCharacter
-        end
-    end
-
-    local function containsPlayerCharacter(model)
-        if not model or not model:IsA("Model") then return true end
-        if localCharacter and (model == localCharacter or model:IsDescendantOf(localCharacter)
-            or localCharacter:IsDescendantOf(model)) then
-            return true
-        end
-        for _, character in ipairs(playerCharacters) do
-            if model == character or model:IsDescendantOf(character) or character:IsDescendantOf(model) then
-                return true
-            end
-        end
-        return false
-    end
-
-    local function addModel(model)
-        if model and model:IsA("Model") and not seen[model] and not containsPlayerCharacter(model) then
-            seen[model] = true
-            models[#models + 1] = model
-        end
-    end
-
-    addModel(targetModel)
-
-    local okOverlapParams, overlapParams = pcall(function()
-        local params = OverlapParams.new()
-        params.FilterType = Enum.RaycastFilterType.Exclude
-        params.FilterDescendantsInstances = excludedCharacters
-        params.MaxParts = 0
-        return params
-    end)
-    if okOverlapParams and overlapParams then
-        local okParts, nearbyParts = pcall(function()
-            return workspace:GetPartBoundsInRadius(position, 10, overlapParams)
-        end)
-        if okParts and type(nearbyParts) == "table" then
-            for _, part in ipairs(nearbyParts) do
-                if part and part.Parent then
-                    addModel(part:FindFirstAncestorOfClass("Model"))
-                end
-            end
-        end
-    end
-    return models
-end
-
-App.Features.isPlayerNearby = function(pos, maxDist, ignorePlayer, checkLOS, targetModel, context)
-    if typeof(pos) ~= "Vector3" then return false end
-    local localPlayer = App.State.LocalPlayer
-    local localChar = localPlayer and localPlayer.Character
-    local destPos = pos + Vector3.new(0, 3, 0)
-    context = type(context) == "table" and context or nil
-    local nearbyIgnoreModels = checkLOS and collectNearbyInteractionModels(pos, targetModel, localChar) or {}
-
-    if context then
-        -- A non-exempt player within 150 studs of us blocks the pickup regardless
-        -- of target distance, cover, vehicle or line of sight.
-        if context.forceBlocked then return true end
-        local playerRows = context.players or {}
-        for _, row in ipairs(playerRows) do
-            local player = row.player
-            local character = row.character
-            local root = row.root
-            local humanoid = row.humanoid
-            if player and player.Parent and character and character.Parent and root and root.Parent
-                and humanoid and humanoid.Health > 0 then
-                local distance = (root.Position - pos).Magnitude
-                local inConfiguredRadius = distance <= (tonumber(maxDist) or 200)
-                local seat = humanoid.SeatPart or row.seat
-                local maxLosDistance = (seat ~= nil or humanoid.Sit) and 750 or 1200
-                if inConfiguredRadius or (checkLOS and distance < maxLosDistance) then
-                    if not checkLOS then return true end
-                    local eyePart = (row.eyePart and row.eyePart.Parent and row.eyePart) or character:FindFirstChild("Head") or root
-                    local ignoreList = { character }
-                    if seat then
-                        local vehicleModel = seat:FindFirstAncestorOfClass("Model")
-                        table.insert(ignoreList, vehicleModel or seat)
+                if character and character.Parent then
+                    local humanoid = character:FindFirstChildOfClass("Humanoid")
+                    local distance = getPlayerDistanceToPoint(character, humanoid, pos)
+                    if distance <= radius then
+                        return true
                     end
-                    if localChar then table.insert(ignoreList, localChar) end
-                    for _, nearbyModel in ipairs(nearbyIgnoreModels) do
-                        table.insert(ignoreList, nearbyModel)
-                    end
-                    context.rayParams.FilterDescendantsInstances = ignoreList
-                    local okRay, hit = pcall(function()
-                        return workspace:Raycast(eyePart.Position, destPos - eyePart.Position, context.rayParams)
-                    end)
-                    if not okRay or not hit then return true end
-                end
-            end
-        end
-        return false
-    end
-
-    local localRoot = localChar and localChar:FindFirstChild("HumanoidRootPart")
-    for _, player in ipairs(App.Services.Players:GetPlayers()) do
-        local ignoredFriend = App.State.settings.ignoreFriendsNearby == true
-            and App.Features.queueNearbyFriendLookup(player, false)
-        if player ~= ignorePlayer and player ~= localPlayer and not ignoredFriend and player.Character then
-            local character = player.Character
-            local root = character:FindFirstChild("HumanoidRootPart")
-            local humanoid = character:FindFirstChildOfClass("Humanoid")
-            if root and humanoid and humanoid.Health > 0 then
-                local distance = (root.Position - pos).Magnitude
-                local distanceFromUs = localRoot and ((root :: any).Position - (localRoot :: any).Position).Magnitude or distance
-                -- A player within 150 studs of us is always considered nearby.
-                -- Walls, cover, vehicles and LOS do not weaken this close-range guard.
-                if distanceFromUs <= 150 then return true end
-
-                local inConfiguredRadius = distance <= (tonumber(maxDist) or 200)
-                local seat = humanoid.SeatPart
-                local maxLosDistance = (seat ~= nil or humanoid.Sit) and 750 or 1200
-                if inConfiguredRadius or (checkLOS and distance < maxLosDistance) then
-                    if not checkLOS then return true end
-                    local eyePart = character:FindFirstChild("Head") or root
-                    local rayParams = App.State.execState._threatRayParams
-                    if not rayParams then
-                        rayParams = RaycastParams.new()
-                        rayParams.FilterType = Enum.RaycastFilterType.Exclude
-                        rayParams.IgnoreWater = true
-                        App.State.execState._threatRayParams = rayParams
-                    end
-                    local ignoreList = { character }
-                    if seat then
-                        local vehicleModel = seat:FindFirstAncestorOfClass("Model")
-                        table.insert(ignoreList, vehicleModel or seat)
-                    end
-                    if localChar then table.insert(ignoreList, localChar) end
-                    for _, nearbyModel in ipairs(nearbyIgnoreModels) do
-                        table.insert(ignoreList, nearbyModel)
-                    end
-                    rayParams.FilterDescendantsInstances = ignoreList
-                    local okRay, hit = pcall(function()
-                        return workspace:Raycast((eyePart :: any).Position, (destPos :: Vector3) - (eyePart :: any).Position, rayParams)
-                    end)
-                    -- A failed raycast is treated as blocked/unknown, never as clear LOS.
-                    if not okRay or not hit then return true end
                 end
             end
         end
@@ -6353,26 +6338,28 @@ App.UI.setInterfaceHidden = function(hidden)
 end
 
 guiVisible = true
-
-App.UI.Frame.Size = UDim2.new(0, App.State.execState.isMobile and 450 or 570, 0, 0)
-App.UI.Frame.Position = App.State.execState.isMobile and UDim2.new(0.5, -(450 * App.State.execState.mobileScale) / 2, 0.5, -(380 * App.State.execState.mobileScale) / 2) or UDim2.new(0, 300, 0, 300)
-App.UI.Frame.Visible = true
+App.State.startupUiReady = false
+App.State.pendingMenuOpen = nil
+App.State.pendingNewDesign = nil
 
 local frameW = App.State.execState.isMobile and 450 or 570
 local frameH = App.State.execState.isMobile and 400 or 550
-
-local menuTw = App.Services.TweenService:Create(App.UI.Frame, TweenInfo.new(0.35, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Size = UDim2.new(0, frameW, 0, frameH)})
-table.insert(App.State.activeTweens, menuTw)
-menuTw:Play()
-
-local glow = App.UI.Frame:FindFirstChild("Glow") or (App.UI.Frame.Parent and App.UI.Frame.Parent:FindFirstChild("Glow"))
-if glow then
-    local glowTw = App.Services.TweenService:Create(glow, TweenInfo.new(0.35, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Size = UDim2.new(0, frameW + 30, 0, frameH + 30)})
-    table.insert(App.State.activeTweens, glowTw)
-    glowTw:Play()
+App.UI.Frame.Size = UDim2.new(0, frameW, 0, 0)
+App.UI.Frame.Position = App.State.execState.isMobile and UDim2.new(0.5, -(450 * App.State.execState.mobileScale) / 2, 0.5, -(380 * App.State.execState.mobileScale) / 2) or UDim2.new(0, 300, 0, 300)
+App.UI.Frame.Visible = false
+if App.UI.HubBtn then App.UI.HubBtn.Visible = false end
+local glowCandidate = App.UI.Frame:FindFirstChild("Glow") or (App.UI.Frame.Parent and App.UI.Frame.Parent:FindFirstChild("Glow"))
+local glow: GuiObject? = nil
+if glowCandidate and glowCandidate:IsA("GuiObject") then
+    glow = glowCandidate
 end
+if glow then glow.Size = UDim2.new(0, frameW + 30, 0, 0) end
 
 App.UI.ToggleMenu = function(forceState)
+    if App.State.startupUiReady ~= true then
+        if forceState ~= nil then App.State.pendingMenuOpen = forceState else App.State.pendingMenuOpen = not guiVisible end
+        return false
+    end
     if App.State.settings.newDesign == true and not App.UI._allowClassicTransition then
         if App.UI.toggleNewDesignDockPeek then App.UI.toggleNewDesignDockPeek(forceState) end
         return
@@ -6467,11 +6454,44 @@ App.UI.ToggleMenu = function(forceState)
         end
     end
 end
-if App.State.settings.collapseMenuOnLaunch == true and App.UI.ToggleMenu then
-    App.UI.ToggleMenu(false)
-end
-if App.UI.setInterfaceHidden then
-    App.UI.setInterfaceHidden(App.State.settings.hideScriptInterface == true)
+App.UI.finishStartupUI = function()
+    if App.State.startupUiReady == true then return end
+    App.State.startupUiReady = true
+    local useNewDesign = App.State.pendingNewDesign
+    if useNewDesign == nil then useNewDesign = App.State.settings.newDesign == true end
+    if useNewDesign and not App.State.execState.isMobile and App.UI.setNewDesign then
+        App.UI.setNewDesign(true)
+    else
+        local shouldCollapse = App.State.settings.collapseMenuOnLaunch == true
+        if shouldCollapse then
+            guiVisible = false
+            App.UI.Frame.Size = UDim2.new(0, frameW, 0, 0)
+            App.UI.Frame.Visible = false
+            if glow then glow.Size = UDim2.new(0, frameW + 30, 0, 0) end
+            if App.UI.HubBtn then App.UI.HubBtn.Visible = App.State.settings.hideScriptInterface ~= true end
+        else
+            guiVisible = true
+            App.UI.Frame.Visible = true
+            local menuTw = App.Services.TweenService:Create(App.UI.Frame, TweenInfo.new(0.35, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {
+                Size = UDim2.new(0, frameW, 0, frameH)
+            })
+            table.insert(App.State.activeTweens, menuTw)
+            menuTw:Play()
+            if glow then
+                local glowTw = App.Services.TweenService:Create(glow, TweenInfo.new(0.35, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {
+                    Size = UDim2.new(0, frameW + 30, 0, frameH + 30)
+                })
+                table.insert(App.State.activeTweens, glowTw)
+                glowTw:Play()
+            end
+        end
+    end
+    if type(App.State.shared.pendingNDWindowState) == "table" and App.State.shared.restoreNDWindowState then
+        pcall(App.State.shared.restoreNDWindowState, App.State.shared.pendingNDWindowState)
+    end
+    if App.UI.setInterfaceHidden then
+        pcall(App.UI.setInterfaceHidden, App.State.settings.hideScriptInterface == true)
+    end
 end
 
 App.UI.HubBtn.MouseButton1Click:Connect(function()
@@ -7235,6 +7255,8 @@ do
 
     local b2 = mkBtn("Server Hop", 0.5, 0, 0.31)
     b2.Position = UDim2.new(0.835, 0, 0.5, 0)
+    App.UI.ClassicServerHopButton = b2
+    b2.Visible = App.State.settings.newDesign ~= true
 
     local isServerHopping = false
     local serverTeleportPending = false
@@ -11539,6 +11561,8 @@ do
     local function doLoadConfig()
         if isLoadingConfig then return end
         isLoadingConfig = true
+        App.State.configLoadComplete = false
+        App.State.configDeferredPending = false
         App.State.isApplyingConfig = true
         local cfgYieldCount, cfgYieldTotalMs, cfgYieldMaxMs = 0, 0, 0
         perfSetContext("config", "begin load")
@@ -11610,6 +11634,7 @@ do
             return
         end
 
+        local loadedNDWindowState = type(decoded.ndUiState) == "table" and decoded.ndUiState or nil
         -- Schema version validation (nil/v1 = legacy, 2 = current)
         local schemaVer = decoded.__schemaVersion
         if schemaVer ~= nil and (type(schemaVer) ~= "number" or schemaVer ~= math.floor(schemaVer) or schemaVer < 0 or schemaVer > SUPPORTED_SCHEMA_VERSION) then
@@ -11636,8 +11661,11 @@ do
             local v = decoded[rawKey]
             if type(rawKey) ~= "string" then
                 table.insert(validationErrors, "non-string top-level key")
-            elseif rawKey == "__timestamp" or rawKey == "__schemaVersion" then
-                -- metadata
+            elseif rawKey == "__timestamp" or rawKey == "__schemaVersion" or rawKey == "ndUiState" then
+                -- metadata / New Design window layout
+                if rawKey == "ndUiState" and type(v) ~= "table" then
+                    table.insert(validationErrors, "'ndUiState' expected table, got " .. type(v))
+                end
             else
                 local k = LEGACY_CONFIG_ALIASES[rawKey] or rawKey
                 if seenCanonical[k] then
@@ -11937,12 +11965,19 @@ do
                 -- Large binds/whitelist loops retain their targeted cooperative yields above.
             end
         end)
+        if okTx and loadedNDWindowState and App.State.shared.restoreNDWindowState then
+            pcall(App.State.shared.restoreNDWindowState, loadedNDWindowState)
+        end
         if okTx and next(deferredAutoPending) ~= nil then
+            App.State.configDeferredPending = true
             task.spawn(function()
                 while (not App.State.isLoaded or App.State.isApplyingConfig) and App.State.isScriptActive and isCurrentGen() do
                     task.wait(0.03)
                 end
-                if not App.State.isScriptActive or not isCurrentGen() then return end
+                if not App.State.isScriptActive or not isCurrentGen() then
+                    App.State.configDeferredPending = false
+                    return
+                end
 
                 -- Deferred feature toggles used to run back-to-back immediately after
                 -- startup. A single expensive updater could stall the first live frame,
@@ -11954,7 +11989,10 @@ do
                 perfSetContext("deferred-config", "begin deferred feature apply")
                 local deferredYielded = false
                 for ak, av in pairs(deferredAutoPending) do
-                    if not App.State.isScriptActive or not isCurrentGen() then return end
+                    if not App.State.isScriptActive or not isCurrentGen() then
+                        App.State.configDeferredPending = false
+                        return
+                    end
                     if settings[ak] ~= av then
                         -- Give the UI/game one scheduler turn before the batch, not once per key.
                         if not deferredYielded then
@@ -11995,6 +12033,7 @@ do
                     print(string.format("[PERF:DEFERRED_SUMMARY] count=%d total_ms=%.2f slowest=%s slowest_ms=%.2f", appliedCount, (os.clock() - deferredStartedAt) * 1000, slowestKey, slowestMs))
                 end
                 perfSetContext("startup", "deferred feature apply finished")
+                App.State.configDeferredPending = false
             end)
         end
         if not okTx then
@@ -12036,6 +12075,7 @@ do
         perfSetContext("startup", "config load finished")
         isLoadingConfig = false
         App.State.isApplyingConfig = false
+        App.State.configLoadComplete = true
         if not okLoadAll then
             if App.UI.closeLoadingProgress then App.UI.closeLoadingProgress() end
             warn("[config] unexpected load error: " .. tostring(errLoadAll))
@@ -12112,6 +12152,10 @@ do
                         toSave.binds[bk] = (bv and bv.Name) or "None"
                     end
                 else toSave[k] = v end
+            end
+            if type(App.State.shared.captureNDWindowState) == "function" then
+                local okLayout, layout = pcall(App.State.shared.captureNDWindowState)
+                if okLayout and type(layout) == "table" then toSave.ndUiState = layout end
             end
             local okEnc, encoded = pcall(function() return App.Services.HttpService:JSONEncode(toSave) end)
             if not okEnc or type(encoded) ~= "string" or #encoded < 16 or encoded == "{}" then
@@ -16718,6 +16762,32 @@ do
                             end)
                         end)
                         local hopBtn = createNDButton(actR1, "Server Hop", accent, nil)
+                        local function setHopButtonLabel(labelText)
+                            if not hopBtn or not hopBtn.Parent then return end
+                            hopBtn.Text = ""
+                            local primary = nil
+                            for _, child in ipairs(hopBtn:GetDescendants()) do
+                                if child:IsA("TextLabel") and child.Name ~= "Chevron" then
+                                    if not primary then
+                                        primary = child
+                                    elseif child.Text == "Server Hop" or child.Name == "ButtonLabel" then
+                                        child:Destroy()
+                                    end
+                                end
+                            end
+                            if primary then
+                                primary.Name = "ButtonLabel"
+                                primary.Text = tostring(labelText)
+                            end
+                        end
+                        -- Remove all orphan captions in this panel, not just direct row children.
+                        for _, child in ipairs(s:GetDescendants()) do
+                            if child:IsA("TextLabel") and string.lower((child.Text or ""):gsub("^%s*(.-)%s*$", "%1")) == "server hop"
+                                and not child:IsDescendantOf(hopBtn) then
+                                child:Destroy()
+                            end
+                        end
+                        setHopButtonLabel("Server Hop")
                         local refreshBtn = createNDButton(s, "Refresh", accent, nil)
 
                         local topSpacer = Instance.new("Frame")
@@ -17033,6 +17103,55 @@ do
                             end)
                         end
 
+                        local hopAttemptToken = 0
+                        local hopTargetId = nil
+                        local function removeFailedServer(serverId)
+                            if not serverId then return end
+                            for i = #cachedServers, 1, -1 do
+                                if tostring(cachedServers[i].id) == tostring(serverId) then
+                                    table.remove(cachedServers, i)
+                                end
+                            end
+                            if renderServers then pcall(renderServers, true) end
+                        end
+                        local function unlockFailedHop(reason)
+                            if not ndHopInProgress then return end
+                            local failedId = hopTargetId
+                            ndHopInProgress = false
+                            hopTargetId = nil
+                            hopAttemptToken += 1
+                            if failedId then removeFailedServer(failedId) end
+                            setHopButtonLabel("Server Hop")
+                            if statusLbl and statusLbl.Parent then
+                                statusLbl.Text = "Teleport failed; refreshing server list..."
+                            end
+                            if reason and App.UI.sendBindNotification then
+                                App.UI.sendBindNotification("Server Hop failed: " .. tostring(reason), nil, 4)
+                            end
+                            task.delay(0.35, function()
+                                if s and s.Parent and fetchServers and not isRefreshing then
+                                    pcall(fetchServers)
+                                end
+                            end)
+                        end
+                        local hopFailConnection = nil
+                        pcall(function()
+                            local event = App.Services.TeleportService.TeleportInitFailed
+                            if event then
+                                hopFailConnection = event:Connect(function(player, result, errorMessage, placeId)
+                                    if player == App.State.LocalPlayer and ndHopInProgress then
+                                        unlockFailedHop(errorMessage or result or "TeleportInitFailed")
+                                    end
+                                end)
+                            end
+                        end)
+                        if hopFailConnection then
+                            table.insert(App.State.scriptConnections, hopFailConnection)
+                            table.insert(App.State.scriptConnections, s.Destroying:Connect(function()
+                                if hopFailConnection and hopFailConnection.Connected then hopFailConnection:Disconnect() end
+                            end))
+                        end
+
                         if refreshBtn then
                             table.insert(App.State.scriptConnections, refreshBtn.MouseButton1Click:Connect(fetchServers))
                         end
@@ -17047,8 +17166,10 @@ do
                                     end
                                 end
                                 if #candidates == 0 then
+                                    if statusLbl and statusLbl.Parent then statusLbl.Text = "No unused servers; refreshing list..." end
+                                    if fetchServers then task.defer(fetchServers) end
                                     if App.UI.sendBindNotification then
-                                        App.UI.sendBindNotification("No unused non-full servers. Refresh or wait for new instances.", nil, 5)
+                                        App.UI.sendBindNotification("No unused non-full servers. Refreshing the list.", nil, 4)
                                     end
                                     return
                                 end
@@ -17058,18 +17179,23 @@ do
                                 end
                                 local targetId = candidates[1]
                                 if App.State.shared.markServerHopTarget then App.State.shared.markServerHopTarget(targetId) end
+                                hopAttemptToken += 1
+                                local myAttempt = hopAttemptToken
+                                hopTargetId = targetId
                                 ndHopInProgress = true
+                                setHopButtonLabel("Joining...")
                                 local okTeleport, teleportError = pcall(function()
                                     App.Services.TeleportService:TeleportToPlaceInstance(game.PlaceId, targetId, App.State.LocalPlayer)
                                 end)
                                 if not okTeleport then
-                                    ndHopInProgress = false
-                                    if App.UI.sendBindNotification then App.UI.sendBindNotification("Server Hop failed: " .. tostring(teleportError), nil, 5) end
-                                    if hopBtn and hopBtn.Parent then hopBtn.Text = "Server Hop" end
+                                    unlockFailedHop(teleportError)
                                 else
-                                    task.delay(12, function()
-                                        ndHopInProgress = false
-                                        if hopBtn and hopBtn.Parent then hopBtn.Text = "Server Hop" end
+                                    task.delay(4, function()
+                                        if ndHopInProgress and hopAttemptToken == myAttempt then
+                                            -- Some executors do not surface TeleportInitFailed.
+                                            -- Release the control quickly and refresh after a likely full-server rejection.
+                                            unlockFailedHop("timeout or full server")
+                                        end
                                     end)
                                 end
                             end))
@@ -17143,6 +17269,9 @@ do
                             if type(updater) == "function" then
                                 pcall(updater, v)
                             end
+                        end
+                        if type(decoded.ndUiState) == "table" and App.State.shared.restoreNDWindowState then
+                            pcall(App.State.shared.restoreNDWindowState, decoded.ndUiState)
                         end
                     end)
                     App.State.isApplyingConfig = false
@@ -17380,6 +17509,10 @@ do
                                 else
                                     flat[k] = v
                                 end
+                            end
+                            if type(App.State.shared.captureNDWindowState) == "function" then
+                                local okLayout, layout = pcall(App.State.shared.captureNDWindowState)
+                                if okLayout and type(layout) == "table" then flat.ndUiState = layout end
                             end
                             local okEnc, encoded = pcall(function()
                                 return App.Services.HttpService:JSONEncode(flat)
@@ -18178,6 +18311,52 @@ do
             return state
         end
 
+        local pendingNDWindowState = nil
+        App.State.shared.captureNDWindowState = function()
+            local snapshot = {}
+            for key, state in pairs(pageWindows) do
+                if key ~= "Misc" and type(state) == "table" then
+                    local x = state.isOpen and state.offsetX or state.savedOffsetX or state.offsetX or 0
+                    local y = state.isOpen and state.offsetY or state.savedOffsetY or state.offsetY or 0
+                    snapshot[key] = { open = state.isOpen == true, x = tonumber(x) or 0, y = tonumber(y) or 0 }
+                end
+            end
+            return snapshot
+        end
+        App.State.shared.restoreNDWindowState = function(savedState)
+            if type(savedState) ~= "table" then return false end
+            pendingNDWindowState = savedState
+            App.State.shared.pendingNDWindowState = savedState
+            if App.State.startupUiReady ~= true or not dockActive then return true end
+            for key, state in pairs(pageWindows) do
+                if key ~= "Misc" and state and state.isOpen and state.close then
+                    pcall(state.close)
+                end
+            end
+            local defs = buildPageDefs()
+            for _, def in ipairs(defs) do
+                if def.key ~= "Misc" then
+                    local entry = savedState[def.key]
+                    if type(entry) == "table" then
+                        local state = createFloatingPageWindow(def)
+                        local vp = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(1280, 720)
+                        local maxX = math.max(120, vp.X * 0.45)
+                        local maxY = math.max(100, vp.Y * 0.42)
+                        local x = math.clamp(tonumber(entry.x) or 0, -maxX, maxX)
+                        local y = math.clamp(tonumber(entry.y) or 0, -maxY, maxY)
+                        state.offsetX, state.offsetY = x, y
+                        state.savedOffsetX, state.savedOffsetY = x, y
+                        state.targetX, state.targetY = x, y
+                        state.hasSavedPos = true
+                        if entry.open == true then state.open() end
+                    end
+                end
+            end
+            pendingNDWindowState = nil
+            App.State.shared.pendingNDWindowState = nil
+            return true
+        end
+
         -- Central topmost-window drag arbiter (uses input.Position so hitbox matches header pixel-for-pixel!)
         table.insert(App.State.scriptConnections, UserInputService.InputBegan:Connect(function(input, gp)
             if not dockActive or not App.State.isScriptActive then return end
@@ -18563,10 +18742,19 @@ do
         App.UI.setNewDesign = function(enabled)
             enabled = (enabled == true)
             if App.State.execState.isMobile then enabled = false end
+            if App.State.startupUiReady ~= true then
+                App.State.pendingNewDesign = enabled
+                App.State.settings.newDesign = enabled
+                return
+            end
             if App.UI._settingNewDesign then return end
             App.UI._settingNewDesign = true
             App.State.settings.newDesign = enabled
             dockActive = enabled
+            if App.UI.ClassicServerHopButton then
+                App.UI.ClassicServerHopButton.Visible = not enabled
+                App.UI.ClassicServerHopButton.Text = enabled and "" or "Server Hop"
+            end
             if not enabled and listeningBindBtn then
                 local pending = listeningBindBtn
                 listeningBindBtn = nil
@@ -18801,11 +18989,15 @@ do
                 App.UI._allowClassicTransition = false
             end
             App.UI._settingNewDesign = false
+            if enabled and App.State.startupUiReady == true and type(pendingNDWindowState) == "table"
+                and App.State.shared.restoreNDWindowState then
+                pcall(App.State.shared.restoreNDWindowState, pendingNDWindowState)
+            end
         end
 
         if App.State.settings.newDesign == true and not App.State.execState.isMobile then
             task.defer(function()
-                if App.State.isScriptActive and App.UI.setNewDesign then
+                if App.State.startupUiReady == true and App.State.isScriptActive and App.UI.setNewDesign then
                     App.UI.setNewDesign(true)
                 end
             end)
@@ -19091,8 +19283,12 @@ do
         end
         if App.State.isScriptActive and isCurrentGen() then
             doLoadConfig()
-            if App.State.settings.collapseMenuOnLaunch == true and App.UI.ToggleMenu then
-                App.UI.ToggleMenu(false)
+            while App.State.isScriptActive and isCurrentGen()
+                and (App.State.configLoadComplete ~= true or App.State.configDeferredPending == true or App.State.isApplyingConfig == true) do
+                task.wait(0.03)
+            end
+            if App.State.isScriptActive and isCurrentGen() and App.UI.finishStartupUI then
+                App.UI.finishStartupUI()
             end
             -- Metadata was pre-scanned above. Build the actual hidden list in the
             -- background now so it is ready before the user opens the Misc tab.
@@ -23500,7 +23696,11 @@ local function collectCash()
     local collected = false
 
     local ok, err = xpcall(function()
-        if player.Team and string.lower(player.Team.Name) == "loading" then return end
+        while App.State.isScriptActive and isCurrentGen()
+            and App.State.isAutoTeamReady and not App.State.isAutoTeamReady() do
+            task.wait(0.15)
+        end
+        if not App.State.isScriptActive or not isCurrentGen() then return end
 
         local char = player.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -24915,11 +25115,26 @@ do
     modScope:trackConn(aimConn)
 
     modScope:trackRenderStep(aimBindId)
-    App.Services.RunService:BindToRenderStep(aimBindId, Enum.RenderPriority.Camera.Value + 1, function(renderDt)
+    local aimPriority = App.State.isWarTycoon and (Enum.RenderPriority.Camera.Value + 1) or (Enum.RenderPriority.Last.Value + 50)
+    App.Services.RunService:BindToRenderStep(aimBindId, aimPriority, function(renderDt)
         if not App.State.isScriptActive then return end
         App.State.Camera = workspace.CurrentCamera
         if not App.State.Camera then return end
-        local mouseLoc = App.State.execState.isMobile and Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2) or App.Services.UserInputService:GetMouseLocation()
+        local mouseLoc
+        if App.State.execState.isMobile then
+            mouseLoc = Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2)
+        elseif not App.State.isWarTycoon then
+            local inputService = App.Services.UserInputService
+            if inputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
+                mouseLoc = Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2)
+            else
+                mouseLoc = inputService:GetMouseLocation()
+                local inset = App.Services.GuiService and App.Services.GuiService:GetGuiInset()
+                if inset then mouseLoc = mouseLoc - inset end
+            end
+        else
+            mouseLoc = App.Services.UserInputService:GetMouseLocation()
+        end
         local trackDist = App.State.settings.aimbot and App.State.settings.fov or 120
         local closestForDamage = nil
         local targetFovColor = Color3.fromRGB(255, 255, 255)
@@ -24941,70 +25156,194 @@ do
         local function getAimPart(cached, char)
             if not cached then return nil end
             if App.State.settings.aimbotTarget == "Body" then
-                if cached.hrp and cached.hrp.Parent then return cached.hrp end
-                local torso = char and (char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso"))
-                if torso and torso.Parent then return torso end
+                local body = cached.body
+                    or (char and (char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")))
+                if body and body:IsA("BasePart") and body.Parent then return body end
+                if cached.hrp and cached.hrp:IsA("BasePart") and cached.hrp.Parent then return cached.hrp end
             end
-            return (cached.head and cached.head.Parent) and cached.head or cached.hrp
+            if cached.head and cached.head:IsA("BasePart") and cached.head.Parent then return cached.head end
+            local bodyFallback = cached.body
+                or (char and (char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso")))
+            if bodyFallback and bodyFallback:IsA("BasePart") and bodyFallback.Parent then return bodyFallback end
+            if cached.hrp and cached.hrp:IsA("BasePart") and cached.hrp.Parent then return cached.hrp end
+            return nil
         end
 
+        local isAimHeld = App.Services.UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) or App.State.execState.isMobile
+
         if App.State.settings.aimbot then
-            local isAimHeld = App.Services.UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) or App.State.execState.isMobile
-            if isAimHeld and App.State.activeTarget and App.State.activeTarget.Parent == App.Services.Players and App.State.activeTarget ~= App.State.LocalPlayer and not App.State.settings.whitelist[App.State.activeTarget.Name] and App.Utilities.isBlackListTargetPlayer(App.State.activeTarget) and (not App.State.settings.noAimbotOnFriends or not App.State.execState.isFriend(App.State.activeTarget)) then
-                local aChar = App.State.activeTarget.Character
-                if aChar then
-                    local aCached = App.State.execState.r6Cache[App.State.activeTarget]
-                    if not aCached or aCached.char ~= aChar or not aCached.head.Parent or not aCached.hum.Parent then
-                        local h = aChar:FindFirstChild("Head") or (not App.State.isWarTycoon and aChar:FindFirstChild("HumanoidRootPart"))
-                        local hm = aChar:FindFirstChild("Humanoid") or (not App.State.isWarTycoon and aChar:FindFirstChildOfClass("Humanoid"))
-                        local r = aChar:FindFirstChild("HumanoidRootPart")
-                        if h and hm then
-                            aCached = { char = aChar, head = h, hum = hm, hrp = r }
-                            App.State.execState.r6Cache[App.State.activeTarget] = aCached
-                        else
-                            aCached = nil
+            if not App.State.isWarTycoon then
+                -- Universal mode: use a late render priority because many games run
+                -- their own camera controller after the default Camera priority.
+                -- Read the actual character rig every time the character changes and
+                -- never assume every avatar has R6/R15 parts in the same layout.
+                local localPlayer = App.State.LocalPlayer
+                local previousTarget = App.State.activeTarget
+                local bestPlayer = nil
+                local bestDistance = trackDist
+                local lockedPlayer = nil
+                local lockedDistance = math.huge
+
+                local function getUniversalCache(player)
+                    local char = player and player.Character
+                    if not char or not char.Parent or not char:IsDescendantOf(workspace) then return nil end
+
+                    local cached = App.State.execState.r6Cache[player]
+                    local cacheUsable = cached ~= nil
+                        and cached.char == char
+                        and cached.hum ~= nil
+                        and cached.hum.Parent ~= nil
+                        and cached.hum.Health > 0
+                        and ((cached.head and cached.head:IsA("BasePart") and cached.head.Parent)
+                            or (cached.body and cached.body:IsA("BasePart") and cached.body.Parent)
+                            or (cached.hrp and cached.hrp:IsA("BasePart") and cached.hrp.Parent))
+
+                    if not cacheUsable then
+                        local hum = char:FindFirstChildOfClass("Humanoid")
+                        if not hum or hum.Health <= 0 then
+                            App.State.execState.r6Cache[player] = nil
+                            return nil
+                        end
+
+                        local function getBasePart(name)
+                            local part = char:FindFirstChild(name)
+                            return (part and part:IsA("BasePart")) and part or nil
+                        end
+
+                        local head = getBasePart("Head")
+                        local body = getBasePart("UpperTorso") or getBasePart("Torso")
+                        local hrp = getBasePart("HumanoidRootPart")
+                        if not hrp and hum.RootPart and hum.RootPart:IsA("BasePart") then
+                            hrp = hum.RootPart
+                        end
+                        if not hrp and char.PrimaryPart and char.PrimaryPart:IsA("BasePart") then
+                            hrp = char.PrimaryPart
+                        end
+                        if not head and not body and not hrp then
+                            App.State.execState.r6Cache[player] = nil
+                            return nil
+                        end
+
+                        cached = { char = char, head = head, body = body, hum = hum, hrp = hrp }
+                        App.State.execState.r6Cache[player] = cached
+                    end
+                    return cached
+                end
+
+                local function isUniversalTargetAllowed(player)
+                    if not player or player == localPlayer or player.Parent ~= App.Services.Players then return false end
+                    if App.State.settings.whitelist[player.Name] then return false end
+                    if not App.Utilities.isBlackListTargetPlayer(player) then return false end
+                    if App.State.settings.noAimbotOnFriends and App.State.execState.isFriend(player) then return false end
+                    if App.Utilities.shouldApplyCombatTeamCheck()
+                        and localPlayer and localPlayer.Team ~= nil
+                        and player.Team == localPlayer.Team then
+                        return false
+                    end
+                    return true
+                end
+
+                local function getScreenDistance(player)
+                    if not isUniversalTargetAllowed(player) then return nil, nil, nil end
+                    local cached = getUniversalCache(player)
+                    if not cached then return nil, nil, nil end
+                    local aimPart = getAimPart(cached, cached.char)
+                    if not aimPart or not aimPart:IsA("BasePart") or not aimPart:IsDescendantOf(cached.char) then
+                        return nil, nil, nil
+                    end
+                    local pos, onScreen = App.State.Camera:WorldToViewportPoint(aimPart.Position)
+                    if not onScreen or pos.Z <= 0 then return nil, nil, nil end
+                    local distance = (mouseLoc - Vector2.new(pos.X, pos.Y)).Magnitude
+                    if distance > trackDist then return nil, nil, nil end
+                    if App.State.settings.wallCheck and not App.Features.checkVisibility(cached.char, aimPart) then
+                        return nil, nil, nil
+                    end
+                    return distance, cached, aimPart
+                end
+
+                for _, player in ipairs(App.Services.Players:GetPlayers()) do
+                    if player ~= localPlayer then
+                        local distance = getScreenDistance(player)
+                        if distance and distance < bestDistance then
+                            bestDistance = distance
+                            bestPlayer = player
                         end
                     end
-                    local aPart = getAimPart(aCached, aChar)
-                    if aCached and aPart and aCached.hum.Health > 0 and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or App.State.activeTarget.Team ~= App.State.LocalPlayer.Team) then
-                        local pos, onScreen = App.State.Camera:WorldToViewportPoint(aPart.Position)
-                        if onScreen and pos.Z > 0 then
-                            local dist = (mouseLoc - Vector2.new(pos.X, pos.Y)).Magnitude
-                            if dist <= trackDist and (not App.State.settings.wallCheck or App.Features.checkVisibility(aChar, aPart)) then
-                                closestForDamage = App.State.activeTarget
+                end
+
+                -- Target hysteresis prevents rapid switching when two players are
+                -- almost equally close to the cursor. A clearly closer target still wins.
+                if previousTarget and previousTarget ~= localPlayer then
+                    local oldDistance = getScreenDistance(previousTarget)
+                    if oldDistance and oldDistance <= trackDist and oldDistance <= bestDistance + 10 then
+                        lockedPlayer = previousTarget
+                        lockedDistance = oldDistance
+                    end
+                end
+                if lockedPlayer then
+                    bestPlayer = lockedPlayer
+                    bestDistance = lockedDistance
+                end
+                closestForDamage = bestPlayer
+                App.State.activeTarget = bestPlayer
+            else
+                -- Preserve the existing War Tycoon acquisition path.
+                if isAimHeld and App.State.activeTarget and App.State.activeTarget.Parent == App.Services.Players and App.State.activeTarget ~= App.State.LocalPlayer and not App.State.settings.whitelist[App.State.activeTarget.Name] and App.Utilities.isBlackListTargetPlayer(App.State.activeTarget) and (not App.State.settings.noAimbotOnFriends or not App.State.execState.isFriend(App.State.activeTarget)) then
+                    local aChar = App.State.activeTarget.Character
+                    if aChar then
+                        local aCached = App.State.execState.r6Cache[App.State.activeTarget]
+                        if not aCached or aCached.char ~= aChar or not aCached.head or not aCached.head.Parent or not aCached.hum or not aCached.hum.Parent then
+                            local h = aChar:FindFirstChild("Head")
+                            local hm = aChar:FindFirstChildOfClass("Humanoid")
+                            local r = aChar:FindFirstChild("HumanoidRootPart")
+                            if h and hm then
+                                aCached = { char = aChar, head = h, hum = hm, hrp = r }
+                                App.State.execState.r6Cache[App.State.activeTarget] = aCached
+                            else
+                                aCached = nil
+                            end
+                        end
+                        local aPart = getAimPart(aCached, aChar)
+                        if aCached and aPart and aCached.hum.Health > 0 and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or App.State.activeTarget.Team ~= App.State.LocalPlayer.Team) then
+                            local pos, onScreen = App.State.Camera:WorldToViewportPoint(aPart.Position)
+                            if onScreen and pos.Z > 0 then
+                                local dist = (mouseLoc - Vector2.new(pos.X, pos.Y)).Magnitude
+                                if dist <= trackDist and (not App.State.settings.wallCheck or App.Features.checkVisibility(aChar, aPart)) then
+                                    closestForDamage = App.State.activeTarget
+                                end
                             end
                         end
                     end
                 end
-            end
 
-            if not closestForDamage then
-                for _, player in ipairs(App.Services.Players:GetPlayers()) do
-                    if player ~= App.State.LocalPlayer and not App.State.settings.whitelist[player.Name] and App.Utilities.isBlackListTargetPlayer(player) and (not App.State.settings.noAimbotOnFriends or not App.State.execState.isFriend(player)) then
-                        local char = player.Character
-                        if char then
-                            local cached = App.State.execState.r6Cache[player]
-                            if not cached or cached.char ~= char or not cached.head.Parent or not cached.hum.Parent then
-                                local h = char:FindFirstChild("Head") or (not App.State.isWarTycoon and char:FindFirstChild("HumanoidRootPart"))
-                                local hm = char:FindFirstChild("Humanoid") or (not App.State.isWarTycoon and char:FindFirstChildOfClass("Humanoid"))
-                                local r = char:FindFirstChild("HumanoidRootPart")
-                                if h and hm then
-                                    cached = { char = char, head = h, hum = hm, hrp = r }
-                                    App.State.execState.r6Cache[player] = cached
-                                else
-                                    cached = nil
+                if not closestForDamage then
+                    for _, player in ipairs(App.Services.Players:GetPlayers()) do
+                        if player ~= App.State.LocalPlayer and not App.State.settings.whitelist[player.Name] and App.Utilities.isBlackListTargetPlayer(player) and (not App.State.settings.noAimbotOnFriends or not App.State.execState.isFriend(player)) then
+                            local char = player.Character
+                            if char then
+                                local cached = App.State.execState.r6Cache[player]
+                                if not cached or cached.char ~= char or not cached.head or not cached.head.Parent or not cached.hum or not cached.hum.Parent then
+                                    local h = char:FindFirstChild("Head")
+                                    local hm = char:FindFirstChildOfClass("Humanoid")
+                                    local r = char:FindFirstChild("HumanoidRootPart")
+                                    if h and hm then
+                                        cached = { char = char, head = h, hum = hm, hrp = r }
+                                        App.State.execState.r6Cache[player] = cached
+                                    else
+                                        cached = nil
+                                    end
                                 end
-                            end
-                            local aimPart = getAimPart(cached, char)
-                            if cached and aimPart and cached.hum.Health > 0 then
-                                if not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team then
-                                    local pos, onScreen = App.State.Camera:WorldToViewportPoint(aimPart.Position)
-                                    if onScreen and pos.Z > 0 then
-                                        local dist = (mouseLoc - Vector2.new(pos.X, pos.Y)).Magnitude
-                                        if dist <= trackDist then
-                                            if not App.State.settings.wallCheck or App.Features.checkVisibility(char, aimPart) then
-                                                trackDist = dist
-                                                closestForDamage = player
+                                local aimPart = getAimPart(cached, char)
+                                if cached and aimPart and cached.hum.Health > 0 then
+                                    if not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team then
+                                        local pos, onScreen = App.State.Camera:WorldToViewportPoint(aimPart.Position)
+                                        if onScreen and pos.Z > 0 then
+                                            local dist = (mouseLoc - Vector2.new(pos.X, pos.Y)).Magnitude
+                                            if dist <= trackDist then
+                                                if not App.State.settings.wallCheck or App.Features.checkVisibility(char, aimPart) then
+                                                    trackDist = dist
+                                                    closestForDamage = player
+                                                end
                                             end
                                         end
                                     end
@@ -25013,8 +25352,8 @@ do
                         end
                     end
                 end
+                App.State.activeTarget = closestForDamage
             end
-            App.State.activeTarget = closestForDamage
 
             if isAimHeld and App.State.activeTarget then
                 local tCache = App.State.execState.r6Cache[App.State.activeTarget]
@@ -25022,7 +25361,8 @@ do
                 if tCache and tAimPart and tAimPart.Parent then
                     targetFovColor = Color3.fromRGB(255, 50, 50)
                     local aimPos = tAimPart.Position
-                    local tHrp = (tCache.hrp and tCache.hrp.Parent) and tCache.hrp or (App.State.activeTarget.Character and App.State.activeTarget.Character:FindFirstChild("HumanoidRootPart"))
+                    local tHrp = (tCache.hrp and tCache.hrp.Parent) and tCache.hrp
+                        or (tCache.hum and tCache.hum.RootPart and tCache.hum.RootPart.Parent and tCache.hum.RootPart)
                     if tHrp then
                         if App.State.settings.autoPredict then
                             local dist = (App.State.Camera.CFrame.Position - aimPos).Magnitude
@@ -25032,7 +25372,7 @@ do
                             aimPos = aimPos + (tHrp.AssemblyLinearVelocity * (App.State.settings.predictStrength / 100))
                         end
                     end
-                    local targetCFrame = CFrame.new(App.State.Camera.CFrame.Position, aimPos)
+                    local targetCFrame = CFrame.lookAt(App.State.Camera.CFrame.Position, aimPos, App.State.Camera.CFrame.UpVector)
                     if App.State.settings.smoothness > 0 then
                         local baseAlpha = math.clamp((100 - App.State.settings.smoothness) / 100, 0.02, 1)
                         local dtAlpha = 1 - math.pow(1 - baseAlpha, math.min(renderDt, 0.1) * 60)
@@ -30589,6 +30929,13 @@ do
         end
     end
     local function refresh()
+        if App.State.isAutoTeamReady and not App.State.isAutoTeamReady() then
+            S.autofarmOwner = nil
+            Arb.ownerSince = 0
+            Arb.turn = nil
+            Arb.turnSince = 0
+            return
+        end
         checkLeaseExpiry()
         if S.autofarmOwner ~= nil then return end
         local t = Arb.turn
@@ -30601,6 +30948,10 @@ do
 
     -- true = сейчас не твоя очередь (или телепортом владеет другой режим)
     function Arb.blocked(me)
+        if App.State.isAutoTeamReady and not App.State.isAutoTeamReady() then
+            S.autofarmOwner = nil; Arb.ownerSince = 0; Arb.turn = nil; Arb.turnSince = 0
+            return true
+        end
         if S.farm and S.farm.damageEscapePending == true then return true end
         checkLeaseExpiry()
         local key = OWNER_KEY[me] or me
@@ -30631,6 +30982,10 @@ do
     end
     -- занять телепорт (начало реальных действий)
     function Arb.take(me)
+        if App.State.isAutoTeamReady and not App.State.isAutoTeamReady() then
+            S.autofarmOwner = nil; Arb.ownerSince = 0; Arb.turn = nil; Arb.turnSince = 0
+            return false
+        end
         local key = OWNER_KEY[me] or me
         checkLeaseExpiry()
         -- A worker can reach take() after a yielding preflight without having
@@ -30663,6 +31018,10 @@ do
         return true
     end
     function Arb.renew(me)
+        if App.State.isAutoTeamReady and not App.State.isAutoTeamReady() then
+            S.autofarmOwner = nil; Arb.ownerSince = 0; Arb.turn = nil; Arb.turnSince = 0
+            return
+        end
         local key = OWNER_KEY[me] or me
         if S.autofarmOwner == key then
             Arb.ownerSince = os.clock()
@@ -30679,6 +31038,10 @@ do
     -- Resume a carried-item transaction after a toggle/re-enable only when the
     -- character is otherwise unowned. Never steal the lease from an active mode.
     function Arb.resume(me)
+        if App.State.isAutoTeamReady and not App.State.isAutoTeamReady() then
+            S.autofarmOwner = nil; Arb.ownerSince = 0; Arb.turn = nil; Arb.turnSince = 0
+            return false
+        end
         local key = OWNER_KEY[me] or me
         checkLeaseExpiry()
         if S.autofarmOwner ~= nil and S.autofarmOwner ~= key then return false end
@@ -30692,6 +31055,10 @@ do
     -- Restarting at firstEnabled() after every successful action starved lower-priority
     -- workers whenever a high-priority mode continuously found new targets.
     function Arb.done(me)
+        if App.State.isAutoTeamReady and not App.State.isAutoTeamReady() then
+            S.autofarmOwner = nil; Arb.ownerSince = 0; Arb.turn = nil; Arb.turnSince = 0
+            return
+        end
         if Arb.turn ~= me then return end
         if S.autofarmOwner ~= nil then return end
         Arb.acted[me] = nil
@@ -30700,6 +31067,10 @@ do
     end
     -- передать очередь дальше, если она у роли, которая сейчас не может работать
     function Arb.pass(name)
+        if App.State.isAutoTeamReady and not App.State.isAutoTeamReady() then
+            S.autofarmOwner = nil; Arb.ownerSince = 0; Arb.turn = nil; Arb.turnSince = 0
+            return
+        end
         if Arb.turn == name and S.autofarmOwner == nil then
             setTurn(nextEnabledAfter(name))
         end
@@ -34161,6 +34532,7 @@ Farm.workerFns.autoRebirth = function()
             and isFull
             and App.State.isWarTycoon
             and App.State.settings.autoRebirth == true
+            and (not App.State.isAutoTeamReady or App.State.isAutoTeamReady())
     end
 
     local function parseMoneyText(raw)
@@ -40716,6 +41088,13 @@ do
         return { ["FireRate"] = 750, ["MaxSpread"] = 40, ["Mode"] = "Auto", ["Distance"] = 3200, ["BSpeed"] = 2200 }
     end
 
+    local nextGunKillShotAt = 0
+    local function waitGunKillShotSlot()
+        local remaining = nextGunKillShotAt - os.clock()
+        if remaining > 0 then task.wait(remaining) end
+        nextGunKillShotAt = os.clock() + 0.05
+    end
+
     local function shootTarget(targetPart)
         if not targetPart then return end
         local char = App.State.LocalPlayer.Character
@@ -40738,6 +41117,7 @@ do
         local _delta = hitPos - origin
         local dir = (_delta.Magnitude > 1e-4) and _delta.Unit or Vector3.new(0, 0, 1)
         local dist = (hitPos - origin).Magnitude
+        waitGunKillShotSlot()
 
         -- FireGun is sent first, then BulletHit, in program order (task.spawn here added nothing: it runs immediately)
         if fgRemote then
@@ -40767,6 +41147,7 @@ do
                         for _, player in ipairs(App.Services.Players:GetPlayers()) do
                             if not isCurrentGen() or App.State.execState.isSimpleMode or not App.State.settings.rageGunKillAura then break end
                             if player ~= App.State.LocalPlayer
+                                and App.Features.isConfirmedNonFriendPlayer(player)
                                 and App.Utilities.isBlackListTargetPlayer(player)
                                 and (not App.State.shared.isKillAuraEnemySelected or App.State.shared.isKillAuraEnemySelected(player))
                                 and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team)
@@ -41380,6 +41761,13 @@ App.Modules.run("features/gun_shield_aura", function(modScope)
         return targetPart, targetPart.Position, dome
     end
 
+    local nextGunShieldShotAt = 0
+    local function waitGunShieldShotSlot()
+        local remaining = nextGunShieldShotAt - os.clock()
+        if remaining > 0 then task.wait(remaining) end
+        nextGunShieldShotAt = os.clock() + 0.05
+    end
+
     local function fireAtDome(tool, visualModel, dome, hitPosition)
         if not tool or not dome or not dome.Parent then return false end
         local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
@@ -41398,6 +41786,7 @@ App.Modules.run("features/gun_shield_aura", function(modScope)
         local distance = delta.Magnitude
         if distance <= 1e-4 then return false end
         local direction = delta.Unit
+        waitGunShieldShotSlot()
 
         local okFire, fireErr = pcall(function()
             fireRemote:FireServer({ [1] = direction }, tool, visualModel or tool, origin, false)
@@ -41451,7 +41840,9 @@ App.Modules.run("features/gun_shield_aura", function(modScope)
                         -- Respect the Enemies selector for base-targeted features:
                         -- with no selection all hostile bases remain eligible; with
                         -- a selected player/team only that player's base is targeted.
-                        if not ownBaseMatch
+                        local friendOwnedBase = App.Features.isFriendOwnedTycoon
+                            and App.Features.isFriendOwnedTycoon(tycoon, owner, tycoonTeam) == true
+                        if not ownBaseMatch and not friendOwnedBase
                             and App.Utilities.isBlackListTargetBase(tycoonTeam, owner, tycoon) then
                             local dome, domeHitPosition, domeRoot = getDomeTarget(tycoon)
                             if dome and domeHitPosition then
@@ -41509,6 +41900,13 @@ App.Modules.run("features/simple_gun_kill_aura", function(modScope)
         return { FireRate = 750, MaxSpread = 40, Mode = "Auto", Distance = 3200, BSpeed = 2200 }
     end
 
+    local nextSimpleGunKillShotAt = 0
+    local function waitSimpleGunKillShotSlot()
+        local remaining = nextSimpleGunKillShotAt - os.clock()
+        if remaining > 0 then task.wait(remaining) end
+        nextSimpleGunKillShotAt = os.clock() + 0.05
+    end
+
     local function shootSimpleTarget(targetPart)
         if not targetPart or not targetPart.Parent then return end
         local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
@@ -41529,6 +41927,7 @@ App.Modules.run("features/simple_gun_kill_aura", function(modScope)
         local delta = hitPos - origin
         local direction = (delta.Magnitude > 1e-4) and delta.Unit or Vector3.new(0, 0, 1)
         local distance = delta.Magnitude
+        waitSimpleGunKillShotSlot()
         if fireRemote then
             local okFire, errFire = pcall(function()
                 fireRemote:FireServer({ [1] = direction }, gunTool, visualModel, origin, false)
@@ -41556,6 +41955,7 @@ App.Modules.run("features/simple_gun_kill_aura", function(modScope)
                         for _, player in ipairs(App.Services.Players:GetPlayers()) do
                             if not isCurrentGen() or handle.cancelled or not App.State.execState.isSimpleMode or not App.State.settings.rageGunKillAura then break end
                             if player ~= App.State.LocalPlayer
+                                and App.Features.isConfirmedNonFriendPlayer(player)
                                 and App.Utilities.isBlackListTargetPlayer(player)
                                 and (not App.State.shared.isKillAuraEnemySelected or App.State.shared.isKillAuraEnemySelected(player))
                                 and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team)
