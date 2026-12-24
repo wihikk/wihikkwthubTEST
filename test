@@ -1,9 +1,6 @@
--- v2.1 beta 39
-local SCRIPT_VERSION = "v2.1 beta 39"
+-- v2.1 beta
+local SCRIPT_VERSION = "v2.1 beta"
 
--- Auto Execute is a user-level preference, not a config-owned toggle. A separate
--- state file prevents an old config containing autoExecute=true from silently
--- re-enabling it after the user has manually switched it off.
 local AUTO_EXEC_PREF_FILE = "wt_hub_autoexec_state.txt"
 local function readAutoExecPreference()
     if type(isfile) ~= "function" or type(readfile) ~= "function" then return nil end
@@ -1150,6 +1147,7 @@ do
     App.Services.TextService = game:GetService("TextService")
     App.Services.MarketplaceService = game:GetService("MarketplaceService")
     App.Services.CoreGui = game:GetService("CoreGui")
+    pcall(function() App.Services.Stats = game:GetService("Stats") end)
     App.Services.Lighting = game:GetService("Lighting")
     App.Services.GuiService = game:GetService("GuiService")
     pcall(function() App.Services.VirtualUser = game:GetService("VirtualUser") end)
@@ -1247,7 +1245,16 @@ App.State.execState.isFriend = function(plr, onResolved)
     if not uid or uid <= 0 then return false end
     local es = App.State.execState
     local cached = es.friendCache[uid]
-    if cached ~= nil then return cached end
+    if cached ~= nil then
+        local retryAtCached = es.friendRetryAt[uid]
+        if cached == false and retryAtCached and os.clock() >= retryAtCached then
+            es.friendCache[uid] = nil
+            es.friendRetryAt[uid] = nil
+            cached = nil
+        else
+            return cached
+        end
+    end
     es.friendInFlight = es.friendInFlight or {}
     local retryAt = es.friendRetryAt[uid]
     local inFlight = es.friendInFlight[uid]
@@ -1271,12 +1278,14 @@ App.State.execState.isFriend = function(plr, onResolved)
     task.spawn(function()
         local ok, res = pcall(function()
             local _lp: any = App.State.LocalPlayer
-            if type(_lp.IsFriendsWithAsync) == "function" then
-                return _lp:IsFriendsWithAsync(uid)
-            end
+            -- Player:IsFriendsWith is the standard Roblox Player API. Prefer it;
+            -- some executors expose a similarly named Async member inconsistently.
             local legacyCheck = _lp["IsFriendsWith"]
             if type(legacyCheck) == "function" then
                 return legacyCheck(_lp, uid)
+            end
+            if type(_lp.IsFriendsWithAsync) == "function" then
+                return _lp:IsFriendsWithAsync(uid)
             end
             error("no supported friend-check API")
         end)
@@ -1296,22 +1305,34 @@ App.State.execState.isFriend = function(plr, onResolved)
                 end
             end
         else
-            if es.friendCallbacks then es.friendCallbacks[uid] = nil end
-            warnOnce("friends", "[isFriend] IsFriendsWith failed, will retry in 30s: " .. tostring(res))
+            -- The friendship API can be missing or blocked in some executors.
+            -- Do not leave every player permanently "unknown" (which disabled all
+            -- target selection). Cache the failed lookup as non-friend and log it.
+            -- A successful API result still protects real friends (cached == true).
+            es.friendCache[uid] = false
+            es.friendRetryAt[uid] = os.clock() + 60
+            local cbs = es.friendCallbacks and es.friendCallbacks[uid]
+            if cbs then
+                es.friendCallbacks[uid] = nil
+                for _, cb in ipairs(cbs) do pcall(cb, false) end
+            end
+            warnOnce("friends", "[isFriend] friendship lookup failed; treating result as non-friend until retry: " .. tostring(res))
         end
     end)
     return false
 end
 
--- A combat target is eligible only after the asynchronous friends check has
--- positively resolved it as a non-friend. Unknown/error states fail closed.
+-- In-flight friend lookups are skipped. A positive friend result is protected;
+-- failed lookups are temporarily treated as non-friend and retried after a delay.
 App.Features.isConfirmedNonFriendPlayer = function(plr)
     if not plr or plr == App.State.LocalPlayer then return false end
     local uid = tonumber(plr.UserId)
     if not uid or uid <= 0 then return false end
     local execState = App.State.execState
     local cached = execState.friendCache and execState.friendCache[uid]
-    if cached == nil and type(execState.isFriend) == "function" then
+    local retryAt = execState.friendRetryAt and execState.friendRetryAt[uid]
+    if (cached == nil or (cached == false and retryAt and os.clock() >= retryAt))
+        and type(execState.isFriend) == "function" then
         pcall(execState.isFriend, plr)
         cached = execState.friendCache and execState.friendCache[uid]
     end
@@ -1330,32 +1351,36 @@ App.Features.isFriendOwnedTycoon = function(tycoon, ownerValue, teamValue)
     local ownerKey = norm(ownerValue)
     local teamKey = norm(teamValue)
     local tycoonKey = norm(tycoon.Name)
+    if teamKey == "loading" or tycoonKey == "loading" then return false end
+
+    local friendCache = App.State.execState and App.State.execState.friendCache or {}
+    local friendLookup = App.State.execState and App.State.execState.isFriend
     for _, player in ipairs(App.Services.Players:GetPlayers()) do
         if player ~= App.State.LocalPlayer then
             local playerName = norm(player.Name)
             local displayName = norm(player.DisplayName)
             local userId = tostring(player.UserId or "")
             local playerTeam = player.Team and norm(player.Team.Name) or ""
-            local matchesOwner = ownerKey ~= "" and (ownerKey == playerName or ownerKey == displayName or ownerKey == userId)
-            local matchesTeam = (teamKey ~= "" and playerTeam ~= "" and teamKey == playerTeam)
-                or (tycoonKey ~= "" and playerTeam ~= "" and tycoonKey == playerTeam)
-            if matchesOwner or matchesTeam then
-                local uid = tonumber(player.UserId)
-                local cached = uid and App.State.execState.friendCache and App.State.execState.friendCache[uid] or nil
-                if cached == true then return true end
-                if cached == nil then
-                    if type(App.State.execState.isFriend) == "function" then
-                        pcall(App.State.execState.isFriend, player)
+            if playerTeam ~= "loading" then
+                local matchesOwner = ownerKey ~= "" and (ownerKey == playerName or ownerKey == displayName or ownerKey == userId)
+                local matchesTeam = (teamKey ~= "" and playerTeam ~= "" and teamKey == playerTeam)
+                    or (ownerKey == "" and tycoonKey ~= "" and playerTeam ~= "" and tycoonKey == playerTeam)
+                if matchesOwner or matchesTeam then
+                    local uid = tonumber(player.UserId)
+                    local cached = uid and friendCache[uid] or nil
+                    if cached == true then return true end
+                    if cached == nil and type(friendLookup) == "function" then
+                        pcall(friendLookup, player)
+                        -- Only an exact owner match is protected while the async lookup
+                        -- is pending. A team match alone must never mark every base as friendly.
+                        if matchesOwner then return true end
                     end
-                    -- Unknown friend state is treated as protected until resolved.
-                    return true
                 end
             end
         end
     end
     return false
 end
-
 -- Auto farm workers remain dormant while the local Team is nil/Loading. Every
 -- transition to a real team starts a fresh five-second stabilization window.
 App.State.autoTeamGate = App.State.autoTeamGate or { team = nil, readyAt = nil, lastName = "Loading" }
@@ -1898,7 +1923,7 @@ do
 App.State.settings = {
     aimbot = false, aimbotTarget = "Head", wallCheck = false, noAimbotOnFriends = false, fovEnabled = true, fov = 120, smoothness = 0,
     predict = false, predictStrength = 5, autoPredict = true, autoPredictCalibration = 3100,
-    shootWhileSprinting = false, hitboxExpander = false, hitboxSize = 5, noFlash = false, noFallDmg = false,
+    shootWhileSprinting = false, hitboxExpander = false, npcEnemies = false, hitboxSize = 5, noFlash = false, noFallDmg = false,
     esp = true, espBoxes = true, espHealth = true, espDist = true, espNames = true, espTeams = true, espTeamsWhite = false, weapon = true,
     tracers = false, chams = false, chamsPriority = "Character", espMaxDist = 1500, clickTp = false,
     vehicleEsp = false, vehicleEspTypes = { tank = true, plane = true, helicopter = true, boat = true, vehicle = true, hovercraft = true }, submarineEsp = App.State.isWarTycoon, uavEsp = App.State.isWarTycoon,
@@ -1915,6 +1940,9 @@ App.State.settings = {
     blackListUserId = 0, blackListName = "", blackListTeamName = "",
     hitSound = "none",
     hitSoundVolume = 3,
+    hitSoundCustomId = "",
+    favoriteConfigs = {},
+    ndCustomTps = {},
     ca_enabled = false, ca_alwaysShow = false, ca_type = "Dot", ca_colorR = 255, ca_colorG = 255, ca_colorB = 255, ca_size = 5,
     accentR = 255, accentG = 255, accentB = 255,
     -- Registered here, before the default snapshot, so config load and Reset All Settings
@@ -2665,7 +2693,7 @@ do
             local label = Instance.new("TextLabel")
             label.Visible = false
             label.BackgroundTransparency = 1
-            label.Font = Enum.Font.GothamMedium
+            label.Font = (App.State and App.State.settings and App.State.settings.newDesign == true) and Enum.Font.GothamBold or Enum.Font.GothamMedium
             label.AutomaticSize = Enum.AutomaticSize.XY
             label.Size = UDim2.fromOffset(0, 0)
             label.TextXAlignment = Enum.TextXAlignment.Left
@@ -3598,7 +3626,7 @@ App.UI.showTeleportConfirm = function(message, onConfirm)
     notif.BackgroundColor3 = App.UI.Theme.PanelBG
     local useNDConfirm = (App.State.settings.newDesign == true)
     if useNDConfirm then
-        notif.BackgroundColor3 = Color3.fromRGB(13, 17, 26)
+        notif.BackgroundColor3 = Color3.fromRGB(26, 31, 44)
         notif.BackgroundTransparency = 0.14
     else
         notif.BackgroundTransparency = 0.08
@@ -3727,7 +3755,7 @@ App.UI.sendSimpleModePrompt = function()
     local useNDSimple = (App.State.settings.newDesign == true)
     local notif = Instance.new("Frame", wrapper)
     notif.Size = UDim2.new(1, 0, 1, 0)
-    notif.BackgroundColor3 = useNDSimple and Color3.fromRGB(13, 17, 26) or App.UI.Theme.PanelBG
+    notif.BackgroundColor3 = useNDSimple and Color3.fromRGB(26, 31, 44) or App.UI.Theme.PanelBG
     notif.BackgroundTransparency = useNDSimple and 0.14 or 0.08
     notif.Position = UDim2.new(1, 50, 0, 0)
     notif.ClipsDescendants = true
@@ -4257,13 +4285,13 @@ App.UI.StatsContainer = StatsContainer
 StatsContainer.BackgroundTransparency = 0.15
 StatsContainer.BackgroundColor3 = App.UI.Theme.PanelBG
 StatsContainer.Position = UDim2.new(0, -160, 0, 62)
-StatsContainer.Size = UDim2.new(0, 118, 0, 24)
-StatsContainer.AutomaticSize = Enum.AutomaticSize.None
+StatsContainer.Size = UDim2.new(0, 0, 0, 24)
+StatsContainer.AutomaticSize = Enum.AutomaticSize.X
 StatsContainer.ClipsDescendants = true
 Instance.new("UICorner", StatsContainer).CornerRadius = UDim.new(0, 6)
 local StatsPad = Instance.new("UIPadding", StatsContainer)
-StatsPad.PaddingLeft = UDim.new(0, 3)
-StatsPad.PaddingRight = UDim.new(0, 3)
+StatsPad.PaddingLeft = UDim.new(0, 6)
+StatsPad.PaddingRight = UDim.new(0, 6)
 if isMobile then
     local statsScale = Instance.new("UIScale", StatsContainer)
     statsScale.Scale = math.clamp(App.State.execState.mobileScale * 1.15, 0.6, 0.9)
@@ -4288,8 +4316,8 @@ StatsLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
 
 local FpsContainer = Instance.new("Frame", StatsContainer)
 FpsContainer.BackgroundTransparency = 1
-FpsContainer.Size = UDim2.new(0, 46, 1, 0)
-FpsContainer.AutomaticSize = Enum.AutomaticSize.None
+FpsContainer.Size = UDim2.new(0, 0, 1, 0)
+FpsContainer.AutomaticSize = Enum.AutomaticSize.X
 
 local FpsLayout = Instance.new("UIListLayout", FpsContainer)
 FpsLayout.FillDirection = Enum.FillDirection.Horizontal
@@ -4298,7 +4326,7 @@ FpsLayout.VerticalAlignment = Enum.VerticalAlignment.Center
 
 local FpsTitle = Instance.new("TextLabel", FpsContainer)
 FpsTitle.BackgroundTransparency = 1
-FpsTitle.Size = UDim2.new(0, 25, 1, 0)
+FpsTitle.Size = UDim2.new(0, 28, 1, 0)
 FpsTitle.Font = Enum.Font.GothamBold
 FpsTitle.TextSize = 12
 FpsTitle.TextColor3 = App.UI.Theme.TextMain
@@ -4306,8 +4334,8 @@ FpsTitle.Text = "FPS: "
 
 local FpsValue = Instance.new("TextLabel", FpsContainer)
 FpsValue.BackgroundTransparency = 1
-FpsValue.Size = UDim2.new(0, 21, 1, 0)
-FpsValue.AutomaticSize = Enum.AutomaticSize.None
+FpsValue.Size = UDim2.new(0, 0, 1, 0)
+FpsValue.AutomaticSize = Enum.AutomaticSize.X
 FpsValue.Font = Enum.Font.GothamBold
 FpsValue.TextSize = 12
 FpsValue.TextColor3 = App.UI.Theme.Accent
@@ -4321,8 +4349,8 @@ Separator1.BorderSizePixel = 0
 
 local PingContainer = Instance.new("Frame", StatsContainer)
 PingContainer.BackgroundTransparency = 1
-PingContainer.Size = UDim2.new(0, 52, 1, 0)
-PingContainer.AutomaticSize = Enum.AutomaticSize.None
+PingContainer.Size = UDim2.new(0, 0, 1, 0)
+PingContainer.AutomaticSize = Enum.AutomaticSize.X
 
 local PingLayout = Instance.new("UIListLayout", PingContainer)
 PingLayout.FillDirection = Enum.FillDirection.Horizontal
@@ -4331,7 +4359,7 @@ PingLayout.VerticalAlignment = Enum.VerticalAlignment.Center
 
 local PingTitle = Instance.new("TextLabel", PingContainer)
 PingTitle.BackgroundTransparency = 1
-PingTitle.Size = UDim2.new(0, 28, 1, 0)
+PingTitle.Size = UDim2.new(0, 32, 1, 0)
 PingTitle.Font = Enum.Font.GothamBold
 PingTitle.TextSize = 12
 PingTitle.TextColor3 = App.UI.Theme.TextMain
@@ -4339,8 +4367,8 @@ PingTitle.Text = "Ping: "
 
 local PingValue = Instance.new("TextLabel", PingContainer)
 PingValue.BackgroundTransparency = 1
-PingValue.Size = UDim2.new(0, 24, 1, 0)
-PingValue.AutomaticSize = Enum.AutomaticSize.None
+PingValue.Size = UDim2.new(0, 0, 1, 0)
+PingValue.AutomaticSize = Enum.AutomaticSize.X
 PingValue.Font = Enum.Font.GothamBold
 PingValue.TextSize = 12
 PingValue.TextColor3 = App.UI.Theme.Accent
@@ -4353,8 +4381,8 @@ PlyStatsContainer.BackgroundTransparency = 0.15
 PlyStatsContainer.BackgroundColor3 = App.UI.Theme.PanelBG
 PlyStatsContainer.AnchorPoint = Vector2.new(1, 0)
 PlyStatsContainer.Position = UDim2.new(1, 150, 0, 46)
-PlyStatsContainer.Size = UDim2.new(0, 102, 0, 24)
-PlyStatsContainer.AutomaticSize = Enum.AutomaticSize.None
+PlyStatsContainer.Size = UDim2.new(0, 0, 0, 24)
+PlyStatsContainer.AutomaticSize = Enum.AutomaticSize.X
 PlyStatsContainer.ClipsDescendants = true
 local PlyStatsPad = Instance.new("UIPadding", PlyStatsContainer)
 PlyStatsPad.PaddingLeft = UDim.new(0, 8)
@@ -4418,7 +4446,7 @@ local lastFps = -1
 local lastPing = -1
 local lastPly = #App.Services.Players:GetPlayers()
 local statsService = nil
-pcall(function() statsService = game:GetService("Stats") end)
+pcall(function() statsService = (App.Services and App.Services.Stats) or game:GetService("Stats") end)
 
 local function readPingMs()
     local ping = 0
@@ -5987,7 +6015,7 @@ function App.UI.Factories.createPlayerRow(opts)
 
     local NameLbl = Instance.new("TextLabel", ContentContainer)
     NameLbl.BackgroundTransparency = 1
-    NameLbl.Font = Enum.Font.GothamMedium
+    NameLbl.Font = Enum.Font.GothamBold
     NameLbl.TextSize = 12
     NameLbl.TextColor3 = App.UI.Theme.TextMain
     NameLbl.TextXAlignment = Enum.TextXAlignment.Left
@@ -5995,7 +6023,7 @@ function App.UI.Factories.createPlayerRow(opts)
 
     local TeamLbl = Instance.new("TextLabel", ContentContainer)
     TeamLbl.BackgroundTransparency = 1
-    TeamLbl.Font = Enum.Font.Gotham
+    TeamLbl.Font = Enum.Font.GothamBold
     TeamLbl.TextSize = 11
     TeamLbl.TextXAlignment = Enum.TextXAlignment.Left
     TeamLbl.AutomaticSize = Enum.AutomaticSize.X
@@ -6023,7 +6051,7 @@ function App.UI.Factories.createPlayerRow(opts)
     StatusLbl.AnchorPoint = Vector2.new(1, 0)
     StatusLbl.Position = UDim2.new(1, -8, 0, 0)
     StatusLbl.BackgroundTransparency = 1
-    StatusLbl.Font = Enum.Font.GothamMedium
+    StatusLbl.Font = Enum.Font.GothamBold
     StatusLbl.TextSize = 11
     StatusLbl.TextXAlignment = Enum.TextXAlignment.Right
     if opts.rightText then
@@ -6089,8 +6117,9 @@ function App.UI.Factories.updatePlayerRowFriendStatus(row, isOnline, plr, onReso
             status.Text = row.DefaultStatusText
             status.TextColor3 = Color3.fromRGB(255, 255, 255)
         elseif isFriend then
-            status.Text = "Friend"
-            status.TextColor3 = Color3.fromRGB(100, 255, 100)
+            status.Text = "♟"
+            status.TextSize = 15
+            status.TextColor3 = Color3.fromRGB(74, 222, 128)
         elseif not isOnline then
             status.Text = "Offline"
             status.TextColor3 = Color3.fromRGB(160, 80, 80)
@@ -6264,6 +6293,9 @@ App.UI.setInterfaceHidden = function(hidden)
     if hidden then
         if App.UI._cancelMenuDrag then App.UI._cancelMenuDrag() end
         App.UI._activeSlider = nil
+        if App.UI.DragBar and App.UI.DragBar.Parent then App.UI.DragBar.Visible = false end
+    elseif App.UI.DragBar and App.UI.DragBar.Parent then
+        App.UI.DragBar.Visible = (App.UI.Frame and App.UI.Frame.Visible == true) and not (App.State.settings.newDesign == true)
     end
     if not interfaceAnimCache then
         interfaceAnimCache = captureInterfaceAnimationState()
@@ -6381,6 +6413,30 @@ App.UI.ToggleMenu = function(forceState)
         local tw = App.Services.TweenService:Create(App.UI.Frame, TweenInfo.new(0.35, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Size = UDim2.new(0, targetFrameW, 0, targetFrameH)})
         table.insert(App.State.activeTweens, tw)
         tw:Play()
+
+        if App.UI.DragBar and App.UI.DragBar.Parent then
+            local showBar = not (App.State.settings.hideScriptInterface == true)
+            local fPos = App.UI.Frame.Position
+            local targetBarX = fPos.X.Offset + (targetFrameW / 2) - 132
+            local startBarY = fPos.Y.Offset + 5
+            local targetBarY = fPos.Y.Offset + targetFrameH + 5
+            App.UI.DragBar.Visible = showBar
+            if showBar then
+                App.UI.DragBar.Position = UDim2.new(fPos.X.Scale, targetBarX, fPos.Y.Scale, startBarY)
+                local twBar = App.Services.TweenService:Create(App.UI.DragBar, TweenInfo.new(0.35, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {
+                    Position = UDim2.new(fPos.X.Scale, targetBarX, fPos.Y.Scale, targetBarY),
+                })
+                table.insert(App.State.activeTweens, twBar)
+                twBar:Play()
+                local dbVis = App.UI.DragBarVisual
+                if dbVis and dbVis.Parent then
+                    App.Services.TweenService:Create(dbVis, TweenInfo.new(0.35, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {
+                        BackgroundTransparency = 0.5,
+                        Size = UDim2.new(0, 200, 0, 6),
+                    }):Play()
+                end
+            end
+        end
         
         if frameGlow then
             local twGlow = App.Services.TweenService:Create(frameGlow, TweenInfo.new(0.35, Enum.EasingStyle.Sine, Enum.EasingDirection.Out), {Size = UDim2.new(0, targetFrameW + 30, 0, targetFrameH + 30)})
@@ -6422,9 +6478,28 @@ App.UI.ToggleMenu = function(forceState)
         local tw = App.Services.TweenService:Create(App.UI.Frame, TweenInfo.new(0.25, Enum.EasingStyle.Sine, Enum.EasingDirection.In), {Size = UDim2.new(0, targetFrameW, 0, 0)})
         table.insert(App.State.activeTweens, tw)
         tw:Play()
+        if App.UI.DragBar and App.UI.DragBar.Parent then
+            local fPos = App.UI.Frame.Position
+            local targetBarX = fPos.X.Offset + (targetFrameW / 2) - 132
+            local twBar = App.Services.TweenService:Create(App.UI.DragBar, TweenInfo.new(0.25, Enum.EasingStyle.Sine, Enum.EasingDirection.In), {
+                Position = UDim2.new(fPos.X.Scale, targetBarX, fPos.Y.Scale, fPos.Y.Offset + 5),
+            })
+            table.insert(App.State.activeTweens, twBar)
+            twBar:Play()
+            local dbVis = App.UI.DragBarVisual
+            if dbVis and dbVis.Parent then
+                App.Services.TweenService:Create(dbVis, TweenInfo.new(0.22, Enum.EasingStyle.Sine, Enum.EasingDirection.In), {
+                    BackgroundTransparency = 1,
+                    Size = UDim2.new(0, 120, 0, 4),
+                }):Play()
+            end
+        end
         tw.Completed:Once(function(state)
             if state == Enum.PlaybackState.Completed and not guiVisible then
                 App.UI.Frame.Visible = false
+                if App.UI.DragBar and App.UI.DragBar.Parent then
+                    App.UI.DragBar.Visible = false
+                end
             end
         end)
         
@@ -6778,6 +6853,7 @@ DragBar.Visible = App.UI.Frame.Visible
 DragBar.ZIndex = 9999
 
 local DragBarVisual = Instance.new("Frame", DragBar)
+App.UI.DragBarVisual = DragBarVisual
 DragBarVisual.Size = UDim2.new(0, 200, 0, 6)
 DragBarVisual.AnchorPoint = Vector2.new(0.5, 0.5)
 DragBarVisual.Position = UDim2.new(0.5, 0, 0.5, 0)
@@ -6812,7 +6888,7 @@ end
 App.UI._cancelMenuDrag = cancelMenuDrag
 
 table.insert(App.State.scriptConnections, App.UI.Frame:GetPropertyChangedSignal("Visible"):Connect(function()
-    local isVis = App.UI.Frame.Visible and not (App.State.settings.newDesign == true)
+    local isVis = App.UI.Frame.Visible and not (App.State.settings.newDesign == true) and not (App.State.settings.hideScriptInterface == true)
     DragBar.Visible = isVis
     if not isVis then
         cancelMenuDrag()
@@ -6941,6 +7017,32 @@ App.UI.Pages.PageMisc, App.UI.Pages.MiscLeft, App.UI.Pages.MiscRight = App.UI.Fa
 -- In Simple Mode the Rage tab is removed, but Gun Kill Aura remains available
 -- as the one Rage feature supported by lightweight executors.
 App.State.shared.killAuraEnemySelections = App.State.shared.killAuraEnemySelections or {}
+App.State.shared.areAllKillAuraEnemiesSelected = function(excludePlayer)
+    local selections = App.State.shared.killAuraEnemySelections
+    if type(selections) ~= "table" then return true end
+    for _, candidate in ipairs(App.Services.Players:GetPlayers()) do
+        if candidate ~= App.State.LocalPlayer and candidate ~= excludePlayer
+            and selections[candidate.UserId] == false then
+            return false
+        end
+    end
+    return true
+end
+App.State.shared.prepareKillAuraEnemyPlayerJoin = function(player)
+    if not player or player == App.State.LocalPlayer then return true end
+    local selections = App.State.shared.killAuraEnemySelections
+    if type(selections) ~= "table" then
+        selections = {}
+        App.State.shared.killAuraEnemySelections = selections
+    end
+    local autoSelect = App.State.shared.areAllKillAuraEnemiesSelected(player)
+    if autoSelect then
+        selections[player.UserId] = nil
+    else
+        selections[player.UserId] = false
+    end
+    return autoSelect
+end
 App.State.shared.isKillAuraEnemySelected = function(player)
     if not player then return false end
     local selections = App.State.shared.killAuraEnemySelections
@@ -6948,6 +7050,12 @@ App.State.shared.isKillAuraEnemySelected = function(player)
     local value = selections[player.UserId]
     return value ~= false
 end
+
+table.insert(App.State.scriptConnections, App.Services.Players.PlayerAdded:Connect(function(player)
+    if App.State.shared.prepareKillAuraEnemyPlayerJoin then
+        App.State.shared.prepareKillAuraEnemyPlayerJoin(player)
+    end
+end))
 
 App.UI.ensureKillAuraEnemySelector = function(parent)
     if not parent then return nil end
@@ -7042,6 +7150,9 @@ App.UI.ensureKillAuraEnemySelector = function(parent)
         end))
         table.insert(App.State.scriptConnections, App.Services.Players.PlayerAdded:Connect(function(plr)
             departing[plr.Name] = nil
+            if App.State.shared.prepareKillAuraEnemyPlayerJoin then
+                App.State.shared.prepareKillAuraEnemyPlayerJoin(plr)
+            end
             refreshRow(plr.Name)
         end))
         table.insert(App.State.scriptConnections, App.Services.Players.PlayerRemoving:Connect(function(plr)
@@ -7687,7 +7798,7 @@ do
                 return math.floor(value * 1000 + 0.5)
             end
         end
-        local okStats, stats = pcall(function() return game:GetService("Stats") end)
+        local okStats, stats = pcall(function() return (App.Services and App.Services.Stats) or game:GetService("Stats") end)
         if okStats and stats then
             local okValue, value = pcall(function()
                 return stats.Network.ServerStatsItem["Data Ping"]:GetValue()
@@ -8416,7 +8527,7 @@ do
         local grad = panel:FindFirstChild("NDDevGrad")
         if useNewDesign then
             App.Services.TweenService:Create(panel, TweenInfo.new(0.24, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
-                BackgroundColor3 = Color3.fromRGB(13, 17, 26),
+                BackgroundColor3 = Color3.fromRGB(26, 31, 44),
                 BackgroundTransparency = 0.14,
             }):Play()
             if corner then corner.CornerRadius = UDim.new(0, 16) end
@@ -11490,7 +11601,7 @@ do
         fov = { type = "number", min = 20, max = 350 }, smoothness = { type = "number", min = 0, max = 100 },
         predict = "boolean", predictStrength = { type = "number", min = 1, max = 100 },
         autoPredict = "boolean", autoPredictCalibration = { type = "number", min = 3000, max = 3200 },
-        hitboxExpander = "boolean", hitboxSize = { type = "number", min = 2, max = 50 }, noFlash = "boolean", clickTp = "boolean",
+        hitboxExpander = "boolean", npcEnemies = "boolean", hitboxSize = { type = "number", min = 2, max = 50 }, noFlash = "boolean", clickTp = "boolean",
         fly = "boolean", vehicleFly = "boolean", flySpeed = { type = "number", min = 5, max = 1000 }, vehicleFlySpeed = { type = "number", min = 5, max = 1000 },
         noclip = "boolean", infiniteJump = "boolean", customWalkspeed = "boolean",
         walkspeedValue = { type = "number", min = 16, max = 1000 }, freeCam = "boolean",
@@ -12748,6 +12859,7 @@ do
         local dockActive = false
         local dockOpen = false
         local barVisible = true -- toggled by K: when false, bar hides AND hover won't open dock
+        App.State.shared.newDesignMenuPeekOpen = barVisible
         local dockAnimToken = 0
         local dockTweens = {}
         local topWindowZ = 20
@@ -12792,24 +12904,29 @@ do
         end
 
         -- Thin white bar when idle (5px), thickens to 9px and sinks halfway off-screen when dock opens
-        local BAR_IDLE_H = 5
-        local BAR_OPEN_H = 9
-        local BAR_IDLE_POS = UDim2.new(0.5, 0, 1, -12)
+        local BAR_IDLE_H = 6
+        local BAR_OPEN_H = 10
+        local BAR_IDLE_POS = UDim2.new(0.5, 0, 1, -13)
         local BAR_OPEN_POS = UDim2.new(0.5, 0, 1, 5)
-        local BAR_HIDDEN_POS = UDim2.new(0.5, 0, 1, 24)
+        local BAR_HIDDEN_POS = UDim2.new(0.5, 0, 1, 26)
 
         local dockBar = Instance.new("Frame")
         dockBar.Name = "NewDesignHomeBar"
         dockBar.AnchorPoint = Vector2.new(0.5, 1)
         dockBar.Position = BAR_HIDDEN_POS
-        dockBar.Size = UDim2.new(0, 200, 0, BAR_IDLE_H)
-        dockBar.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-        dockBar.BackgroundTransparency = 0.42
+        dockBar.Size = UDim2.new(0, 212, 0, BAR_IDLE_H)
+        dockBar.BackgroundColor3 = Color3.fromRGB(235, 242, 255)
+        dockBar.BackgroundTransparency = 0.30
         dockBar.BorderSizePixel = 0
         dockBar.ZIndex = 90
         local barCorner = Instance.new("UICorner")
         barCorner.CornerRadius = UDim.new(1, 0)
         barCorner.Parent = dockBar
+        local barStroke = Instance.new("UIStroke")
+        barStroke.Color = Color3.fromRGB(255, 255, 255)
+        barStroke.Thickness = 1
+        barStroke.Transparency = 0.65
+        barStroke.Parent = dockBar
         dockBar.Parent = ndGui
 
         local DOCK_ZONE_W = 580
@@ -12838,7 +12955,7 @@ do
         ndInfoCard.AnchorPoint = Vector2.new(0.5, 0.5)
         ndInfoCard.Position = UDim2.new(0.5, 0, 0.5, 0)
         ndInfoCard.Size = UDim2.new(0, 300, 0, 140)
-        ndInfoCard.BackgroundColor3 = Color3.fromRGB(22, 26, 38)
+        ndInfoCard.BackgroundColor3 = Color3.fromRGB(34, 41, 58)
         ndInfoCard.BackgroundTransparency = 0.08
         ndInfoCard.BorderSizePixel = 0
         ndInfoCard.ZIndex = 201
@@ -13088,7 +13205,7 @@ do
         ndRenameCard.AnchorPoint = Vector2.new(0.5, 0.5)
         ndRenameCard.Position = UDim2.new(0.5, 0, 0.5, 0)
         ndRenameCard.Size = UDim2.new(0, 310, 0, 152)
-        ndRenameCard.BackgroundColor3 = Color3.fromRGB(22, 26, 38)
+        ndRenameCard.BackgroundColor3 = Color3.fromRGB(34, 41, 58)
         ndRenameCard.BackgroundTransparency = 0.08
         ndRenameCard.BorderSizePixel = 0
         ndRenameCard.ZIndex = 211
@@ -13250,7 +13367,7 @@ do
         ndStatsPill.Position = UDim2.new(0, -240, 0, 70)
         ndStatsPill.Size = UDim2.new(0, 128, 0, 26)
         ndStatsPill.AutomaticSize = Enum.AutomaticSize.None
-        ndStatsPill.BackgroundColor3 = Color3.fromRGB(13, 17, 26)
+        ndStatsPill.BackgroundColor3 = Color3.fromRGB(38, 46, 65)
         ndStatsPill.BackgroundTransparency = 0.16
         ndStatsPill.BorderSizePixel = 0
         ndStatsPill.ClipsDescendants = true
@@ -13273,7 +13390,7 @@ do
         ndPlyPill.Position = UDim2.new(1, 200, 0, 56)
         ndPlyPill.Size = UDim2.new(0, 0, 0, 23)
         ndPlyPill.AutomaticSize = Enum.AutomaticSize.X
-        ndPlyPill.BackgroundColor3 = Color3.fromRGB(13, 17, 26)
+        ndPlyPill.BackgroundColor3 = Color3.fromRGB(38, 46, 65)
         ndPlyPill.BackgroundTransparency = 0.16
         ndPlyPill.BorderSizePixel = 0
         ndPlyPill.ClipsDescendants = true
@@ -13310,7 +13427,7 @@ do
                 end
                 local pingVal = 0
                 pcall(function()
-                    local st = game:GetService("Stats")
+                    local st = (App.Services and App.Services.Stats) or game:GetService("Stats")
                     local net = st and st:FindFirstChild("Network")
                     local ssi = net and net:FindFirstChild("ServerStatsItem")
                     local dp = ssi and ssi:FindFirstChild("Data Ping")
@@ -13391,7 +13508,7 @@ do
             local card = Instance.new("Frame")
             card.Size = UDim2.new(1, 0, 0, targetH)
             card.Position = UDim2.new(1, 22, 0, 0)
-            card.BackgroundColor3 = Color3.fromRGB(13, 17, 26)
+            card.BackgroundColor3 = Color3.fromRGB(38, 46, 65)
             card.BackgroundTransparency = 1
             card.BorderSizePixel = 0
             card.ClipsDescendants = true
@@ -14055,7 +14172,7 @@ do
             ib.Size = UDim2.new(0, 17, 0, 17)
             ib.AnchorPoint = Vector2.new(1, 0.5)
             ib.Position = UDim2.new(1, -54, 0.5, 0)
-            ib.BackgroundColor3 = Color3.fromRGB(32, 38, 52)
+            ib.BackgroundColor3 = Color3.fromRGB(45, 53, 71)
             ib.Text = ""
             ib.AutoButtonColor = false
             ib.ZIndex = parent.ZIndex + 3
@@ -14087,7 +14204,7 @@ do
             end))
             table.insert(App.State.scriptConnections, ib.MouseLeave:Connect(function()
                 TweenService:Create(ib, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-                    BackgroundColor3 = Color3.fromRGB(32, 38, 52),
+                    BackgroundColor3 = Color3.fromRGB(45, 53, 71),
                 }):Play()
                 TweenService:Create(ibs, TweenInfo.new(0.14), {
                     Color = Color3.fromRGB(160, 195, 255),
@@ -14105,7 +14222,7 @@ do
         local function createNDToggle(parent, labelText, settingKey, accentColor, onChange, infoOpts)
             local row = Instance.new("TextButton")
             row.Size = UDim2.new(1, 0, 0, 36)
-            row.BackgroundColor3 = Color3.fromRGB(22, 28, 42)
+            row.BackgroundColor3 = Color3.fromRGB(35, 43, 62)
             row.BackgroundTransparency = 0.42
             row.BorderSizePixel = 0
             row.Text = ""
@@ -14133,7 +14250,7 @@ do
             track.AnchorPoint = Vector2.new(1, 0.5)
             track.Position = UDim2.new(1, -8, 0.5, 0)
             track.Size = UDim2.new(0, 40, 0, 21)
-            track.BackgroundColor3 = Color3.fromRGB(32, 37, 49)
+            track.BackgroundColor3 = Color3.fromRGB(44, 51, 68)
             track.BorderSizePixel = 0
             track.ZIndex = row.ZIndex + 1
             local trc = Instance.new("UICorner"); trc.CornerRadius = UDim.new(1, 0); trc.Parent = track
@@ -14178,13 +14295,13 @@ do
 
             table.insert(App.State.scriptConnections, row.MouseEnter:Connect(function()
                 TweenService:Create(row, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-                    BackgroundColor3 = Color3.fromRGB(30, 38, 56),
+                    BackgroundColor3 = Color3.fromRGB(44, 53, 74),
                     BackgroundTransparency = 0.28,
                 }):Play()
             end))
             table.insert(App.State.scriptConnections, row.MouseLeave:Connect(function()
                 TweenService:Create(row, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-                    BackgroundColor3 = Color3.fromRGB(22, 28, 42),
+                    BackgroundColor3 = Color3.fromRGB(35, 43, 62),
                     BackgroundTransparency = 0.42,
                 }):Play()
             end))
@@ -14249,7 +14366,7 @@ do
             local track = Instance.new("Frame")
             track.Size = UDim2.new(1, -20, 0, 5)
             track.Position = UDim2.new(0, 10, 0, 24)
-            track.BackgroundColor3 = Color3.fromRGB(36, 42, 56)
+            track.BackgroundColor3 = Color3.fromRGB(48, 56, 74)
             track.BorderSizePixel = 0
             track.ZIndex = card.ZIndex + 1
             local trc = Instance.new("UICorner"); trc.CornerRadius = UDim.new(1, 0); trc.Parent = track
@@ -14338,7 +14455,7 @@ do
                 if not sliding then
                     TweenService:Create(card, TweenInfo.new(0.14), { BackgroundTransparency = 0.94 }):Play()
                     TweenService:Create(cs, TweenInfo.new(0.14), { Color = Color3.fromRGB(255, 255, 255), Transparency = 0.88 }):Play()
-                    TweenService:Create(track, TweenInfo.new(0.14), { BackgroundColor3 = Color3.fromRGB(36, 42, 56) }):Play()
+                    TweenService:Create(track, TweenInfo.new(0.14), { BackgroundColor3 = Color3.fromRGB(48, 56, 74) }):Play()
                 end
             end))
             table.insert(App.State.scriptConnections, hit.MouseEnter:Connect(function()
@@ -14350,7 +14467,7 @@ do
                 if not sliding then
                     TweenService:Create(thScale, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 1 }):Play()
                     TweenService:Create(ths, TweenInfo.new(0.14), { Transparency = 1 }):Play()
-                    TweenService:Create(track, TweenInfo.new(0.14), { BackgroundColor3 = sliderHovered and Color3.fromRGB(54, 64, 88) or Color3.fromRGB(36, 42, 56) }):Play()
+                    TweenService:Create(track, TweenInfo.new(0.14), { BackgroundColor3 = sliderHovered and Color3.fromRGB(54, 64, 88) or Color3.fromRGB(48, 56, 74) }):Play()
                 end
             end))
             table.insert(App.State.scriptConnections, valBox.MouseEnter:Connect(function()
@@ -14400,6 +14517,7 @@ do
             btn.Parent = parent
 
             local tLbl = Instance.new("TextLabel")
+            tLbl.Name = "PlayerLabel"
             tLbl.Size = UDim2.new(1, hasChevron and -26 or -12, 1, 0)
             tLbl.Position = UDim2.new(0, hasChevron and 12 or 6, 0, 0)
             tLbl.BackgroundTransparency = 1
@@ -14435,6 +14553,112 @@ do
             return btn, ch
         end
 
+        App.UI.decorateNDPlayerButton = function(btn, player)
+            if not btn or not btn.Parent or not player then return end
+            local labelFont = Enum.Font.GothamBold
+            local labelColor = Color3.fromRGB(244, 246, 250)
+            local nameLabel = btn:FindFirstChild("PlayerLabel")
+            if not nameLabel then
+                local existingText = btn.Text
+                btn.Text = ""
+                nameLabel = Instance.new("TextLabel")
+                nameLabel.Name = "PlayerLabel"
+                nameLabel.BackgroundTransparency = 1
+                nameLabel.Text = existingText
+                nameLabel.TextColor3 = labelColor
+                nameLabel.Font = labelFont
+                nameLabel.TextSize = 11
+                nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+                nameLabel.ZIndex = btn.ZIndex + 1
+                nameLabel.Parent = btn
+            end
+            nameLabel.Position = UDim2.new(0, 12, 0, 0)
+            nameLabel.Size = UDim2.new(1, -150, 1, 0)
+            nameLabel.TextXAlignment = Enum.TextXAlignment.Left
+            nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+            nameLabel.TextColor3 = labelColor
+            nameLabel.Font = labelFont
+            nameLabel.TextSize = 11
+            local oldTeam = btn:FindFirstChild("PlayerTeamBadge")
+            if oldTeam then oldTeam:Destroy() end
+            local teamLabel = Instance.new("TextLabel")
+            teamLabel.Name = "PlayerTeamBadge"
+            teamLabel.AnchorPoint = Vector2.new(1, 0.5)
+            teamLabel.Position = UDim2.new(1, -28, 0.5, 0)
+            teamLabel.Size = UDim2.new(0, 108, 0, 20)
+            teamLabel.BackgroundTransparency = 1
+            teamLabel.Font = nameLabel.Font
+            teamLabel.TextSize = nameLabel.TextSize
+            teamLabel.TextXAlignment = Enum.TextXAlignment.Right
+            teamLabel.TextTruncate = Enum.TextTruncate.AtEnd
+            teamLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+            teamLabel.ZIndex = btn.ZIndex + 2
+            teamLabel.Parent = btn
+            local previousFriendIcon = btn:FindFirstChild("PlayerFriendIcon")
+            if previousFriendIcon then previousFriendIcon:Destroy() end
+            local friendIcon = Instance.new("Frame")
+            friendIcon.Name = "PlayerFriendIcon"
+            friendIcon.AnchorPoint = Vector2.new(1, 0.5)
+            friendIcon.Position = UDim2.new(1, -8, 0.5, 0)
+            friendIcon.Size = UDim2.new(0, 14, 0, 16)
+            friendIcon.BackgroundTransparency = 1
+            friendIcon.Visible = false
+            friendIcon.ZIndex = btn.ZIndex + 3
+            friendIcon.Parent = btn
+            local head = Instance.new("Frame")
+            head.Name = "Head"
+            head.AnchorPoint = Vector2.new(0.5, 0)
+            head.Position = UDim2.new(0.5, 0, 0, 0)
+            head.Size = UDim2.new(0, 6, 0, 6)
+            head.BackgroundColor3 = Color3.fromRGB(74, 222, 128)
+            head.BorderSizePixel = 0
+            head.ZIndex = friendIcon.ZIndex
+            head.Parent = friendIcon
+            local headCorner = Instance.new("UICorner")
+            headCorner.CornerRadius = UDim.new(1, 0)
+            headCorner.Parent = head
+            local body = Instance.new("Frame")
+            body.Name = "Body"
+            body.AnchorPoint = Vector2.new(0.5, 1)
+            body.Position = UDim2.new(0.5, 0, 1, 0)
+            body.Size = UDim2.new(0, 12, 0, 8)
+            body.BackgroundColor3 = Color3.fromRGB(74, 222, 128)
+            body.BorderSizePixel = 0
+            body.ZIndex = friendIcon.ZIndex
+            body.Parent = friendIcon
+            local bodyCorner = Instance.new("UICorner")
+            bodyCorner.CornerRadius = UDim.new(0.7, 0)
+            bodyCorner.Parent = body
+
+            local function updateTeam()
+                if not teamLabel.Parent then return end
+                local team = player.Team
+                if team then
+                    teamLabel.Text = team.Name
+                else
+                    teamLabel.Text = "No Team"
+                end
+                teamLabel.TextColor3 = Color3.fromRGB(255, 255, 255)
+                teamLabel.TextTransparency = 0
+                teamLabel.TextStrokeTransparency = 1
+                teamLabel.Font = nameLabel.Font
+                teamLabel.TextSize = nameLabel.TextSize
+            end
+            updateTeam()
+            local connections = {}
+            table.insert(connections, player:GetPropertyChangedSignal("Team"):Connect(updateTeam))
+            local function setFriend(result)
+                if friendIcon and friendIcon.Parent then friendIcon.Visible = (result == true) end
+            end
+            if App.State.execState and type(App.State.execState.isFriend) == "function" then
+                local result = App.State.execState.isFriend(player, setFriend)
+                setFriend(result == true)
+            end
+            table.insert(connections, btn.Destroying:Connect(function()
+                for _, conn in ipairs(connections) do pcall(function() conn:Disconnect() end) end
+            end))
+        end
+
         local function createNDSegment(parent, titleText, options, currentVal, accentColor, onSelect)
             local wrap = Instance.new("Frame")
             wrap.Size = UDim2.new(1, 0, 0, 34)
@@ -14464,7 +14688,7 @@ do
             bar.AnchorPoint = Vector2.new(1, 0.5)
             bar.Position = UDim2.new(1, -6, 0.5, 0)
             bar.Size = UDim2.new(barScale, -6, 0, 24)
-            bar.BackgroundColor3 = Color3.fromRGB(28, 33, 44)
+            bar.BackgroundColor3 = Color3.fromRGB(40, 48, 66)
             bar.BorderSizePixel = 0
             bar.ZIndex = wrap.ZIndex + 1
             local bc = Instance.new("UICorner"); bc.CornerRadius = UDim.new(1, 0); bc.Parent = bar
@@ -14547,7 +14771,7 @@ do
             for _, it in ipairs(items) do
                 local chip = Instance.new("TextButton")
                 chip.Size = UDim2.new(wFrac, -4, 0, 26)
-                chip.BackgroundColor3 = tableRef[it.key] and accentColor or Color3.fromRGB(32, 37, 49)
+                chip.BackgroundColor3 = tableRef[it.key] and accentColor or Color3.fromRGB(44, 51, 68)
                 chip.BackgroundTransparency = tableRef[it.key] and 0.25 or 0.1
                 chip.Text = it.label
                 chip.TextColor3 = tableRef[it.key] and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(175, 185, 205)
@@ -14567,7 +14791,7 @@ do
                     wb.AnchorPoint = Vector2.new(1, 0.5)
                     wb.Position = UDim2.new(1, -4, 0.5, 0)
                     wb.Size = UDim2.new(0, 18, 0, 18)
-                    wb.BackgroundColor3 = Color3.fromRGB(22, 26, 38)
+                    wb.BackgroundColor3 = Color3.fromRGB(34, 41, 58)
                     wb.Text = ""
                     wb.AutoButtonColor = false
                     wb.ZIndex = chip.ZIndex + 2
@@ -14623,7 +14847,7 @@ do
                     local nv = not (tableRef[it.key] == true)
                     tableRef[it.key] = nv
                     TweenService:Create(chip, TweenInfo.new(0.16), {
-                        BackgroundColor3 = nv and accentColor or Color3.fromRGB(32, 37, 49),
+                        BackgroundColor3 = nv and accentColor or Color3.fromRGB(44, 51, 68),
                         BackgroundTransparency = nv and 0.25 or 0.1,
                         TextColor3 = nv and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(175, 185, 205),
                     }):Play()
@@ -14664,7 +14888,7 @@ do
             kBtn.AnchorPoint = Vector2.new(1, 0.5)
             kBtn.Position = UDim2.new(1, -8, 0.5, 0)
             kBtn.Size = UDim2.new(0, 72, 0, 21)
-            kBtn.BackgroundColor3 = Color3.fromRGB(36, 42, 56)
+            kBtn.BackgroundColor3 = Color3.fromRGB(48, 56, 74)
             kBtn.Text = formatKeyCode(App.State.settings.binds[bindKey])
             kBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
             kBtn.Font = Enum.Font.GothamBold
@@ -14685,7 +14909,7 @@ do
                 TweenService:Create(kbScale, TweenInfo.new(0.14, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1.07 }):Play()
             end))
             table.insert(App.State.scriptConnections, kBtn.MouseLeave:Connect(function()
-                TweenService:Create(kBtn, TweenInfo.new(0.14), { BackgroundColor3 = Color3.fromRGB(36, 42, 56) }):Play()
+                TweenService:Create(kBtn, TweenInfo.new(0.14), { BackgroundColor3 = Color3.fromRGB(48, 56, 74) }):Play()
                 TweenService:Create(kbs, TweenInfo.new(0.14), { Transparency = 0.55, Thickness = 1 }):Play()
                 TweenService:Create(kbScale, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Scale = 1 }):Play()
             end))
@@ -14854,8 +15078,7 @@ do
                     { "Gun Kill Aura", "rageGunKillAura", "rageGunKillAura" },
                     { "Gun Shield Aura", "rageGunShieldAura", "rageGunShieldAura" },
                     { "C-RAM Kill Aura", "rageCramKillAura", "rageCramKillAura" },
-                    { "Rocket Spam", "rageRocketSpam", "rageRocketSpam" },
-                    { "Stinger Orbit", "rageStingerOrbit", "rageStingerOrbit" },
+                    -- Retired: these legacy launch/orbit workers no longer match current game behavior.
                 },
                 Misc = {
                     { "Menu Keybind", "menuKey", nil },
@@ -14878,7 +15101,7 @@ do
             win.AnchorPoint = Vector2.new(0.5, 0.5)
             win.Size = UDim2.new(0, BASE_W, 0, WIN_H)
             win.Position = UDim2.new(0.5, 0, 0, -WIN_H)
-            win.BackgroundColor3 = Color3.fromRGB(13, 17, 26)
+            win.BackgroundColor3 = Color3.fromRGB(38, 46, 65)
             win.BackgroundTransparency = 0.14
             win.BorderSizePixel = 0
             win.Visible = false
@@ -15222,6 +15445,73 @@ do
                 return h
             end
 
+            local function buildKillAuraEnemiesPanel(side)
+                createSideInfoText(side, "Toggle players targeted by Gun Kill Aura. New players join selected only while every current player is selected.")
+                App.State.shared.killAuraEnemySelections = App.State.shared.killAuraEnemySelections or {}
+                local selections = App.State.shared.killAuraEnemySelections
+                local rowByUserId = {}
+
+                local function addPlayerRow(player, isNew)
+                    if not player or player == App.State.LocalPlayer then return end
+                    local userId = player.UserId
+                    if rowByUserId[userId] and rowByUserId[userId].Parent then return end
+                    if isNew and App.State.shared.prepareKillAuraEnemyPlayerJoin then
+                        App.State.shared.prepareKillAuraEnemyPlayerJoin(player)
+                    end
+                    local btnRef
+                    local function isSelected()
+                        return selections[userId] ~= false
+                    end
+                    local function updateRow(animate)
+                        if not btnRef or not btnRef.Parent then return end
+                        local selected = isSelected()
+                        local nameLabel = btnRef:FindFirstChild("PlayerLabel")
+                        local text = tostring(player.DisplayName or player.Name) .. "  (" .. (selected and "ON" or "OFF") .. ")"
+                        if nameLabel and nameLabel:IsA("TextLabel") then
+                            nameLabel.Text = text
+                        else
+                            btnRef.Text = text
+                        end
+                        local target = selected and accent or Color3.fromRGB(74, 80, 92)
+                        if animate then
+                            TweenService:Create(btnRef, TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+                                BackgroundColor3 = target,
+                            }):Play()
+                        else
+                            btnRef.BackgroundColor3 = target
+                        end
+                    end
+                    btnRef = createNDButton(side,
+                        tostring(player.DisplayName or player.Name) .. "  (" .. (isSelected() and "ON" or "OFF") .. ")",
+                        isSelected() and accent or Color3.fromRGB(74, 80, 92),
+                        function()
+                            selections[userId] = selections[userId] == false
+                            updateRow(true)
+                        end)
+                    rowByUserId[userId] = btnRef
+                    if App.UI.decorateNDPlayerButton then App.UI.decorateNDPlayerButton(btnRef, player) end
+                    updateRow(false)
+                end
+
+                for _, player in ipairs(App.Services.Players:GetPlayers()) do
+                    addPlayerRow(player, false)
+                end
+
+                local addedConnection = App.Services.Players.PlayerAdded:Connect(function(player)
+                    addPlayerRow(player, true)
+                end)
+                local removingConnection = App.Services.Players.PlayerRemoving:Connect(function(player)
+                    local row = rowByUserId[player.UserId]
+                    rowByUserId[player.UserId] = nil
+                    if row and row.Parent then row:Destroy() end
+                end)
+                side.Destroying:Connect(function()
+                    pcall(function() addedConnection:Disconnect() end)
+                    pcall(function() removingConnection:Disconnect() end)
+                    table.clear(rowByUserId)
+                end)
+            end
+
             if def.key == "DevTools" then
                 local controls = App.UI._devControls or {}
                 local layoutOrder = 0
@@ -15242,7 +15532,7 @@ do
                 local function createDevToggleRow(parent, ctrl)
                     local row = Instance.new("TextButton")
                     row.Size = UDim2.new(1, 0, 0, 36)
-                    row.BackgroundColor3 = Color3.fromRGB(22, 28, 42)
+                    row.BackgroundColor3 = Color3.fromRGB(35, 43, 62)
                     row.BackgroundTransparency = 0.42
                     row.BorderSizePixel = 0
                     row.Text = ""
@@ -15275,7 +15565,7 @@ do
                     track.AnchorPoint = Vector2.new(1, 0.5)
                     track.Position = UDim2.new(1, -8, 0.5, 0)
                     track.Size = UDim2.new(0, 40, 0, 21)
-                    track.BackgroundColor3 = Color3.fromRGB(32, 37, 49)
+                    track.BackgroundColor3 = Color3.fromRGB(44, 51, 68)
                     track.BorderSizePixel = 0
                     track.ZIndex = row.ZIndex + 1
                     local trackCorner = Instance.new("UICorner")
@@ -15333,13 +15623,13 @@ do
                     syncVisual(true)
                     table.insert(App.State.scriptConnections, row.MouseEnter:Connect(function()
                         TweenService:Create(row, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-                            BackgroundColor3 = Color3.fromRGB(30, 38, 56),
+                            BackgroundColor3 = Color3.fromRGB(44, 53, 74),
                             BackgroundTransparency = 0.28,
                         }):Play()
                     end))
                     table.insert(App.State.scriptConnections, row.MouseLeave:Connect(function()
                         TweenService:Create(row, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-                            BackgroundColor3 = Color3.fromRGB(22, 28, 42),
+                            BackgroundColor3 = Color3.fromRGB(35, 43, 62),
                             BackgroundTransparency = 0.42,
                         }):Play()
                     end))
@@ -15460,6 +15750,12 @@ do
                     if not hbState and App.Features.resetHitboxes then App.Features.resetHitboxes() end
                 end)
                 createNDSlider(r, "Hitbox Size", 2, 50, 1, "hitboxSize", accent)
+                if not App.State.isWarTycoon then
+                    l, r = createNDRow2(mainScroll, 36)
+                    createNDToggle(l, "NPC Enemies Too", "npcEnemies", accent, function(npcState)
+                        if not npcState and App.Features.resetHitboxes then App.Features.resetHitboxes() end
+                    end)
+                end
 
                 addNDSectionHeader("TARGETING & CHECKS")
                 l, r = createNDRow2(mainScroll, 36)
@@ -15485,25 +15781,7 @@ do
                 createNDToggle(l, "Gun Kill Aura", "rageGunKillAura", accent)
                 createNDButton(r, "Gun Kill Aura Enemies", accent, function()
                     openSidePanel("ka_enemies", "Kill Aura Enemies", function(side)
-                        createSideInfoText(side, "Toggle players targeted by Gun Kill Aura.")
-                        App.State.shared.killAuraEnemySelections = App.State.shared.killAuraEnemySelections or {}
-                        local selections = App.State.shared.killAuraEnemySelections
-                        for _, plr in ipairs(App.Services.Players:GetPlayers()) do
-                            if plr ~= App.State.LocalPlayer then
-                                local row = Instance.new("TextButton")
-                                row.Size = UDim2.new(1, -8, 0, 30)
-                                row.BackgroundColor3 = selections[plr.UserId] == false and Color3.fromRGB(35, 40, 52) or accent
-                                row.TextColor3 = Color3.new(1, 1, 1)
-                                row.Text = plr.DisplayName .. " (@" .. plr.Name .. ")"
-                                row.Font = Enum.Font.Gotham
-                                row.TextSize = 12
-                                row.Parent = side
-                                row.MouseButton1Click:Connect(function()
-                                    selections[plr.UserId] = not (selections[plr.UserId] ~= false)
-                                    row.BackgroundColor3 = selections[plr.UserId] == false and Color3.fromRGB(35, 40, 52) or accent
-                                end)
-                            end
-                        end
+                        buildKillAuraEnemiesPanel(side)
                     end)
                 end)
                 createNDToggle(mainScroll, "Gun Shield Aura", "rageGunShieldAura", accent)
@@ -15547,14 +15825,13 @@ do
                                                 TweenService:Create(btnScaleRef, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
                                             end
                                         end
-                                        for _, ch in ipairs(btnRef:GetChildren()) do
-                                            if ch:IsA("TextLabel") and ch.Name ~= "Chevron" then
-                                                ch.Text = (on and "✓  " or "") .. name
-                                                if instant then
-                                                    ch.TextColor3 = targetTxtCol
-                                                else
-                                                    TweenService:Create(ch, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { TextColor3 = targetTxtCol }):Play()
-                                                end
+                                        local nameLabel = btnRef:FindFirstChild("PlayerLabel")
+                                        if nameLabel and nameLabel:IsA("TextLabel") then
+                                            nameLabel.Text = (on and "✓  " or "") .. name
+                                            if instant then
+                                                nameLabel.TextColor3 = targetTxtCol
+                                            else
+                                                TweenService:Create(nameLabel, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { TextColor3 = targetTxtCol }):Play()
                                             end
                                         end
                                     end
@@ -15563,6 +15840,7 @@ do
                                     App.State.settings.whitelist[name] = not App.State.settings.whitelist[name] or nil
                                     updateWLVisual(false)
                                 end)
+                                if App.UI.decorateNDPlayerButton then App.UI.decorateNDPlayerButton(btnRef, plr) end
                                 btnScaleRef = btnRef:FindFirstChildOfClass("UIScale")
                                 if not btnScaleRef then
                                     btnScaleRef = Instance.new("UIScale")
@@ -15588,7 +15866,7 @@ do
 
                         local idBox = Instance.new("TextBox")
                         idBox.Size = UDim2.new(1, -68, 1, 0)
-                        idBox.BackgroundColor3 = Color3.fromRGB(28, 34, 48)
+                        idBox.BackgroundColor3 = Color3.fromRGB(41, 49, 68)
                         idBox.Text = tostring(App.State.settings.hitSoundCustomId or "")
                         idBox.PlaceholderText = "Custom Sound ID..."
                         idBox.PlaceholderColor3 = Color3.fromRGB(130, 145, 170)
@@ -15712,7 +15990,7 @@ do
                         local statusLbl = createSideInfoText(s, "Save multiple named teleport spots.")
                         local tpNameBox = Instance.new("TextBox")
                         tpNameBox.Size = UDim2.new(1, 0, 0, 32)
-                        tpNameBox.BackgroundColor3 = Color3.fromRGB(28, 34, 48)
+                        tpNameBox.BackgroundColor3 = Color3.fromRGB(41, 49, 68)
                         tpNameBox.Text = ""
                         tpNameBox.PlaceholderText = "Spot name..."
                         tpNameBox.PlaceholderColor3 = Color3.fromRGB(130, 145, 170)
@@ -15932,13 +16210,14 @@ do
                         createSideInfoText(s, "Tap a player to teleport directly.")
                         for _, plr in ipairs(App.Services.Players:GetPlayers()) do
                             if plr ~= App.State.LocalPlayer then
-                                createNDButton(s, plr.Name, accent, function()
+                                local playerBtn = createNDButton(s, plr.Name, accent, function()
                                     local myChr = App.State.LocalPlayer and App.State.LocalPlayer.Character
                                     local tChr = plr.Character
                                     local myHrp = myChr and myChr:FindFirstChild("HumanoidRootPart")
                                     local tHrp = tChr and tChr:FindFirstChild("HumanoidRootPart")
                                     if myHrp and tHrp then (myHrp :: any).CFrame = (tHrp :: any).CFrame * CFrame.new(0, 2, 3) end
                                 end)
+                                if App.UI.decorateNDPlayerButton then App.UI.decorateNDPlayerButton(playerBtn, plr) end
                             end
                         end
                     end)
@@ -16345,7 +16624,7 @@ do
                         leftArrow.AnchorPoint = Vector2.new(0, 0.5)
                         leftArrow.Position = UDim2.new(0, 50, 0.5, 0)
                         leftArrow.Size = UDim2.new(0, 18, 0, 24)
-                        leftArrow.BackgroundColor3 = Color3.fromRGB(28, 33, 44)
+                        leftArrow.BackgroundColor3 = Color3.fromRGB(40, 48, 66)
                         leftArrow.BackgroundTransparency = 0.25
                         leftArrow.Text = "‹"
                         leftArrow.TextColor3 = Color3.fromRGB(226, 232, 240)
@@ -16360,7 +16639,7 @@ do
                         rightArrow.AnchorPoint = Vector2.new(1, 0.5)
                         rightArrow.Position = UDim2.new(1, -6, 0.5, 0)
                         rightArrow.Size = UDim2.new(0, 18, 0, 24)
-                        rightArrow.BackgroundColor3 = Color3.fromRGB(28, 33, 44)
+                        rightArrow.BackgroundColor3 = Color3.fromRGB(40, 48, 66)
                         rightArrow.BackgroundTransparency = 0.25
                         rightArrow.Text = "›"
                         rightArrow.TextColor3 = Color3.fromRGB(226, 232, 240)
@@ -16375,7 +16654,7 @@ do
                         caStyleScroll.AnchorPoint = Vector2.new(0, 0.5)
                         caStyleScroll.Position = UDim2.new(0, 72, 0.5, 0)
                         caStyleScroll.Size = UDim2.new(1, -100, 0, 26)
-                        caStyleScroll.BackgroundColor3 = Color3.fromRGB(28, 33, 44)
+                        caStyleScroll.BackgroundColor3 = Color3.fromRGB(40, 48, 66)
                         caStyleScroll.BackgroundTransparency = 0.35
                         caStyleScroll.BorderSizePixel = 0
                         caStyleScroll.ScrollBarThickness = 0
@@ -16656,11 +16935,11 @@ do
                 createNDToggle(r, "SA Tracers", "rageTracers", accent)
                 addNDSectionHeader("WEAPON MODS")
                 l, r = createNDRow2(mainScroll, 36)
-                createNDToggle(l, "No Recoil (paused)", "rageNoRecoil", accent)
-                createNDToggle(r, "No Spread (paused)", "rageNoSpread", accent)
+                createNDToggle(l, "No Recoil", "rageNoRecoil", accent)
+                createNDToggle(r, "No Spread", "rageNoSpread", accent)
                 l, r = createNDRow2(mainScroll, 36)
-                createNDToggle(l, "Infinite Ammo (paused)", "rageInfiniteAmmo", accent)
-                createNDToggle(r, "Raygun (paused)", "rageRaygun", accent)
+                createNDToggle(l, "Infinite Ammo", "rageInfiniteAmmo", accent)
+                createNDToggle(r, "Raygun", "rageRaygun", accent)
                 addNDSectionHeader("KILL AURA")
                 l, r = createNDRow2(mainScroll, 36)
                 createNDToggle(l, "Gun Kill Aura", "rageGunKillAura", accent)
@@ -16668,43 +16947,12 @@ do
                 createNDToggle(mainScroll, "CRAM Kill Aura", "rageCramKillAura", accent)
                 local _, chKAE = createNDButton(mainScroll, "Gun Kill Aura Enemies", accent, function()
                     openSidePanel("ka_enemies", "Kill Aura Enemies", function(s)
-                        createSideInfoText(s, "Toggle players targeted by Gun Kill Aura.")
-                        App.State.shared.killAuraEnemySelections = App.State.shared.killAuraEnemySelections or {}
-                        local sels = App.State.shared.killAuraEnemySelections
-                        for _, plr in ipairs(App.Services.Players:GetPlayers()) do
-                            if plr ~= App.State.LocalPlayer then
-                                local uid = plr.UserId
-                                local btnRef
-                                local function labelFor()
-                                    local on = (sels[uid] ~= false)
-                                    return plr.Name .. (on and "  (ON)" or "  (OFF)")
-                                end
-                                btnRef = createNDButton(s, labelFor(), sels[uid] ~= false and accent or Color3.fromRGB(100, 116, 139), function()
-                                    sels[uid] = (sels[uid] == false)
-                                    if btnRef then
-                                        for _, ch in ipairs(btnRef:GetChildren()) do
-                                            if ch:IsA("TextLabel") and ch.Name ~= "Chevron" then
-                                                ch.Text = labelFor()
-                                            end
-                                        end
-                                        local isOn = (sels[uid] ~= false)
-                                        TweenService:Create(btnRef, TweenInfo.new(0.16), {
-                                            BackgroundColor3 = isOn and accent or Color3.fromRGB(100, 116, 139)
-                                        }):Play()
-                                    end
-                                end)
-                            end
-                        end
+                        buildKillAuraEnemiesPanel(s)
                     end)
                 end, true)
                 if chKAE then sideChevrons["ka_enemies"] = chKAE end
                 addNDSectionHeader("EXPLOSIVES & LAUNCHERS")
-                l, r = createNDRow2(mainScroll, 36)
-                createNDToggle(l, "RPG Spam", "rageRocketSpam", accent)
-                createNDToggle(r, "Straight RPG Rocket", "rageGuidedRocketMods", accent)
-                l, r = createNDRow2(mainScroll, 36)
-                createNDToggle(l, "Instant Stinger", "rageInstantReload", accent)
-                createNDToggle(r, "Stinger Orbit", "rageStingerOrbit", accent)
+                createNDToggle(mainScroll, "Instant Stinger", "rageInstantReload", accent)
 
             elseif def.key == "Misc" then
                 addNDSectionHeader("INTERFACE")
@@ -16741,8 +16989,8 @@ do
                                 if entry and entry.Parent then
                                     local selected = App.Utilities.isBlackListTargetPlayer(plr)
                                         and ((tonumber(App.State.settings.blackListUserId) or 0) > 0 or tostring(App.State.settings.blackListName or "") ~= "")
-                                    local label = entry:FindFirstChildWhichIsA("TextLabel")
-                                    if label then label.Text = plr.Name .. (selected and "  ✓" or "") end
+                                    local label = entry:FindFirstChild("PlayerLabel")
+                                    if label and label:IsA("TextLabel") then label.Text = plr.Name .. (selected and "  ✓" or "") end
                                     entry.BackgroundTransparency = selected and 0.2 or 0.72
                                 end
                             end
@@ -16756,12 +17004,12 @@ do
                             if plr ~= App.State.LocalPlayer then
                                 local selected = App.Utilities.isBlackListTargetPlayer(plr)
                                     and ((tonumber(App.State.settings.blackListUserId) or 0) > 0 or tostring(App.State.settings.blackListName or "") ~= "")
-                                local team = plr.Team and ("  [" .. plr.Team.Name .. "]") or "  [No Team]"
-                                local entry = createNDButton(side, plr.Name .. team .. (selected and "  ✓" or ""), selected and Color3.fromRGB(34, 197, 94) or accent, function()
+                                local entry = createNDButton(side, plr.Name .. (selected and "  ✓" or ""), selected and Color3.fromRGB(34, 197, 94) or accent, function()
                                     App.State.shared.setBlackListTarget(plr)
                                     updateVisuals()
                                 end)
                                 playerButtons[plr.UserId] = entry
+                                if App.UI.decorateNDPlayerButton then App.UI.decorateNDPlayerButton(entry, plr) end
                             end
                         end
                     end)
@@ -16815,7 +17063,7 @@ do
                         local jobIdQuery = ""
                         local jobSearchBox = Instance.new("TextBox")
                         jobSearchBox.Size = UDim2.new(1, 0, 0, 28)
-                        jobSearchBox.BackgroundColor3 = Color3.fromRGB(22, 28, 42)
+                        jobSearchBox.BackgroundColor3 = Color3.fromRGB(35, 43, 62)
                         jobSearchBox.BackgroundTransparency = 0.25
                         jobSearchBox.PlaceholderText = "Search by JobId..."
                         jobSearchBox.PlaceholderColor3 = Color3.fromRGB(130, 145, 170)
@@ -17339,7 +17587,7 @@ do
 
                         local nameBox = Instance.new("TextBox")
                         nameBox.Size = UDim2.new(1, 0, 0, 32)
-                        nameBox.BackgroundColor3 = Color3.fromRGB(28, 34, 48)
+                        nameBox.BackgroundColor3 = Color3.fromRGB(41, 49, 68)
                         nameBox.Text = ""
                         nameBox.PlaceholderText = "Config name..."
                         nameBox.PlaceholderColor3 = Color3.fromRGB(130, 145, 170)
@@ -17918,7 +18166,7 @@ do
                         local ctrlRowL, ctrlRowR = createNDRow2(s, 30)
                         local wsSearch = Instance.new("TextBox")
                         wsSearch.Size = UDim2.new(1, 0, 1, 0)
-                        wsSearch.BackgroundColor3 = Color3.fromRGB(22, 28, 42)
+                        wsSearch.BackgroundColor3 = Color3.fromRGB(35, 43, 62)
                         wsSearch.BackgroundTransparency = 0.25
                         wsSearch.Text = ""
                         wsSearch.PlaceholderText = "Search weapon..."
@@ -18543,6 +18791,7 @@ do
             if open and not barVisible then return end
             if dockOpen == open then return end
             dockOpen = open
+            App.State.shared.newDesignDockOpen = open == true
             dockAnimToken += 1
             local myToken = dockAnimToken
             cancelDockTweens()
@@ -18637,6 +18886,7 @@ do
             else
                 barVisible = not barVisible
             end
+            App.State.shared.newDesignMenuPeekOpen = barVisible
             if not dockActive then return end
             keyKAnimGen += 1
             local myGen = keyKAnimGen
@@ -18780,6 +19030,7 @@ do
                 end
             end
             barVisible = true
+            App.State.shared.newDesignMenuPeekOpen = true
             activeDragState = nil
             syncDevPanelHost(enabled)
             -- The legacy DevPanel is only a hidden compatibility host for the
@@ -18852,6 +19103,7 @@ do
                 end
                 ndGui.Enabled = true
                 dockOpen = false
+                App.State.shared.newDesignDockOpen = false
                 dockBar.Position = BAR_HIDDEN_POS
                 dockBar.Size = UDim2.new(0, 200, 0, BAR_IDLE_H)
 
@@ -18889,7 +19141,7 @@ do
                             card.ZIndex = 191
                             card.Parent = ndNotifContainer
                             TweenService:Create(card, TweenInfo.new(0.28, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
-                                BackgroundColor3 = Color3.fromRGB(13, 17, 26),
+                                BackgroundColor3 = Color3.fromRGB(38, 46, 65),
                                 BackgroundTransparency = 0.14,
                             }):Play()
                             if rec.corner then rec.corner.CornerRadius = UDim.new(0, 12) end
@@ -19004,6 +19256,14 @@ do
                 App.UI._allowClassicTransition = true
                 if App.UI.ToggleMenu then App.UI.ToggleMenu(true) end
                 App.UI._allowClassicTransition = false
+                if App.UI.DragBar and App.UI.DragBar.Parent and App.State.settings.hideScriptInterface ~= true then
+                    App.UI.DragBar.Visible = true
+                    local dbVis = App.UI.DragBarVisual
+                    if dbVis and dbVis.Parent then
+                        dbVis.BackgroundTransparency = 0.5
+                        dbVis.Size = UDim2.new(0, 200, 0, 6)
+                    end
+                end
             end
             App.UI._settingNewDesign = false
             if enabled and App.State.startupUiReady == true and type(pendingNDWindowState) == "table"
@@ -19967,10 +20227,12 @@ do
                         for _, plr in ipairs(App.Services.Players:GetPlayers()) do
                             if plr ~= App.State.LocalPlayer then
                                 local label = plr.DisplayName .. " (@" .. plr.Name .. ")"
-                                if plr.Team then label = label .. "  ·  " .. plr.Team.Name end
-                                makeButton(side, label, App.UI.Theme.Accent, function()
+                                local spyButton = makeButton(side, label, App.UI.Theme.Accent, function()
                                     if plr.Parent == App.Services.Players then startSpyOnPlayer(plr) end
                                 end)
+                                if spyButton and App.UI.decorateNDPlayerButton then
+                                    App.UI.decorateNDPlayerButton(spyButton, plr)
+                                end
                             end
                         end
                     end, function() spyState.windowOpen = false end)
@@ -20955,7 +21217,7 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
     vehicleWheelGraceUntil = 0
     local lastSeatPart = nil
     local fovWatcherSeatPart = nil
-    local fovUIS = game:GetService("UserInputService")
+    local fovUIS = (App.Services and App.Services.UserInputService) or game:GetService("UserInputService")
     -- Custom FOV never changes MouseIconEnabled or MouseBehavior. In first person,
     -- the cursor therefore remains visible whenever the game leaves it enabled;
     -- if the game itself hides it, Custom FOV does not force it back on.
@@ -21290,6 +21552,8 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
                 fovWatcherSeatPart = watcherSeat
                 seatTransitionUntil = math.max(seatTransitionUntil, watcherNow + 0.95)
             end
+            -- A seat entry reset to 70 is neutral, not a sight zoom. The native
+            -- vehicle camera is allowed to lower FOV only after an actual zoom step.
             -- A seat transition commonly resets the game's camera to 70 FOV even
             -- when the player is not aiming. Keep Custom FOV for this neutral value;
             -- only a genuine FOV reduction below the neutral threshold belongs to
@@ -21335,6 +21599,66 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
             end
         end)
     end
+
+    -- Some vehicle camera controllers set FOV=70 after the initial seat event.
+    -- Re-assert Custom FOV for neutral resets, but never override a real zoom-in.
+    local fovSeatConn = nil
+    local function bindSeatFovWatcher(character)
+        if fovSeatConn then
+            pcall(function() fovSeatConn:Disconnect() end)
+            fovSeatConn = nil
+        end
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if not humanoid then return end
+        fovWatcherSeatPart = humanoid.SeatPart
+        fovSeatConn = humanoid:GetPropertyChangedSignal("SeatPart"):Connect(function()
+            local seatPart = humanoid.SeatPart
+            fovWatcherSeatPart = seatPart
+            if not seatPart then
+                wasNativeFovControl = false
+                if previousFovContext == "vehicle_zoom" then previousFovContext = "normal" end
+                return
+            end
+            local seatChangedAt = os.clock()
+            seatTransitionUntil = math.max(seatTransitionUntil, seatChangedAt + 0.95)
+            nativeZoomLatchUntil = 0
+            vehicleWheelGraceUntil = 0
+            wasNativeFovControl = false
+            previousFovContext = "normal"
+            for _, delayTime in ipairs({0.08, 0.22, 0.5}) do
+                task.delay(delayTime, function()
+                    if not App.State.isScriptActive or not isCurrentGen()
+                        or not App.State.settings.customFovToggle
+                        or App.State.settings.disableVehicleZoom
+                        or not humanoid.Parent or humanoid.SeatPart ~= seatPart
+                        or isBomberSeat(seatPart) then
+                        return
+                    end
+                    local camera = workspace.CurrentCamera
+                    if isCameraAlive(camera) and camera.FieldOfView >= 69.99 then
+                        local configured = math.clamp(tonumber(App.State.settings.customFovValue) or 70, 5, 120)
+                        wasNativeFovControl = false
+                        previousFovContext = "normal"
+                        lastScriptFov = configured
+                        setCameraFovSafe(camera, configured)
+                    end
+                end)
+            end
+        end)
+    end
+    local localFovPlayer = App.State.LocalPlayer
+    if localFovPlayer then
+        if localFovPlayer.Character then task.spawn(bindSeatFovWatcher, localFovPlayer.Character) end
+        table.insert(App.State.scriptConnections, localFovPlayer.CharacterAdded:Connect(function(character)
+            task.defer(bindSeatFovWatcher, character)
+        end))
+        table.insert(App.State.scriptConnections, {
+            Disconnect = function()
+                if fovSeatConn then pcall(function() fovSeatConn:Disconnect() end); fovSeatConn = nil end
+            end
+        })
+    end
+
     table.insert(App.State.scriptConnections, fovUIS.InputChanged:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseWheel and not bomberSightActive then
             local t = os.clock()
@@ -21599,6 +21923,9 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
             local curFov = cam.FieldOfView
             local now = os.clock()
             local startupInVehicle = false
+
+            -- Keep Custom FOV active in vehicles too. The native zoom classifier
+            -- below temporarily hands control to the game only for a real zoom-in.
 
             if inVehicle or not holdingWeapon or App.State.settings.disableGunZoom then
                 weaponScopeActive = false
@@ -22112,8 +22439,8 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
         end
     end)
 
-    -- Failsafe: удерживает заданный Custom FOV только при включённом Disable Vehicle Zoom.
-    -- При разрешённом vehicle zoom управление камерой полностью остаётся у игры.
+    -- Failsafe: keeps the configured neutral FOV after the game's vehicle-entry reset,
+    -- but leaves an actual native zoom-in alone while its latch is active.
     local function vehicleFovEnforce()
         if not App.State.isScriptActive or not App.State.settings.customFovToggle then return end
         if wasNativeFovControl or bomberSightActive then return end
@@ -22122,17 +22449,17 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.62) end
         local char = App.State.LocalPlayer and App.State.LocalPlayer.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not hum or hum.Health <= 0 or not hum.SeatPart then return end
-        -- With vehicle zoom allowed, the game owns every aspect of the vehicle sight
-        -- camera. Do not force the configured neutral FOV even when it is above 70.
-        if not App.State.settings.disableVehicleZoom then return end
         local now = os.clock()
         if now < nativeZoomLatchUntil or now < seatTransitionUntil or now < vehicleWheelGraceUntil then return end
         if fovAnimFrom ~= nil then return end
         local target = math.clamp(tonumber(App.State.settings.customFovValue) or 70, 5, 120)
         local cur = cam.FieldOfView
-        if cur >= 69.99 and math.abs(cur - target) > 0.25 then
+        local neutralThreshold = math.min(69.99, target - 0.75)
+        if cur >= neutralThreshold and math.abs(cur - target) > 0.25 then
             setCameraFovSafe(cam, target)
             lastScriptFov = target
+            wasNativeFovControl = false
+            previousFovContext = "normal"
         end
     end
     table.insert(App.State.scriptConnections, App.Services.RunService.RenderStepped:Connect(vehicleFovEnforce))
@@ -22141,6 +22468,9 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.65) end
     g = App.UI.Factories.createGroup(App.UI.Pages.CombatRight)
     App.UI.Factories.createToggle("Hitbox Expander", g, "hitboxExpander", function(state) if not state then App.Features.resetHitboxes() end end)
     App.UI.Factories.createSlider("Hitbox Size", g, 2, 50, App.State.settings.hitboxSize, 1, "hitboxSize")
+    if not App.State.isWarTycoon then
+        App.UI.Factories.createToggle("NPC Enemies Too", g, "npcEnemies", function(state) if not state then App.Features.resetHitboxes() end end)
+    end
     App.UI.Factories.createToggle("No Flash", g, "noFlash")
     if App.State.isWarTycoon then
         local function performTpToBase()
@@ -24019,7 +24349,7 @@ do
                     elseif App.UI and App.UI.sendBindNotification then
                         -- Most executor APIs return nil even on success. A clean
                         -- pcall proves only that the API call did not throw.
-                        App.UI.sendBindNotification("Auto Execute: queue API called; execution is not confirmed", "yellow")
+                        App.UI.sendBindNotification("Auto Execute: queued by executor; post-teleport run is executor-controlled", "yellow")
                     end
                 elseif not qot and not fromConfig then
                     warn("[autoexec] executor exposes no supported queue_on_teleport function")
@@ -24056,7 +24386,7 @@ do
                                 warn("[autoexec] teleport queue failed: " .. tostring(queueResult))
                                 if App.UI and App.UI.sendBindNotification then App.UI.sendBindNotification("Auto Execute: queue call failed during teleport", "red") end
                             elseif App.UI and App.UI.sendBindNotification then
-                                App.UI.sendBindNotification("Auto Execute: queue API called; execution is not confirmed", "yellow")
+                                App.UI.sendBindNotification("Auto Execute: queued by executor; post-teleport run is executor-controlled", "yellow")
                             end
                         elseif not qot then
                             warn("[autoexec] teleport started but no supported queue_on_teleport API is available")
@@ -24738,6 +25068,46 @@ local function restoreHitboxPart(part, instant)
     originalHitboxProps[part] = nil
 end
 
+-- NPC support (universal only): stable pseudo-"players" per NPC model so the
+-- aimbot and the hitbox expander can treat them like regular targets.
+App.Features.npcPseudo = App.Features.npcPseudo or setmetatable({}, { __mode = "k" })
+local npcPseudoByModel = setmetatable({}, { __mode = "k" })
+local npcModelHumanoids = setmetatable({}, { __mode = "k" })
+local npcExpandedChars = setmetatable({}, { __mode = "k" })
+local npcScanAt = 0
+App.Features.getNpcPseudoPlayers = function()
+    local out = {}
+    if App.State.isWarTycoon or App.State.settings.npcEnemies ~= true then return out end
+    local now = os.clock()
+    if now - npcScanAt > 3 then
+        npcScanAt = now
+        table.clear(npcModelHumanoids)
+        local lp = App.State.LocalPlayer
+        for _, inst in ipairs(workspace:GetDescendants()) do
+            if inst:IsA("Humanoid") then
+                local m = inst.Parent
+                if m and m:IsA("Model") and m ~= (lp and lp.Character)
+                    and not App.Services.Players:GetPlayerFromCharacter(m)
+                    and (m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("Head")) then
+                    npcModelHumanoids[m] = inst
+                end
+            end
+        end
+    end
+    for m, hum in pairs(npcModelHumanoids) do
+        if m.Parent and hum.Parent and hum.Health > 0 then
+            local pseudo = npcPseudoByModel[m]
+            if not pseudo then
+                pseudo = { Character = m, Name = m.Name, Team = nil, UserId = 0, Parent = App.Services.Players, isNpc = true }
+                npcPseudoByModel[m] = pseudo
+                App.Features.npcPseudo[pseudo] = true
+            end
+            out[#out + 1] = pseudo
+        end
+    end
+    return out
+end
+
 local function clearPlayerHitbox(char, instant)
     if not char then return end
     local customHitbox = char:FindFirstChild("CustomHitboxPart")
@@ -24765,6 +25135,10 @@ App.Features.resetHitboxes = function(instant)
         if player ~= App.State.LocalPlayer and player.Character then
             pcall(clearPlayerHitbox, player.Character, instant)
         end
+    end
+    for char in pairs(npcExpandedChars) do
+        pcall(clearPlayerHitbox, char, instant)
+        npcExpandedChars[char] = nil
     end
 end
 modScope:addCleanup(function() App.Features.resetHitboxes(true) end)
@@ -24830,14 +25204,32 @@ modScope:trackConn(App.Services.RunService.Heartbeat:Connect(function()
             cachedHitboxTargetSize = Vector3.new(sz, sz, sz)
         end
         local targetSize = cachedHitboxTargetSize
-        for _, player in ipairs(combatPlayersService:GetPlayers()) do
+        local hitboxEntries = combatPlayersService:GetPlayers()
+        local seenNpcChars = nil
+        if settings.npcEnemies == true and not App.State.isWarTycoon then
+            seenNpcChars = {}
+            for _, npc in ipairs(App.Features.getNpcPseudoPlayers()) do
+                hitboxEntries[#hitboxEntries + 1] = npc
+                seenNpcChars[npc.Character] = true
+            end
+        end
+        for char in pairs(npcExpandedChars) do
+            if not seenNpcChars or not seenNpcChars[char] then
+                pcall(clearPlayerHitbox, char)
+                npcExpandedChars[char] = nil
+            end
+        end
+        for _, player in ipairs(hitboxEntries) do
             if player ~= localPlayer and player.Character then
                 local char = player.Character
                 local hum = char:FindFirstChildOfClass("Humanoid")
+                local isNpcEntry = App.Features.npcPseudo[player] == true
+                if isNpcEntry then npcExpandedChars[char] = true end
                 local isValidTarget = hum and hum.Health > 0
-                    and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team)
-                    and not App.State.settings.whitelist[player.Name]
-                    and App.Utilities.isBlackListTargetPlayer(player)
+                    and (isNpcEntry or (
+                        (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or player.Team ~= App.State.LocalPlayer.Team)
+                        and not App.State.settings.whitelist[player.Name]
+                        and App.Utilities.isBlackListTargetPlayer(player)))
 
                 if isValidTarget then
                     local targetPart = getSelectedAimHitbox(char)
@@ -25152,13 +25544,13 @@ do
         if App.State.execState.isMobile then
             local viewportCenter = Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2)
             mouseLoc = viewportCenter
-            fovRingLoc = App.State.isWarTycoon and viewportCenter or (viewportCenter + guiInset)
+            fovRingLoc = viewportCenter
         elseif not App.State.isWarTycoon then
             local inputService = App.Services.UserInputService
             if inputService.MouseBehavior == Enum.MouseBehavior.LockCenter then
                 local viewportCenter = Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2)
                 mouseLoc = viewportCenter
-                fovRingLoc = viewportCenter + guiInset
+                fovRingLoc = viewportCenter
             else
                 local screenMouseLoc = inputService:GetMouseLocation()
                 fovRingLoc = screenMouseLoc
@@ -25267,6 +25659,10 @@ do
                 end
 
                 local function isUniversalTargetAllowed(player)
+                    if player and App.Features.npcPseudo and App.Features.npcPseudo[player] then
+                        local nChar = player.Character
+                        return App.State.settings.npcEnemies == true and nChar ~= nil and nChar.Parent ~= nil
+                    end
                     if not player or player == localPlayer or player.Parent ~= App.Services.Players then return false end
                     if App.State.settings.whitelist[player.Name] then return false end
                     if not App.Utilities.isBlackListTargetPlayer(player) then return false end
@@ -25297,7 +25693,11 @@ do
                     return distance, cached, aimPart
                 end
 
-                for _, player in ipairs(App.Services.Players:GetPlayers()) do
+                local aimCandidates = App.Services.Players:GetPlayers()
+                if App.State.settings.npcEnemies == true then
+                    for _, npc in ipairs(App.Features.getNpcPseudoPlayers()) do aimCandidates[#aimCandidates + 1] = npc end
+                end
+                for _, player in ipairs(aimCandidates) do
                     if player ~= localPlayer then
                         local distance = getScreenDistance(player)
                         if distance and distance < bestDistance then
@@ -26494,28 +26894,113 @@ local function applyVehicleFlySurfaceGuard(state, root, commandedVelocity, dt, c
     return commandedVelocity
 end
 
+-- Detect a moving support assembly directly beneath the character. Humanoids can
+-- inherit a moving platform's velocity while standing on it, so normal Fly must
+-- break the physical contact before applying its own world-space velocity.
+local flySupportMotionSamples = setmetatable({}, { __mode = "k" })
+local function getFlyMovingSupport(char, hrp)
+    if not char or not hrp or not hrp:IsA("BasePart") then return nil, nil, nil end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { char }
+    params.IgnoreWater = true
+    local result = workspace:Raycast(hrp.Position, Vector3.new(0, -9, 0), params)
+    if not result then return nil, nil, nil end
+
+    local supportPart = result.Instance
+    if not supportPart or not supportPart:IsA("BasePart") then return nil, nil, nil end
+    local supportRoot = supportPart.AssemblyRootPart or supportPart
+    local characterRoot = hrp.AssemblyRootPart or hrp
+    if supportRoot == characterRoot then return nil, nil, nil end
+
+    -- A vehicle deck may be anchored or moved by scripted CFrame updates, which
+    -- leaves AssemblyLinearVelocity near zero. Detect vehicle ancestry separately.
+    local cursor = supportPart
+    local vehicleModel = nil
+    for _ = 1, 24 do
+        if not cursor then break end
+        if cursor:IsA("Model") then
+            local hasVehicleSeat = false
+            local okDesc, descendants = pcall(function() return cursor:GetDescendants() end)
+            if okDesc then
+                for _, descendant in ipairs(descendants) do
+                    if descendant:IsA("VehicleSeat") then hasVehicleSeat = true; break end
+                end
+            end
+            if hasVehicleSeat then vehicleModel = cursor; break end
+        end
+        cursor = cursor.Parent
+    end
+
+    local supportVelocity = Vector3.zero
+    pcall(function() supportVelocity = supportRoot.AssemblyLinearVelocity end)
+    local speed = supportVelocity.Magnitude
+    local scriptedMotion = false
+    if vehicleModel then
+        local now = os.clock()
+        local pivot = vehicleModel:GetPivot()
+        local sample = flySupportMotionSamples[vehicleModel]
+        if sample and now > sample.time then
+            local delta = pivot.Position - sample.position
+            local estimatedVelocity = delta / math.max(now - sample.time, 1e-3)
+            if estimatedVelocity.Magnitude > 0.15 then
+                scriptedMotion = true
+                supportVelocity = estimatedVelocity
+                speed = math.max(speed, estimatedVelocity.Magnitude)
+            end
+        end
+        flySupportMotionSamples[vehicleModel] = { position = pivot.Position, time = now }
+    end
+
+    -- Vehicle platforms are treated as detachable supports even at low speed;
+    -- ordinary static floor is not.
+    if vehicleModel or speed >= 0.15 or scriptedMotion then
+        return supportPart, supportRoot, supportVelocity
+    end
+    return nil, nil, nil
+end
+
 App.Features.restoreFly = function()
     local wasFlying = App.State.wasFlying
     App.State.wasFlying = false
     local saved = App.State.flySaved
     App.State.flySaved = nil
-    local char = App.State.LocalPlayer.Character
-    local hrp = char and char:FindFirstChild("HumanoidRootPart")
-    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local currentChar = App.State.LocalPlayer and App.State.LocalPlayer.Character
+    local restoreChar = saved and saved.char or currentChar
+    local hrp = restoreChar and restoreChar:FindFirstChild("HumanoidRootPart")
+    local hum = restoreChar and restoreChar:FindFirstChildOfClass("Humanoid")
+
     if hrp then
         for _, n in ipairs({ "FlyBV", "FlyBG", "FlyLV", "FlyAO", "FlyAtt" }) do
             local o = hrp:FindFirstChild(n)
-            if o then o:Destroy() end
+            if o then pcall(function() o:Destroy() end) end
         end
     end
-    if not wasFlying then return end
-    local sameChar = saved ~= nil and saved.char == char
-    if hum then
-        hum.PlatformStand = sameChar and saved.platformStand or false
-        hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+
+    -- Restore only the exact CanCollide values saved when Fly detached from a
+    -- moving platform. This avoids leaving character limbs non-collidable after
+    -- Fly is disabled or the character respawns.
+    if saved and type(saved.collisionParts) == "table" then
+        for _, entry in ipairs(saved.collisionParts) do
+            local part = entry and entry.part
+            if part and part.Parent and part:IsA("BasePart") then
+                pcall(function()
+                    part.CanCollide = entry.canCollide == true
+                    if entry.canTouch ~= nil then part.CanTouch = entry.canTouch == true end
+                end)
+            end
+        end
     end
-    local animScript = char and char:FindFirstChild("Animate")
-    if animScript then (animScript :: any).Disabled = sameChar and saved.animateDisabled or false end
+
+    if not wasFlying and not saved then return end
+    if hum then
+        hum.PlatformStand = saved and saved.platformStand == true or false
+        pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+    end
+    local animScript = restoreChar and restoreChar:FindFirstChild("Animate")
+    if animScript then
+        do local _typedObj: any = animScript; _typedObj.Disabled = saved and saved.animateDisabled == true or false end
+    end
 end
 
 local freecamDiedConn = nil
@@ -26778,18 +27263,89 @@ modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
         App.State.execState.noclipParts = {}
     end
 
-    local isSeated = hum and hum:IsA("Humanoid") and (hum.SeatPart ~= nil or hum.Sit)
-    local doingFly = App.State.settings.fly and not isSeated
+    -- Normal Fly must detach the character from any stale vehicle-seat state first.
+    -- Vehicle Fly owns its own constraints and Q/E capture; release those before
+    -- switching the character to normal flight so the avatar cannot keep vehicle input.
+    local flyRequested = App.State.settings.fly == true and not autoFarmMovementLocked
+    if flyRequested then
+        if App.State.vehicleFlyState ~= nil or App.State.vehicleFlyInputBound == true then
+            if App.Features.restoreVehicleFly then
+                pcall(App.Features.restoreVehicleFly)
+            else
+                pcall(setVehicleFlyInputCapture, false)
+            end
+        end
+
+        if hum and hum:IsA("Humanoid") and (hum.SeatPart ~= nil or hum.Sit == true) then
+            pcall(function()
+                hum.Sit = false
+                hum:Move(Vector3.zero, false)
+                hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+            end)
+        end
+    end
+
+    local isSeated = hum and hum:IsA("Humanoid") and (hum.SeatPart ~= nil or hum.Sit == true)
+    -- Wait until Roblox actually clears SeatPart/Sit. The unseat request above is
+    -- repeated passively on the next render frames; flight constraints are only
+    -- attached after the character is no longer seated.
+    local doingFly = flyRequested and not isSeated
 
         if hrp and hrp:IsA("BasePart") then
             if doingFly and not autoFarmMovementLocked then
                 if not App.State.wasFlying then
                     local animScript = char:FindFirstChild("Animate")
-                    App.State.flySaved = { char = char, platformStand = hum and hum.PlatformStand or false, animateDisabled = animScript and animScript.Disabled or false }
+                    local supportPart: BasePart? = nil
+                    local supportRoot: BasePart? = nil
+                    local supportVelocity: Vector3? = nil
+                    local supportOk, foundPart, foundRoot, foundVelocity = pcall(getFlyMovingSupport, char, hrp)
+                    if supportOk then
+                        supportPart = foundPart
+                        supportRoot = foundRoot
+                        supportVelocity = foundVelocity
+                    end
+
+                    local collisionParts = {}
+                    if supportRoot then
+                        -- A moving vehicle carries a standing Humanoid through floor
+                        -- contact even after PlatformStand is set. Temporarily remove
+                        -- character collision with the platform so Fly owns movement.
+                        for _, part in ipairs(char:GetDescendants()) do
+                            if part:IsA("BasePart") then
+                                table.insert(collisionParts, { part = part, canCollide = part.CanCollide, canTouch = part.CanTouch })
+                                pcall(function()
+                                    part.CanCollide = false
+                                    part.CanTouch = false
+                                end)
+                            end
+                        end
+                    end
+
+                    App.State.flySaved = {
+                        char = char,
+                        platformStand = hum and hum.PlatformStand or false,
+                        animateDisabled = animScript and animScript.Disabled or false,
+                        collisionParts = collisionParts,
+                        detachedMovingPlatform = supportRoot ~= nil,
+                        supportPart = supportPart,
+                        supportRoot = supportRoot,
+                        supportVelocity = supportVelocity,
+                    }
                     App.State.wasFlying = true
+                    if hum and hum:IsA("Humanoid") then
+                        pcall(function()
+                            hum.Sit = false
+                            hum:Move(Vector3.zero, false)
+                            hum:ChangeState(Enum.HumanoidStateType.Freefall)
+                        end)
+                    end
                     hrp.AssemblyLinearVelocity = Vector3.zero
                     hrp.AssemblyAngularVelocity = Vector3.zero
-                    if hum and hum:IsA("Humanoid") and hum.FloorMaterial ~= Enum.Material.Air then
+                    if supportRoot then
+                        -- Lift clear of the vehicle's collision envelope before the
+                        -- zero-velocity Fly constraint takes over.
+                        hrp.CFrame = hrp.CFrame + Vector3.new(0, 1.75, 0)
+                    elseif hum and hum:IsA("Humanoid") and hum.FloorMaterial ~= Enum.Material.Air then
                         hrp.CFrame = hrp.CFrame + Vector3.new(0, 0.5, 0)
                     end
                     if char:FindFirstChild("Animate") then
@@ -26806,6 +27362,18 @@ modScope:trackConn(App.Services.RunService.Stepped:Connect(function()
                 if hum and hum:IsA("Humanoid") then
                     if hum.SeatPart then hum.Sit = false end
                     hum.PlatformStand = true
+                end
+                local flySaved = App.State.flySaved
+                if flySaved and flySaved.detachedMovingPlatform and type(flySaved.collisionParts) == "table" then
+                    for _, entry in ipairs(flySaved.collisionParts) do
+                        local detachedPart = entry and entry.part
+                        if detachedPart and detachedPart.Parent then
+                            pcall(function()
+                                detachedPart.CanCollide = false
+                                detachedPart.CanTouch = false
+                            end)
+                        end
+                    end
                 end
 
                 local att = hrp:FindFirstChild("FlyAtt")
@@ -31511,7 +32079,8 @@ function Farm.stopMode(name, reason)
         local char = lp and lp.Character
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         if hrp and hrp.Parent then
-            local safeCF = CFrame.new(OIL_SAFE_WAIT_CFRAME.Position) * hrp.CFrame.Rotation
+            local _ssCF = getSafeSpawnCFrame()
+            local safeCF = CFrame.new(_ssCF and _ssCF.Position or OIL_SAFE_WAIT_CFRAME.Position) * hrp.CFrame.Rotation
             do local _typedObj: any = hrp; _typedObj.CFrame = safeCF end
             do local _typedObj: any = hrp; _typedObj.AssemblyLinearVelocity = Vector3.zero end
             do local _typedObj: any = hrp; _typedObj.AssemblyAngularVelocity = Vector3.zero end
@@ -39929,7 +40498,8 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
 
         local function moveDroneToSafeZone(hrp)
             if not hrp or not hrp.Parent then return false end
-            local safePosition = OIL_SAFE_WAIT_CFRAME.Position
+            local safeSpawnCF = getSafeSpawnCFrame()
+            local safePosition = safeSpawnCF and safeSpawnCF.Position or OIL_SAFE_WAIT_CFRAME.Position
             local safeCF = CFrame.new(safePosition) * hrp.CFrame.Rotation
             if (hrp.Position - safePosition).Magnitude > 0.75 then
                 local okMove = pcall(function()
@@ -39939,7 +40509,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
             end
             hrp.AssemblyLinearVelocity = Vector3.zero
             hrp.AssemblyAngularVelocity = Vector3.zero
-            registerSafeTeleportYGuard(hrp, safeCF, "Auto Drones safe zone")
+            registerSafeTeleportYGuard(hrp, safeCF, "Auto Drones safe spawn")
             m.droneSafeZone = true
             local farmState = App.State.farm
             if farmState then farmState.atTarget = false end
@@ -40198,28 +40768,20 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
             task.wait(0.45)
             if not hrp.Parent or not App.State.isScriptActive or not isCurrentGen() then return false end
 
-            -- Return to the safe zone immediately after delivery, then remain there
-            -- for the requested 20 seconds before resuming the next Auto mode/action.
+            -- Return to the safe zone briefly after delivery with no 20s cooldown.
             moveDroneToSafeZone(hrp)
             m.droneTurnInPending = false
             m.droneDeliveryInProgress = false
-            m.droneSafeZone = true
             m.droneNextDeliveryScanAt = 0
             m.carryUntil = 0
             m.hasMoved = false
             App.State.farm.atTarget = false
-            local postDeliveryUntil = os.clock() + 20
-            m.dronePostDeliveryUntil = postDeliveryUntil
-            App.Diagnostics.record("info", "drones", "presence delivery reached; post-delivery safe wait started", {
-                team = ownTycoon.Name, prompt = prompt:GetFullName(), y = 91.5, wait = 20,
-            })
-            while os.clock() < postDeliveryUntil and App.State.isScriptActive and isCurrentGen() do
-                moveDroneToSafeZone(hrp)
-                App.Features.Arbiter.renew("autoDrones")
-                task.wait(0.2)
-            end
             m.dronePostDeliveryUntil = 0
             m.droneSafeZone = false
+            App.Diagnostics.record("info", "drones", "presence delivery reached; cooldown skipped", {
+                team = ownTycoon.Name, prompt = prompt:GetFullName(), y = 91.5, wait = 0,
+            })
+            task.wait()
             App.Features.Arbiter.release("autoDrones", "drone_turn_in_complete")
             return true
         end
@@ -40416,7 +40978,7 @@ modScope:trackTask(spawnSupervised("autofarm#3", Farm.workerFns.autoOil))
                                     -- its prompt is consumed. Ignore it immediately so the next
                                     -- loop cannot teleport back to the already collected drone.
                                     m.ignored[targetObj] = os.clock()
-                                    m.carryUntil = os.clock() + 20
+                                    m.carryUntil = os.clock() + 30
                                     m.droneTurnInPending = true
                                     m.droneDeliveryInProgress = false
                                     m.droneNextDeliveryScanAt = 0
@@ -40831,6 +41393,11 @@ if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress((App.Stat
 perfSetContext("startup", "module: features/rage.lua")
 App.Modules.run("features/rage", function(modScope)
 if App.State.isWarTycoon and not App.State.execState.isSimpleMode then
+    -- These legacy launch/orbit modules no longer match the current game protocol.
+    -- Keep their settings off so older configs cannot silently re-enable stale workers.
+    App.State.settings.rageRocketSpam = false
+    App.State.settings.rageGuidedRocketMods = false
+    App.State.settings.rageStingerOrbit = false
     local rageConnections = {}
     local saTracersArr = {}
     local activeHookBox = nil
@@ -40888,16 +41455,13 @@ do
     App.UI.Factories.createToggle("SA Wall Check", RageLGroup2, "rageWallCheck")
     
     local RageRGroup = App.UI.Factories.createGroup(App.UI.Pages.RageRight)
-    App.UI.Factories.createToggle("No Recoil (paused)", RageRGroup, "rageNoRecoil")
-    App.UI.Factories.createToggle("No Spread (paused)", RageRGroup, "rageNoSpread")
-    App.UI.Factories.createToggle("Infinite Ammo (paused)", RageRGroup, "rageInfiniteAmmo")
-    App.UI.Factories.createToggle("Raygun (paused)", RageRGroup, "rageRaygun")
+    App.UI.Factories.createToggle("No Recoil", RageRGroup, "rageNoRecoil")
+    App.UI.Factories.createToggle("No Spread", RageRGroup, "rageNoSpread")
+    App.UI.Factories.createToggle("Infinite Ammo", RageRGroup, "rageInfiniteAmmo")
+    App.UI.Factories.createToggle("Raygun", RageRGroup, "rageRaygun")
 
     local RageRGroup2 = App.UI.Factories.createGroup(App.UI.Pages.RageRight)
-    App.UI.Factories.createToggle("RPG Spam", RageRGroup2, "rageRocketSpam")
-    App.UI.Factories.createToggle("Straight RPG Rocket", RageRGroup2, "rageGuidedRocketMods")
     App.UI.Factories.createToggle("Instant Stinger", RageRGroup2, "rageInstantReload")
-    App.UI.Factories.createToggle("Stinger Orbit", RageRGroup2, "rageStingerOrbit")
 
     local function _tovec3(v)
         if typeof(v) == "Vector3" then return v end
@@ -40963,7 +41527,12 @@ do
         local center = Vector2.new(App.State.Camera.ViewportSize.X / 2, App.State.Camera.ViewportSize.Y / 2)
         
         for _, plr in ipairs(App.Services.Players:GetPlayers()) do
-            if plr ~= App.State.LocalPlayer and App.Utilities.isBlackListTargetPlayer(plr) and plr.Character and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or plr.Team ~= App.State.LocalPlayer.Team) and not App.State.settings.whitelist[plr.Name] then
+            local teamName = plr.Team and string.lower(tostring(plr.Team.Name or "")) or ""
+            if plr ~= App.State.LocalPlayer and teamName ~= "loading"
+                and App.Features.isConfirmedNonFriendPlayer(plr)
+                and App.Utilities.isBlackListTargetPlayer(plr) and plr.Character
+                and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or plr.Team ~= App.State.LocalPlayer.Team)
+                and not App.State.settings.whitelist[plr.Name] then
                 local head = plr.Character:FindFirstChild("Head")
                 local hum = plr.Character:FindFirstChildOfClass("Humanoid")
                 
@@ -41003,6 +41572,8 @@ do
         end
         return closestHead
     end
+    App.Features.getSilentAimTarget = _getSilentAimTarget
+    App.Features.createSilentAimTracer = _createBeamTracer
 
     local ReplicatedStorage = App.Services.ReplicatedStorage
     local bfs_hook = ReplicatedStorage:FindFirstChild("BulletFireSystem")
@@ -41063,37 +41634,552 @@ do
     print("[namecall] diagnostic passthrough active; all hub namecall handlers detached")
 
 do
-    -- Damage-safe diagnostic mode:
-    -- Do not mutate shared ACS_Guns ModuleScript return tables. The same tables
-    -- are consumed by the weapon client pipeline and may be included in hit
-    -- validation data. No Recoil / No Spread / Infinite Ammo / Raygun are
-    -- temporarily paused until they can be implemented without editing this
-    -- shared configuration object.
-    App.Features.restoreAllWeaponSnapshots = function()
-        -- No shared weapon settings are modified in this build.
+    -- Weapon mods use a deliberately narrow field allowlist. No recursive table
+    -- traversal and no edits to damage, penetration, projectile speed or hit data.
+    local NIL_WEAPON_VALUE = {}
+    local weaponSettingsSnapshots = setmetatable({}, { __mode = "k" })
+    local weaponSettingsPayloadHookError = nil
+    local ammoValueSnapshots = setmetatable({}, { __mode = "k" })
+    local ammoAttributeSnapshots = setmetatable({}, { __mode = "k" })
+    local protectedStatSnapshots = setmetatable({}, { __mode = "k" })
+    local reportedProtectedChanges = setmetatable({}, { __mode = "k" })
+    local INFINITE_AMMO_VALUE = 999999
+    local RAYGUN_FIRE_RATE = 2400
+
+    -- These are the exact top-level allowlists used by the earlier working
+    -- v1.9.9 implementation. Do not broaden them into nested recursive edits.
+    local RECOIL_FIELDS = {
+        VPunchBase = 0, HPunchBase = 0, DPunchBase = 0, RecoilPunch = 0,
+        MinRecoilPower = 0, MaxRecoilPower = 0, RecoilPowerStepAmount = 0,
+        PunchRecover = 1, AimRecover = 1, AimRecoilReduction = 20,
+        SwayBase = 0,
+    }
+    local SPREAD_FIELDS = {
+        MinSpread = 0, MaxSpread = 0, AimInaccuracyStepAmount = 0, WalkMultiplier = 0,
+    }
+    local RAYGUN_FIELDS = {
+        FireRate = RAYGUN_FIRE_RATE, ShootRate = RAYGUN_FIRE_RATE,
+        RoundsPerMinute = RAYGUN_FIRE_RATE, FireInterval = 0.025, ShotDelay = 0.025,
+    }
+    local AMMO_VALUE_NAMES = {
+        ammo = true, currentammo = true, ammoinclip = true, clipammo = true,
+        mag = true, currentmag = true, reserveammo = true, storedammo = true,
+        loadedammo = true, bulletsinmag = true, remainingammo = true,
+        ammocount = true, ammoamount = true, currentclip = true, clipcount = true,
+        currentmagazine = true, magazineammo = true, ammoreserve = true,
+        reserve = true, reservecount = true, loadedbullets = true, currentbullets = true,
+    }
+    local PROTECTED_STAT_FRAGMENTS = {
+        "damage", "dmg", "penetration", "bspeed", "bulletspeed", "projectilevelocity",
+        "muzzlevelocity", "bulletvelocity", "projectiledamage", "basedamage",
+    }
+
+    local function snapshotField(snap, tbl, key)
+        if snap[key] == nil then
+            snap[key] = (tbl[key] == nil) and NIL_WEAPON_VALUE or tbl[key]
+        end
+    end
+    local function restoreField(snap, tbl, key)
+        local original = snap[key]
+        if original ~= nil then
+            if original == NIL_WEAPON_VALUE then tbl[key] = nil else tbl[key] = original end
+            snap[key] = nil
+        end
+    end
+    local function snapshotArrayIndex(snap, name, tbl, idx)
+        if snap[name] == nil then
+            snap[name] = (tbl[idx] == nil) and NIL_WEAPON_VALUE or tbl[idx]
+        end
+    end
+    local function restoreArrayIndex(snap, name, tbl, idx)
+        local original = snap[name]
+        if original ~= nil then
+            if original == NIL_WEAPON_VALUE then tbl[idx] = nil else tbl[idx] = original end
+            snap[name] = nil
+        end
+    end
+    local function applyFieldMap(snap, tbl, fieldMap, enabled)
+        for key, wanted in pairs(fieldMap) do
+            if enabled then
+                local current = tbl[key]
+                if current ~= nil and type(current) == type(wanted) then
+                    snapshotField(snap, tbl, key)
+                    tbl[key] = wanted
+                end
+            else
+                restoreField(snap, tbl, key)
+            end
+        end
+    end
+
+    local function captureProtectedStats(settingsTable)
+        if type(settingsTable) ~= "table" or protectedStatSnapshots[settingsTable] then return end
+        local snap, visited = {}, {}
+        local function walk(tbl, path, depth)
+            if type(tbl) ~= "table" or visited[tbl] or depth > 4 then return end
+            visited[tbl] = true
+            for key, value in pairs(tbl) do
+                local keyText = tostring(key)
+                local lower = string.lower(keyText)
+                for _, fragment in ipairs(PROTECTED_STAT_FRAGMENTS) do
+                    if string.find(lower, fragment, 1, true) then
+                        snap[path .. keyText] = { parent = tbl, key = key, original = value }
+                        break
+                    end
+                end
+                if type(value) == "table" then walk(value, path .. keyText .. ".", depth + 1) end
+            end
+        end
+        walk(settingsTable, "", 0)
+        protectedStatSnapshots[settingsTable] = snap
+    end
+
+    local function reportProtectedStats(settingsTable, gunName)
+        local snap = protectedStatSnapshots[settingsTable]
+        if not snap then return true end
+        local unchanged = true
+        local reported = reportedProtectedChanges[settingsTable]
+        if not reported then reported = {}; reportedProtectedChanges[settingsTable] = reported end
+        for path, record in pairs(snap) do
+            local current = record.parent[record.key]
+            if current ~= record.original then
+                unchanged = false
+                if not reported[path] then
+                    reported[path] = true
+                    warn(string.format("[weaponmods:diag] protected stat changed: weapon=%s field=%s before=%s after=%s",
+                        tostring(gunName), tostring(path), tostring(record.original), tostring(current)))
+                end
+            end
+        end
+        return unchanged
+    end
+
+    local function applySettingsMods(settingsTable, gunName)
+        if type(settingsTable) ~= "table" then return end
+        captureProtectedStats(settingsTable)
+        -- Recoil/spread edits are local Settings-only changes. BulletHit arguments
+        -- are never copied or rewritten by these two mods.
+        local noRecoil = App.State.settings.rageNoRecoil == true
+        local noSpread = App.State.settings.rageNoSpread == true
+        local raygun = App.State.settings.rageRaygun == true
+        local any = noRecoil or noSpread or raygun
+        local snap = weaponSettingsSnapshots[settingsTable]
+        if not snap and any then
+            snap = {}
+            weaponSettingsSnapshots[settingsTable] = snap
+        end
+        if not snap then return end
+
+        if noRecoil then
+            if type(settingsTable.VRecoil) == "table" then
+                snapshotArrayIndex(snap, "VRecoil_1", settingsTable.VRecoil, 1)
+                snapshotArrayIndex(snap, "VRecoil_2", settingsTable.VRecoil, 2)
+                settingsTable.VRecoil[1], settingsTable.VRecoil[2] = 0, 0
+            end
+            if type(settingsTable.HRecoil) == "table" then
+                snapshotArrayIndex(snap, "HRecoil_1", settingsTable.HRecoil, 1)
+                snapshotArrayIndex(snap, "HRecoil_2", settingsTable.HRecoil, 2)
+                settingsTable.HRecoil[1], settingsTable.HRecoil[2] = 0, 0
+            end
+            applyFieldMap(snap, settingsTable, RECOIL_FIELDS, true)
+        else
+            if type(settingsTable.VRecoil) == "table" then
+                restoreArrayIndex(snap, "VRecoil_1", settingsTable.VRecoil, 1)
+                restoreArrayIndex(snap, "VRecoil_2", settingsTable.VRecoil, 2)
+            end
+            if type(settingsTable.HRecoil) == "table" then
+                restoreArrayIndex(snap, "HRecoil_1", settingsTable.HRecoil, 1)
+                restoreArrayIndex(snap, "HRecoil_2", settingsTable.HRecoil, 2)
+            end
+            applyFieldMap(snap, settingsTable, RECOIL_FIELDS, false)
+        end
+        applyFieldMap(snap, settingsTable, SPREAD_FIELDS, noSpread)
+        applyFieldMap(snap, settingsTable, RAYGUN_FIELDS, raygun)
+        reportProtectedStats(settingsTable, gunName)
+    end
+
+    local function isAmmoCounterName(name)
+        local normalized = string.lower(tostring(name or "")):gsub("[^%w]", "")
+        return AMMO_VALUE_NAMES[normalized] == true
+    end
+
+    local function applyInfiniteAmmoToTool(tool)
+        if not tool or not tool.Parent then return 0 end
+        local objects = { tool }
+        local okDesc, descendants = pcall(function() return tool:GetDescendants() end)
+        if okDesc and type(descendants) == "table" then
+            for _, item in ipairs(descendants) do objects[#objects + 1] = item end
+        end
+        local found = 0
+        for _, item in ipairs(objects) do
+            if item:IsA("ValueBase") and isAmmoCounterName(item.Name) then
+                local okValue, current = pcall(function() return item.Value end)
+                if okValue and type(current) == "number" then
+                    found += 1
+                    if ammoValueSnapshots[item] == nil then ammoValueSnapshots[item] = current end
+                    if current ~= INFINITE_AMMO_VALUE then
+                        pcall(function() (item :: any).Value = INFINITE_AMMO_VALUE end)
+                    end
+                end
+            end
+            local okAttrs, attrs = pcall(function() return item:GetAttributes() end)
+            if okAttrs and type(attrs) == "table" then
+                local perItem = ammoAttributeSnapshots[item]
+                for name, value in pairs(attrs) do
+                    if isAmmoCounterName(name) and type(value) == "number" then
+                        if not perItem then perItem = {}; ammoAttributeSnapshots[item] = perItem end
+                        if perItem[name] == nil then perItem[name] = value end
+                        found += 1
+                        if value ~= INFINITE_AMMO_VALUE then
+                            pcall(function() item:SetAttribute(name, INFINITE_AMMO_VALUE) end)
+                        end
+                    end
+                end
+            end
+        end
+        return found
+    end
+
+    local function describeAmmoCandidates(tool)
+        if not tool or not tool.Parent then return "none" end
+        local found, seen = {}, {}
+        local function add(label)
+            if #found < 20 and not seen[label] then
+                seen[label] = true
+                found[#found + 1] = label
+            end
+        end
+        local okDesc, descendants = pcall(function() return tool:GetDescendants() end)
+        if okDesc then
+            for _, item in ipairs(descendants) do
+                if item:IsA("ValueBase") then
+                    local okValue, value = pcall(function() return item.Value end)
+                    if okValue and type(value) == "number" then
+                        local nm = string.lower(tostring(item.Name))
+                        if string.find(nm, "ammo", 1, true) or string.find(nm, "mag", 1, true)
+                            or string.find(nm, "clip", 1, true) or string.find(nm, "bullet", 1, true)
+                            or string.find(nm, "round", 1, true) then
+                            add(item:GetFullName() .. "=" .. tostring(value))
+                        end
+                    end
+                end
+                local okAttrs, attrs = pcall(function() return item:GetAttributes() end)
+                if okAttrs and type(attrs) == "table" then
+                    for name, value in pairs(attrs) do
+                        local nm = string.lower(tostring(name))
+                        if type(value) == "number" and (string.find(nm, "ammo", 1, true)
+                            or string.find(nm, "mag", 1, true) or string.find(nm, "clip", 1, true)
+                            or string.find(nm, "bullet", 1, true) or string.find(nm, "round", 1, true)) then
+                            add(item:GetFullName() .. "[" .. tostring(name) .. "]=" .. tostring(value))
+                        end
+                    end
+                end
+            end
+        end
+        return #found > 0 and table.concat(found, " | ") or "no numeric ammo-like values under Tool"
+    end
+
+    local function restoreRuntimeAmmo()
+        for valueObject, original in pairs(ammoValueSnapshots) do
+            pcall(function()
+                if valueObject and valueObject.Parent then (valueObject :: any).Value = original end
+            end)
+        end
+        table.clear(ammoValueSnapshots)
+        for instance, attrs in pairs(ammoAttributeSnapshots) do
+            pcall(function()
+                if instance and instance.Parent then
+                    for name, original in pairs(attrs) do instance:SetAttribute(name, original) end
+                end
+            end)
+        end
+        table.clear(ammoAttributeSnapshots)
+    end
+
+    local function restoreAllWeaponSettings()
+        for settingsTable, snap in pairs(weaponSettingsSnapshots) do
+            pcall(function()
+                if type(settingsTable) ~= "table" then return end
+                if type(settingsTable.VRecoil) == "table" then
+                    restoreArrayIndex(snap, "VRecoil_1", settingsTable.VRecoil, 1)
+                    restoreArrayIndex(snap, "VRecoil_2", settingsTable.VRecoil, 2)
+                end
+                if type(settingsTable.HRecoil) == "table" then
+                    restoreArrayIndex(snap, "HRecoil_1", settingsTable.HRecoil, 1)
+                    restoreArrayIndex(snap, "HRecoil_2", settingsTable.HRecoil, 2)
+                end
+                for key in pairs(RECOIL_FIELDS) do restoreField(snap, settingsTable, key) end
+                for key in pairs(SPREAD_FIELDS) do restoreField(snap, settingsTable, key) end
+                for key in pairs(RAYGUN_FIELDS) do restoreField(snap, settingsTable, key) end
+            end)
+        end
+        table.clear(weaponSettingsSnapshots)
+        restoreRuntimeAmmo()
+    end
+    App.Features.restoreAllWeaponSnapshots = restoreAllWeaponSettings
+
+    local function findSettingsModule(gunConfig)
+        if not gunConfig then return nil end
+        local settingsModule = gunConfig:FindFirstChild("Settings") or gunConfig:FindFirstChild("GunSettings")
+        if settingsModule and settingsModule:IsA("ModuleScript") then return settingsModule end
+        return nil
+    end
+
+    -- BulletHit carries the live Settings table. Local mods edit that table in
+    -- place, so the server would receive modified values and drop damage.
+    -- Send a copy with the original (snapshotted) values instead.
+    local function buildOriginalSettingsCopy(settingsTable)
+        if type(settingsTable) ~= "table" then return settingsTable end
+        local copy = {}
+        for k, v in pairs(settingsTable) do copy[k] = v end
+        local snap = weaponSettingsSnapshots[settingsTable]
+        if snap then
+            for key, original in pairs(snap) do
+                if not string.find(tostring(key), "^[VH]Recoil_[12]$") then
+                    if original == NIL_WEAPON_VALUE then copy[key] = nil else copy[key] = original end
+                end
+            end
+            for _, name in ipairs({ "VRecoil", "HRecoil" }) do
+                local src = settingsTable[name]
+                if type(src) == "table" then
+                    local c = {}
+                    for k, v in pairs(src) do c[k] = v end
+                    for i = 1, 2 do
+                        local o = snap[name .. "_" .. i]
+                        if o ~= nil then
+                            if o == NIL_WEAPON_VALUE then c[i] = nil else c[i] = o end
+                        end
+                    end
+                    copy[name] = c
+                end
+            end
+        end
+        return copy
+    end
+
+    -- This isolated __namecall layer handles only Silent Aim on BulletHit.
+    -- Weapon-mod toggles never rewrite FireServer arguments.
+    if type(hookmetamethod) == "function" and type(newcclosure) == "function"
+        and type(getnamecallmethod) == "function" and type(checkcaller) == "function" then
+        local oldNamecall
+        local okHook, hookErr = pcall(function()
+            oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+                if not isCurrentGen() then return oldNamecall(self, ...) end
+                local method = getnamecallmethod()
+                if method ~= "FireServer" then return oldNamecall(self, ...) end
+                if not bullethitremote or not bullethitremote.Parent then
+                    local currentSystem = ReplicatedStorage:FindFirstChild("BulletFireSystem")
+                    bullethitremote = currentSystem and currentSystem:FindFirstChild("BulletHit") or nil
+                end
+                if self ~= bullethitremote then return oldNamecall(self, ...) end
+                local okCaller, isCaller = pcall(checkcaller)
+                if not okCaller or isCaller then return oldNamecall(self, ...) end
+
+                local args = table.pack(...)
+                local changed = false
+                local okPrepare, prepareErr = pcall(function()
+                    if App.State.settings.rageSilentAim == true and not App.State.execState.isSimpleMode then
+                        local target = _getSilentAimTarget()
+                        if target and target.Parent and target:IsA("BasePart") then
+                            local origin = nil
+                            if type(args[4]) == "table" and type(args[4][1]) == "table" then
+                                origin = args[4][1][1]
+                            end
+                            if typeof(origin) ~= "Vector3" then
+                                local toolArg = args[1]
+                                local handle = typeof(toolArg) == "Instance" and toolArg:FindFirstChild("Handle") or nil
+                                origin = handle and handle.Position or (App.State.Camera and App.State.Camera.CFrame.Position)
+                            end
+                            if typeof(origin) == "Vector3" then
+                                local delta = target.Position - origin
+                                local distance = delta.Magnitude
+                                if distance > 0.001 then
+                                    local direction = delta.Unit
+                                    args[2] = target
+                                    args[3] = target.Position
+                                    if type(args[4]) == "table" then
+                                        local pathCopy = {}
+                                        for k, v in pairs(args[4]) do
+                                            if type(v) == "table" then
+                                                local node = {}
+                                                for nk, nv in pairs(v) do node[nk] = nv end
+                                                node[1], node[2], node[3] = origin, direction, distance
+                                                pathCopy[k] = node
+                                            else
+                                                pathCopy[k] = v
+                                            end
+                                        end
+                                        args[4] = pathCopy
+                                    end
+                                    if App.State.settings.rageTracers == true then
+                                        pcall(_createBeamTracer, origin, target.Position, Color3.fromRGB(125, 120, 255))
+                                    end
+                                    changed = true
+                                end
+                            end
+                        end
+                    end
+
+                    -- Replace the live (modded) Settings table with an original copy.
+                    -- Silent Aim also gets the same extended Distance as Gun Kill Aura.
+                    for i = 1, args.n do
+                        local a = args[i]
+                        if type(a) == "table" and i >= 5 and (a.FireRate ~= nil or a.Distance ~= nil or a.MaxSpread ~= nil or weaponSettingsSnapshots[a]) then
+                            local c = buildOriginalSettingsCopy(a)
+                            if App.State.settings.rageSilentAim == true and changed then c.Distance = 50000 end
+                            args[i] = c
+                            changed = true
+                        end
+                    end
+                end)
+                if not okPrepare then
+                    warnOnce("weapon_payload_hook", "[weaponmods:diag] BulletHit preparation failed; original payload forwarded: " .. tostring(prepareErr))
+                end
+                if changed then
+                    return oldNamecall(self, table.unpack(args, 1, args.n))
+                end
+                return oldNamecall(self, ...)
+            end))
+        end)
+        if okHook and type(oldNamecall) == "function" then
+            print("[weaponmods] isolated BulletHit hook installed (Silent Aim only; weapon payload unchanged)")
+        else
+            weaponSettingsPayloadHookError = tostring(hookErr)
+            warn("[weaponmods] BulletHit hook unavailable; Silent Aim is unavailable, local weapon settings remain independent: " .. tostring(hookErr))
+        end
+    else
+        weaponSettingsPayloadHookError = "required hook APIs or BulletHit remote unavailable"
+        warn("[weaponmods] BulletHit hook unavailable; Silent Aim unavailable: " .. weaponSettingsPayloadHookError)
     end
 
     modScope:trackTask(spawnSupervised("rage#1", function()
-        local previousState = nil
+        local rs = App.Services.ReplicatedStorage
+        local configs = rs:WaitForChild("Configurations", 5)
+        if not isCurrentGen() then return end
+        local acsguns = configs and configs:WaitForChild("ACS_Guns", 5)
+        if not isCurrentGen() then return end
+        local lastState = nil
+        local lastRaygunState = false
+        local lastDiagnosticAt = 0
+        local lastAmmoAppliedCount = 0
+        local lastAmmoCandidates = "not scanned"
+        local lastSettingsModulesUpdated = 0
         while isCurrentGen() and not App.State.execState.isSimpleMode do
-            local settings = App.State.settings
-            local stateKey = table.concat({
-                tostring(settings.rageNoRecoil == true),
-                tostring(settings.rageNoSpread == true),
-                tostring(settings.rageInfiniteAmmo == true),
-                tostring(settings.rageRaygun == true),
-            }, ":")
-            if stateKey ~= previousState then
-                previousState = stateKey
-                if settings.rageNoRecoil == true or settings.rageNoSpread == true
-                    or settings.rageInfiniteAmmo == true or settings.rageRaygun == true then
-                    warn("[weaponmods] paused in damage-safe diagnostic mode; shared ACS settings were not changed")
+            local state = App.State.settings
+            local noRecoil = state.rageNoRecoil == true
+            local noSpread = state.rageNoSpread == true
+            local infiniteAmmo = state.rageInfiniteAmmo == true
+            local raygun = state.rageRaygun == true
+            local active = noRecoil or noSpread or infiniteAmmo or raygun
+            local stateKey = table.concat({ tostring(noRecoil), tostring(noSpread), tostring(infiniteAmmo), tostring(raygun) }, ":")
+            if lastRaygunState == true and not raygun then
+                -- ACS caches FireRate on equip: re-equip so the original value is reloaded.
+                task.spawn(function()
+                    pcall(function()
+                        local ch = App.State.LocalPlayer and App.State.LocalPlayer.Character
+                        local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+                        local held = nil
+                        if ch then
+                            for _, t in ipairs(ch:GetChildren()) do
+                                if t:IsA("Tool") and App.Features.isWeaponTool(t) then held = t break end
+                            end
+                        end
+                        if hum and held then
+                            task.wait(0.25)
+                            hum:UnequipTools()
+                            task.wait(0.15)
+                            if held.Parent and hum.Parent then hum:EquipTool(held) end
+                        end
+                    end)
+                end)
+            end
+            lastRaygunState = raygun
+            if stateKey ~= lastState then
+                lastState = stateKey
+                print(string.format("[weaponmods] NoRecoil=%s NoSpread=%s InfiniteAmmo=%s Raygun=%s",
+                    tostring(noRecoil), tostring(noSpread), tostring(infiniteAmmo), tostring(raygun)))
+            end
+
+            local character = App.State.LocalPlayer and App.State.LocalPlayer.Character
+            local equippedTools = {}
+            if character then
+                for _, tool in ipairs(character:GetChildren()) do
+                    if tool:IsA("Tool") and App.Features.isWeaponTool(tool) then
+                        equippedTools[#equippedTools + 1] = tool
+                    end
                 end
             end
-            task.wait(0.35)
+            lastAmmoAppliedCount = 0
+            lastAmmoCandidates = "no equipped weapon"
+            if infiniteAmmo then
+                for _, tool in ipairs(equippedTools) do
+                    lastAmmoAppliedCount += applyInfiniteAmmoToTool(tool)
+                    if lastAmmoAppliedCount == 0 then
+                        lastAmmoCandidates = describeAmmoCandidates(tool)
+                    else
+                        lastAmmoCandidates = "matched allowlisted counters"
+                    end
+                end
+            end
+
+            -- Match the known-good v1.9.9 strategy: apply the local Settings module
+            -- to every ACS_Guns entry, not only the currently equipped Tool. ACS may
+            -- cache a weapon module before it is parented to Character.
+            lastSettingsModulesUpdated = 0
+            if acsguns and (noRecoil or noSpread or raygun or next(weaponSettingsSnapshots) ~= nil) then
+                for _, gunConfig in ipairs(acsguns:GetChildren()) do
+                    if not isCurrentGen() then break end
+                    local moduleScript = findSettingsModule(gunConfig)
+                    if moduleScript then
+                        local okRequire, settingsTable = pcall(require, moduleScript)
+                        if okRequire and type(settingsTable) == "table" then
+                            local okApply, applyErr = pcall(applySettingsMods, settingsTable, gunConfig.Name)
+                            if okApply then
+                                lastSettingsModulesUpdated += 1
+                            else
+                                warnOnce("weaponmod_apply:" .. tostring(gunConfig.Name),
+                                    "[weaponmods] settings apply failed for " .. tostring(gunConfig.Name) .. ": " .. tostring(applyErr))
+                            end
+                        elseif not okRequire then
+                            warnOnce("weaponmod_require:" .. tostring(gunConfig.Name),
+                                "[weaponmods] Settings require failed for " .. tostring(gunConfig.Name) .. ": " .. tostring(settingsTable))
+                        end
+                    end
+                end
+            end
+
+            if not active and next(weaponSettingsSnapshots) ~= nil then
+                restoreAllWeaponSettings()
+            elseif not infiniteAmmo and (next(ammoValueSnapshots) ~= nil or next(ammoAttributeSnapshots) ~= nil) then
+                restoreRuntimeAmmo()
+            end
+
+            local now = os.clock()
+            if active and now - lastDiagnosticAt >= 12 then
+                lastDiagnosticAt = now
+                local bulletSystem = rs:FindFirstChild("BulletFireSystem")
+                local fireRemote = bulletSystem and bulletSystem:FindFirstChild("FireGun")
+                local hitRemote = bulletSystem and bulletSystem:FindFirstChild("BulletHit")
+                print(string.format(
+                    "[weaponmods:diag] equipped=%d settingsModulesUpdated=%d FireGun=%s BulletHit=%s ammoCountersUpdated=%d ammoCandidates=%s protectedStats=allowlist-only",
+                    #equippedTools, lastSettingsModulesUpdated, tostring(fireRemote ~= nil), tostring(hitRemote ~= nil),
+                    lastAmmoAppliedCount, tostring(lastAmmoCandidates)))
+                print(string.format("[weaponmods:diag] localSettingsModules=%d; BulletHit payload rewrite=disabled", lastSettingsModulesUpdated))
+            end
+            task.wait(active and 0.18 or 0.5)
         end
+        restoreAllWeaponSettings()
     end))
 
+    local function copySettingsWithAuraRange(settingsTable)
+        local copy = {}
+        if type(settingsTable) == "table" then
+            copy = buildOriginalSettingsCopy(settingsTable)
+        end
+        copy.Distance = 50000
+        return copy
+    end
+    App.Features.copySettingsWithAuraRange = copySettingsWithAuraRange
     local function getEquippedGun()
         local char = App.State.LocalPlayer.Character
         if char then
@@ -41147,7 +42233,7 @@ do
         local bhRemote = bulletSys:FindFirstChild("BulletHit")
         if not bhRemote then return end
 
-        local gunSettings = getAcsGunSettings(gunTool)
+        local gunSettings = copySettingsWithAuraRange(getAcsGunSettings(gunTool))
         local hitPos = targetPart.Position
         local origin = (gunTool:FindFirstChild("Handle") and gunTool.Handle.Position) or (char:FindFirstChild("Head") and char.Head.Position) or root.Position
         local _delta = hitPos - origin
@@ -41182,7 +42268,9 @@ do
                     if myRoot then
                         for _, player in ipairs(App.Services.Players:GetPlayers()) do
                             if not isCurrentGen() or App.State.execState.isSimpleMode or not App.State.settings.rageGunKillAura then break end
+                            local playerTeamName = player.Team and string.lower(tostring(player.Team.Name or "")) or ""
                             if player ~= App.State.LocalPlayer
+                                and playerTeamName ~= "loading"
                                 and App.Features.isConfirmedNonFriendPlayer(player)
                                 and App.Utilities.isBlackListTargetPlayer(player)
                                 and (not App.State.shared.isKillAuraEnemySelected or App.State.shared.isKillAuraEnemySelected(player))
@@ -41194,7 +42282,7 @@ do
                                     local targetPart = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
                                     if targetPart and hum and hum.Health > 0 then
                                         local dist = ((myRoot :: any).Position - (targetPart :: any).Position).Magnitude
-                                        if dist <= 2500 then
+                                        if dist <= 50000 then
                                             shootTarget(targetPart)
                                             task.wait(0.01)
                                         end
@@ -41562,7 +42650,10 @@ end
         local closest, closestDist = nil, 3200
 
         for _, p in ipairs(App.Services.Players:GetPlayers()) do
+            local pTeamName = p.Team and string.lower(tostring(p.Team.Name or "")) or ""
             if p ~= App.State.LocalPlayer
+                and pTeamName ~= "loading"
+                and App.Features.isConfirmedNonFriendPlayer(p)
                 and App.Utilities.isBlackListTargetPlayer(p)
                 and p.Character
                 and (not App.Utilities.shouldApplyCombatTeamCheck() or App.State.LocalPlayer.Team == nil or p.Team ~= App.State.LocalPlayer.Team)
@@ -41584,9 +42675,12 @@ end
                 if f then
                     for _, v in ipairs(f:GetChildren()) do
                         local ownerName = v:GetAttribute("Owner")
-                        if ownerName ~= App.State.LocalPlayer.Name
+                        local vehicleTeam = v:GetAttribute("Team")
+                        local friendOwned = App.Features.isFriendOwnedTycoon
+                            and App.Features.isFriendOwnedTycoon(v, ownerName, vehicleTeam) == true
+                        if ownerName ~= App.State.LocalPlayer.Name and not friendOwned
                             and (not ownerName or not App.State.settings.whitelist or not App.State.settings.whitelist[ownerName])
-                            and App.Utilities.isBlackListTargetBase(v:GetAttribute("Team"), ownerName, v)
+                            and App.Utilities.isBlackListTargetBase(vehicleTeam, ownerName, v)
                             and (not App.Utilities.shouldApplyCombatTeamCheck() or not App.State.LocalPlayer.Team or v:GetAttribute("Team") ~= App.State.LocalPlayer.Team.Name) then
                             local p = v:IsA("Model") and (v.PrimaryPart or v:FindFirstChildWhichIsA("BasePart")) or v
                             if p and p:IsA("BasePart") then
@@ -41643,6 +42737,16 @@ end)
 -- === MODULE: features/gun_shield_aura.lua ===
 App.Modules.run("features/gun_shield_aura", function(modScope)
     local ReplicatedStorage = App.Services.ReplicatedStorage
+    if type(App.Features.copySettingsWithAuraRange) ~= "function" then
+        App.Features.copySettingsWithAuraRange = function(settingsTable)
+            local copy = {}
+            if type(settingsTable) == "table" then
+                for key, value in pairs(settingsTable) do copy[key] = value end
+            end
+            copy.Distance = 50000
+            return copy
+        end
+    end
     local settingsCache = {}
     local loggedDomeTargets = setmetatable({}, { __mode = "k" })
 
@@ -41814,7 +42918,7 @@ App.Modules.run("features/gun_shield_aura", function(modScope)
         local hitRemote = bulletSystem and bulletSystem:FindFirstChild("BulletHit")
         if not fireRemote or not hitRemote then return false end
 
-        local gunSettings = getGunSettings(tool)
+        local gunSettings = App.Features.copySettingsWithAuraRange(getGunSettings(tool))
         local origin = (tool:FindFirstChild("Handle") and tool.Handle.Position)
             or (char:FindFirstChild("Head") and char.Head.Position) or root.Position
         local hitPos = (typeof(hitPosition) == "Vector3" and hitPosition) or dome.Position
@@ -41976,7 +43080,7 @@ App.Modules.run("features/simple_gun_kill_aura", function(modScope)
         }
         local okHit, errHit = pcall(function()
             if App.Features.markLocalHitTarget then App.Features.markLocalHitTarget(targetPart, 1.0) end
-            hitRemote:FireServer(gunTool, targetPart, hitPos, bulletPath, Vector3.new(0, 1, 0), getSimpleGunSettings(gunTool))
+            hitRemote:FireServer(gunTool, targetPart, hitPos, bulletPath, Vector3.new(0, 1, 0), App.Features.copySettingsWithAuraRange(getSimpleGunSettings(gunTool)))
         end)
         if not okHit then warnOnce("simple_gunkaura_hit", "[simple gunkill] BulletHit failed: " .. tostring(errHit)) end
     end
@@ -41990,7 +43094,9 @@ App.Modules.run("features/simple_gun_kill_aura", function(modScope)
                     if myRoot then
                         for _, player in ipairs(App.Services.Players:GetPlayers()) do
                             if not isCurrentGen() or handle.cancelled or not App.State.execState.isSimpleMode or not App.State.settings.rageGunKillAura then break end
+                            local playerTeamName = player.Team and string.lower(tostring(player.Team.Name or "")) or ""
                             if player ~= App.State.LocalPlayer
+                                and playerTeamName ~= "loading"
                                 and App.Features.isConfirmedNonFriendPlayer(player)
                                 and App.Utilities.isBlackListTargetPlayer(player)
                                 and (not App.State.shared.isKillAuraEnemySelected or App.State.shared.isKillAuraEnemySelected(player))
@@ -42001,7 +43107,7 @@ App.Modules.run("features/simple_gun_kill_aura", function(modScope)
                                     local hum = char:FindFirstChildOfClass("Humanoid")
                                     local targetPart = char:FindFirstChild("Head") or char:FindFirstChild("HumanoidRootPart")
                                     if targetPart and hum and hum.Health > 0 then
-                                        if ((myRoot :: any).Position - (targetPart :: any).Position).Magnitude <= 2500 then
+                                        if ((myRoot :: any).Position - (targetPart :: any).Position).Magnitude <= 50000 then
                                             shootSimpleTarget(targetPart)
                                             task.wait(0.02)
                                         end
@@ -42019,6 +43125,796 @@ App.Modules.run("features/simple_gun_kill_aura", function(modScope)
     end, { keys = { "rageGunKillAura" } })
     modScope:trackTask(worker)
 end)
+
+-- Custom New Design hotbar + backpack. Roblox's CoreGui Backpack is hidden only
+-- while New Design is active and restored to its original state on disable/unload.
+do
+    local localPlayer = App.State.LocalPlayer
+    local starterGui = game:GetService("StarterGui")
+    local userInput = App.Services.UserInputService or game:GetService("UserInputService")
+    local tweenService = App.Services.TweenService or game:GetService("TweenService")
+    if localPlayer then
+        local playerGui = localPlayer:WaitForChild("PlayerGui")
+        local customGui = Instance.new("ScreenGui")
+        customGui.Name = "WTHubCustomBackpack"
+        customGui.ResetOnSpawn = false
+        customGui.IgnoreGuiInset = true
+        customGui.DisplayOrder = 9500
+        customGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+        customGui.Enabled = false
+        customGui.Parent = playerGui
+
+        local guiScale = Instance.new("UIScale")
+        guiScale.Scale = 1
+        guiScale.Parent = customGui
+
+        local bar = Instance.new("Frame")
+        bar.Name = "Hotbar"
+        bar.AnchorPoint = Vector2.new(0.5, 1)
+        bar.Position = UDim2.new(0.5, 0, 1, 84)
+        bar.Size = UDim2.fromOffset(0, 58)
+        bar.BackgroundColor3 = Color3.fromRGB(34, 38, 52)
+        bar.BackgroundTransparency = 1
+        bar.BorderSizePixel = 0
+        bar.ZIndex = 20
+        bar.Parent = customGui
+        local barCorner = Instance.new("UICorner")
+        barCorner.CornerRadius = UDim.new(0, 18)
+        barCorner.Parent = bar
+        local barStroke = Instance.new("UIStroke")
+        barStroke.Color = Color3.fromRGB(218, 226, 244)
+        barStroke.Transparency = 1
+        barStroke.Thickness = 1.15
+        barStroke.Parent = bar
+        local barGradient = Instance.new("UIGradient")
+        barGradient.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(68, 76, 98)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(28, 32, 44)),
+        })
+        barGradient.Rotation = 90
+        barGradient.Parent = bar
+        local barPadding = Instance.new("UIPadding")
+        barPadding.PaddingLeft = UDim.new(0, 8)
+        barPadding.PaddingRight = UDim.new(0, 8)
+        barPadding.PaddingTop = UDim.new(0, 7)
+        barPadding.PaddingBottom = UDim.new(0, 7)
+        barPadding.Parent = bar
+        local barLayout = Instance.new("UIListLayout")
+        barLayout.FillDirection = Enum.FillDirection.Horizontal
+        barLayout.SortOrder = Enum.SortOrder.LayoutOrder
+        barLayout.Padding = UDim.new(0, 5)
+        barLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+        barLayout.Parent = bar
+
+        local inventoryPanel = Instance.new("Frame")
+        inventoryPanel.Name = "BackpackPanel"
+        inventoryPanel.AnchorPoint = Vector2.new(0.5, 1)
+        inventoryPanel.Position = UDim2.new(0.5, 0, 1, -82)
+        inventoryPanel.Size = UDim2.fromOffset(430, 0)
+        inventoryPanel.BackgroundColor3 = Color3.fromRGB(30, 34, 46)
+        inventoryPanel.BackgroundTransparency = 0.16
+        inventoryPanel.BorderSizePixel = 0
+        inventoryPanel.ClipsDescendants = true
+        inventoryPanel.Visible = false
+        inventoryPanel.ZIndex = 30
+        inventoryPanel.Parent = customGui
+        local panelCorner = Instance.new("UICorner")
+        panelCorner.CornerRadius = UDim.new(0, 18)
+        panelCorner.Parent = inventoryPanel
+        local panelStroke = Instance.new("UIStroke")
+        panelStroke.Color = Color3.fromRGB(218, 226, 244)
+        panelStroke.Transparency = 0.62
+        panelStroke.Thickness = 1.15
+        panelStroke.Parent = inventoryPanel
+        local panelGradient = Instance.new("UIGradient")
+        panelGradient.Color = ColorSequence.new(Color3.fromRGB(60, 68, 88), Color3.fromRGB(24, 28, 38))
+        panelGradient.Rotation = 90
+        panelGradient.Parent = inventoryPanel
+
+        local panelTitle = Instance.new("TextLabel")
+        panelTitle.BackgroundTransparency = 1
+        panelTitle.Position = UDim2.fromOffset(16, 10)
+        panelTitle.Size = UDim2.new(1, -90, 0, 24)
+        panelTitle.Font = Enum.Font.GothamBold
+        panelTitle.Text = "INVENTORY"
+        panelTitle.TextColor3 = Color3.fromRGB(248, 248, 248)
+        panelTitle.TextSize = 13
+        panelTitle.TextXAlignment = Enum.TextXAlignment.Left
+        panelTitle.ZIndex = 32
+        panelTitle.Parent = inventoryPanel
+        local panelSubtitle = Instance.new("TextLabel")
+        panelSubtitle.BackgroundTransparency = 1
+        panelSubtitle.Position = UDim2.fromOffset(16, 32)
+        panelSubtitle.Size = UDim2.new(1, -32, 0, 16)
+        panelSubtitle.Font = Enum.Font.Gotham
+        panelSubtitle.Text = "Backquote to open  •  click an item to equip"
+        panelSubtitle.TextColor3 = Color3.fromRGB(178, 178, 182)
+        panelSubtitle.TextSize = 10
+        panelSubtitle.TextXAlignment = Enum.TextXAlignment.Left
+        panelSubtitle.ZIndex = 32
+        panelSubtitle.Parent = inventoryPanel
+
+        local closeButton = Instance.new("TextButton")
+        closeButton.AnchorPoint = Vector2.new(1, 0)
+        closeButton.Position = UDim2.new(1, -10, 0, 10)
+        closeButton.Size = UDim2.fromOffset(28, 28)
+        closeButton.BackgroundColor3 = Color3.fromRGB(42, 42, 44)
+        closeButton.BackgroundTransparency = 0.35
+        closeButton.Text = "×"
+        closeButton.TextColor3 = Color3.fromRGB(248, 248, 248)
+        closeButton.Font = Enum.Font.GothamBold
+        closeButton.TextSize = 18
+        closeButton.AutoButtonColor = false
+        closeButton.ZIndex = 34
+        closeButton.Parent = inventoryPanel
+        Instance.new("UICorner", closeButton).CornerRadius = UDim.new(0, 9)
+
+        local searchBox = Instance.new("TextBox")
+        searchBox.Name = "Search"
+        searchBox.Position = UDim2.fromOffset(14, 57)
+        searchBox.Size = UDim2.new(1, -28, 0, 32)
+        searchBox.BackgroundColor3 = Color3.fromRGB(24, 24, 25)
+        searchBox.BackgroundTransparency = 0.34
+        searchBox.PlaceholderText = "Search items..."
+        searchBox.PlaceholderColor3 = Color3.fromRGB(155, 155, 158)
+        searchBox.Text = ""
+        searchBox.TextColor3 = Color3.fromRGB(248, 248, 248)
+        searchBox.Font = Enum.Font.Gotham
+        searchBox.TextSize = 11
+        searchBox.ClearTextOnFocus = false
+        searchBox.ZIndex = 33
+        searchBox.Parent = inventoryPanel
+        Instance.new("UICorner", searchBox).CornerRadius = UDim.new(0, 9)
+
+        local itemScroll = Instance.new("ScrollingFrame")
+        itemScroll.Name = "Items"
+        itemScroll.Position = UDim2.fromOffset(12, 98)
+        itemScroll.Size = UDim2.new(1, -24, 1, -110)
+        itemScroll.BackgroundTransparency = 1
+        itemScroll.BorderSizePixel = 0
+        itemScroll.ScrollBarThickness = 3
+        itemScroll.ScrollBarImageColor3 = Color3.fromRGB(210, 210, 210)
+        itemScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        itemScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+        itemScroll.ZIndex = 32
+        itemScroll.Parent = inventoryPanel
+        local itemLayout = Instance.new("UIListLayout")
+        itemLayout.Padding = UDim.new(0, 6)
+        itemLayout.SortOrder = Enum.SortOrder.LayoutOrder
+        itemLayout.Parent = itemScroll
+
+        -- A subtle scene blur behind the semi-transparent inventory surface gives
+        -- the panel a frosted-glass feel without permanently changing Lighting.
+        local lighting = game:GetService("Lighting")
+        local inventoryBlur = Instance.new("BlurEffect")
+        inventoryBlur.Name = "WTHubInventoryBlur"
+        inventoryBlur.Size = 0
+        inventoryBlur.Enabled = false
+        inventoryBlur.Parent = lighting
+        local blurTween = nil
+        local blurGeneration = 0
+        local function setInventoryBlur(enabled)
+            if not inventoryBlur or not inventoryBlur.Parent then return end
+            blurGeneration += 1
+            local generation = blurGeneration
+            if blurTween then pcall(function() blurTween:Cancel() end) end
+            if enabled then
+                inventoryBlur.Enabled = true
+                blurTween = tweenService:Create(inventoryBlur, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Size = 5 })
+                blurTween:Play()
+            else
+                blurTween = tweenService:Create(inventoryBlur, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Size = 0 })
+                blurTween:Play()
+                blurTween.Completed:Once(function()
+                    if generation == blurGeneration and inventoryBlur.Parent then inventoryBlur.Enabled = false end
+                end)
+            end
+        end
+        local function firstWord(value)
+            local word = string.match(tostring(value or ""), "^%s*(%S+)")
+            return word or "ITEM"
+        end
+
+        local slotButtons = {}
+        local orderedTools = {}
+        local toolOrder = setmetatable({}, {__mode = "k"})
+        local nextToolOrder = 0
+        local activeConns = {}
+        local containerConns = {}
+        local refresh, queueRefresh
+        local coreGuiOriginal = nil
+        local coreGuiStateCaptured = false
+        local function captureCoreBackpackState()
+            if coreGuiStateCaptured then return true end
+            local okCore, original = pcall(function()
+                return starterGui:GetCoreGuiEnabled(Enum.CoreGuiType.Backpack)
+            end)
+            if okCore and type(original) == "boolean" then
+                coreGuiOriginal = original
+                coreGuiStateCaptured = true
+                return true
+            end
+            return false
+        end
+        local newDesignActive = false
+        local panelOpen = false
+        local refreshQueued = false
+        local function connect(signal, callback, bucket)
+            local connection = signal:Connect(callback)
+            table.insert(bucket or activeConns, connection)
+            return connection
+        end
+        local function setCoreBackpackEnabled(enabled)
+            pcall(function() starterGui:SetCoreGuiEnabled(Enum.CoreGuiType.Backpack, enabled == true) end)
+        end
+        local function restoreCoreBackpack()
+            if not coreGuiStateCaptured then return false end
+            setCoreBackpackEnabled(coreGuiOriginal)
+            return true
+        end
+        local function currentHumanoid()
+            local character = localPlayer.Character
+            return character and character:FindFirstChildOfClass("Humanoid")
+        end
+        local function getAllTools()
+            local found, seen = {}, {}
+            local backpack = localPlayer:FindFirstChildOfClass("Backpack")
+            local containers = {backpack, localPlayer.Character}
+            for _, container in ipairs(containers) do
+                if container then
+                    for _, child in ipairs(container:GetChildren()) do
+                        if child:IsA("Tool") and not seen[child] then
+                            seen[child] = true
+                            if not toolOrder[child] then nextToolOrder += 1; toolOrder[child] = nextToolOrder end
+                            found[#found + 1] = child
+                        end
+                    end
+                end
+            end
+            table.sort(found, function(a, b) return (toolOrder[a] or math.huge) < (toolOrder[b] or math.huge) end)
+            return found
+        end
+        local function isEquipped(tool)
+            return localPlayer.Character ~= nil and tool.Parent == localPlayer.Character
+        end
+        local function equipTool(tool)
+            if not tool or not tool.Parent then return end
+            local hum = currentHumanoid()
+            if not hum then return end
+            if isEquipped(tool) then
+                pcall(function() hum:UnequipTools() end)
+            else
+                pcall(function() hum:EquipTool(tool) end)
+            end
+        end
+        local function makeSlot(index)
+            local button = Instance.new("TextButton")
+            button.Name = "Slot" .. tostring(index)
+            button.Size = UDim2.fromOffset(42, 44)
+            button.BackgroundColor3 = Color3.fromRGB(22, 22, 23)
+            button.BackgroundTransparency = 0.34
+            button.Visible = false
+            button.Text = ""
+            button.AutoButtonColor = false
+            button.LayoutOrder = index
+            button.ZIndex = 22
+            button.Parent = bar
+            Instance.new("UICorner", button).CornerRadius = UDim.new(0, 10)
+            local slotScale = Instance.new("UIScale")
+            slotScale.Scale = 1
+            slotScale.Parent = button
+            local stroke = Instance.new("UIStroke")
+            stroke.Color = Color3.fromRGB(238, 238, 238)
+            stroke.Transparency = 0.75
+            stroke.Thickness = 1
+            stroke.Parent = button
+            local keyLabel = Instance.new("TextLabel")
+            keyLabel.BackgroundTransparency = 1
+            keyLabel.Position = UDim2.fromOffset(4, 2)
+            keyLabel.Size = UDim2.fromOffset(10, 10)
+            keyLabel.Font = Enum.Font.GothamBold
+            keyLabel.Text = index == 10 and "0" or tostring(index)
+            keyLabel.TextColor3 = Color3.fromRGB(175, 175, 178)
+            keyLabel.TextSize = 8
+            keyLabel.ZIndex = 24
+            keyLabel.Parent = button
+            local icon = Instance.new("ImageLabel")
+            icon.Name = "Icon"
+            icon.AnchorPoint = Vector2.new(0.5, 0)
+            icon.Position = UDim2.new(0.5, 0, 0, 4)
+            icon.Size = UDim2.fromOffset(22, 22)
+            icon.BackgroundTransparency = 1
+            icon.ScaleType = Enum.ScaleType.Fit
+            icon.ZIndex = 23
+            icon.Parent = button
+            local fallback = Instance.new("TextLabel")
+            fallback.Name = "Fallback"
+            fallback.AnchorPoint = Vector2.new(0.5, 0.5)
+            fallback.Position = UDim2.new(0.5, 0, 0.5, -5)
+            fallback.Size = UDim2.new(1, -6, 0, 20)
+            fallback.TextXAlignment = Enum.TextXAlignment.Center
+            fallback.TextYAlignment = Enum.TextYAlignment.Center
+            fallback.BackgroundTransparency = 1
+            fallback.Font = Enum.Font.GothamBold
+            fallback.Text = ""
+            fallback.TextColor3 = Color3.fromRGB(245, 245, 245)
+            fallback.TextSize = 10
+            fallback.TextScaled = true
+            fallback.TextTruncate = Enum.TextTruncate.AtEnd
+            fallback.ZIndex = 23
+            fallback.Parent = button
+            local nameLabel = Instance.new("TextLabel")
+            nameLabel.AnchorPoint = Vector2.new(0.5, 1)
+            nameLabel.Position = UDim2.new(0.5, 0, 1, -2)
+            nameLabel.Size = UDim2.new(1, -4, 0, 12)
+            nameLabel.BackgroundTransparency = 1
+            nameLabel.Font = Enum.Font.GothamMedium
+            nameLabel.Text = ""
+            nameLabel.TextColor3 = Color3.fromRGB(235, 235, 235)
+            nameLabel.TextSize = 7
+            nameLabel.TextTruncate = Enum.TextTruncate.AtEnd
+            nameLabel.ZIndex = 24
+            nameLabel.Parent = button
+            slotButtons[index] = {
+                button=button, stroke=stroke, icon=icon, fallback=fallback, name=nameLabel,
+                tool=nil, scale=slotScale, lastEquipped=false, lastTool=nil,
+            }
+            connect(button.MouseEnter, function()
+                tweenService:Create(slotScale, TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Scale=1.08}):Play()
+                tweenService:Create(button, TweenInfo.new(0.12), {BackgroundTransparency=0.12}):Play()
+            end)
+            connect(button.MouseLeave, function()
+                tweenService:Create(slotScale, TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {Scale=1}):Play()
+                tweenService:Create(button, TweenInfo.new(0.14), {BackgroundTransparency=0.34}):Play()
+            end)
+            connect(button.MouseButton1Click, function()
+                local entry = slotButtons[index]
+                if entry and entry.tool then equipTool(entry.tool) end
+            end)
+        end
+        for i = 1, 10 do makeSlot(i) end
+        local function makeInventoryRow(tool, order)
+            local row = Instance.new("TextButton")
+            row.Size = UDim2.new(1, -3, 0, 42)
+            row.BackgroundColor3 = isEquipped(tool) and Color3.fromRGB(58, 58, 60) or Color3.fromRGB(23, 23, 24)
+            row.BackgroundTransparency = 0.72
+            row.Text = ""
+            row.AutoButtonColor = false
+            row.LayoutOrder = order
+            row.ZIndex = 33
+            row.Parent = itemScroll
+            Instance.new("UICorner", row).CornerRadius = UDim.new(0, 10)
+            local border = Instance.new("UIStroke", row)
+            border.Color = isEquipped(tool) and Color3.fromRGB(245, 245, 245) or Color3.fromRGB(185, 185, 188)
+            border.Transparency = 0.78
+            border.Thickness = 1
+            local icon = Instance.new("ImageLabel")
+            icon.BackgroundTransparency = 1
+            icon.Position = UDim2.fromOffset(9, 7)
+            icon.Size = UDim2.fromOffset(28, 28)
+            icon.ScaleType = Enum.ScaleType.Fit
+            icon.ZIndex = 34
+            icon.Parent = row
+            local fallback = Instance.new("TextLabel")
+            fallback.BackgroundTransparency = 1
+            fallback.Position = UDim2.fromOffset(6, 7)
+            fallback.Size = UDim2.fromOffset(36, 28)
+            fallback.TextXAlignment = Enum.TextXAlignment.Center
+            fallback.TextYAlignment = Enum.TextYAlignment.Center
+            fallback.Text = firstWord(tool.Name)
+            fallback.TextColor3 = Color3.fromRGB(248, 248, 248)
+            fallback.Font = Enum.Font.GothamBold
+            fallback.TextSize = 9
+            fallback.TextScaled = true
+            fallback.TextTruncate = Enum.TextTruncate.AtEnd
+            fallback.ZIndex = 34
+            fallback.Parent = row
+            local label = Instance.new("TextLabel")
+            label.BackgroundTransparency = 1
+            label.Position = UDim2.fromOffset(47, 0)
+            label.Size = UDim2.new(1, -120, 1, 0)
+            label.Font = Enum.Font.GothamMedium
+            label.Text = tool.Name
+            label.TextColor3 = Color3.fromRGB(242, 242, 242)
+            label.TextSize = 11
+            label.TextXAlignment = Enum.TextXAlignment.Left
+            label.TextTruncate = Enum.TextTruncate.AtEnd
+            label.ZIndex = 34
+            label.Parent = row
+            local stateLabel = Instance.new("TextLabel")
+            stateLabel.BackgroundTransparency = 1
+            stateLabel.AnchorPoint = Vector2.new(1, 0)
+            stateLabel.Position = UDim2.new(1, -10, 0, 0)
+            stateLabel.Size = UDim2.fromOffset(65, 42)
+            stateLabel.Font = Enum.Font.GothamBold
+            stateLabel.Text = isEquipped(tool) and "EQUIPPED" or "EQUIP"
+            stateLabel.TextColor3 = isEquipped(tool) and Color3.fromRGB(248, 248, 248) or Color3.fromRGB(190, 190, 194)
+            stateLabel.TextSize = 9
+            stateLabel.ZIndex = 34
+            stateLabel.Parent = row
+            local texture = ""
+            pcall(function() texture = tool.TextureId end)
+            icon.Image = texture or ""
+            fallback.Visible = icon.Image == ""
+            icon.Visible = icon.Image ~= ""
+            local rowScale = Instance.new("UIScale")
+            rowScale.Scale = 0.96
+            rowScale.Parent = row
+            row.BackgroundTransparency = 1
+            label.TextTransparency = 1
+            stateLabel.TextTransparency = 1
+            icon.ImageTransparency = 1
+            fallback.TextTransparency = 1
+            task.delay(math.min((order - 1) * 0.018, 0.12), function()
+                if row and row.Parent then
+                    tweenService:Create(row, TweenInfo.new(0.20, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+                        BackgroundTransparency = 0.48,
+                    }):Play()
+                    tweenService:Create(rowScale, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 }):Play()
+                    tweenService:Create(label, TweenInfo.new(0.18), { TextTransparency = 0 }):Play()
+                    tweenService:Create(stateLabel, TweenInfo.new(0.18), { TextTransparency = 0 }):Play()
+                    if icon.Visible then tweenService:Create(icon, TweenInfo.new(0.18), { ImageTransparency = 0 }):Play() end
+                    if fallback.Visible then tweenService:Create(fallback, TweenInfo.new(0.18), { TextTransparency = 0 }):Play() end
+                end
+            end)
+            row.MouseEnter:Connect(function()
+                tweenService:Create(row, TweenInfo.new(0.12), {BackgroundTransparency=0.22}):Play()
+            end)
+            row.MouseLeave:Connect(function()
+                tweenService:Create(row, TweenInfo.new(0.12), {BackgroundTransparency=0.48}):Play()
+            end)
+            row.MouseButton1Click:Connect(function()
+                equipTool(tool)
+                task.defer(function() if customGui.Parent and queueRefresh then queueRefresh() end end)
+            end)
+        end
+
+        local function refreshInventory()
+            for _, child in ipairs(itemScroll:GetChildren()) do
+                if child:IsA("GuiObject") and child ~= itemLayout then child:Destroy() end
+            end
+            local filter = string.lower(searchBox.Text or "")
+            local order = 0
+            for index, tool in ipairs(orderedTools) do
+                if index > 10 and tool.Parent and (filter == "" or string.find(string.lower(tool.Name), filter, 1, true)) then
+                    order += 1
+                    makeInventoryRow(tool, order)
+                end
+            end
+            if order == 0 then
+                local emptyLabel = Instance.new("TextLabel")
+                emptyLabel.Name = "EmptyInventory"
+                emptyLabel.Size = UDim2.new(1, 0, 0, 38)
+                emptyLabel.BackgroundTransparency = 1
+                emptyLabel.Text = "No extra items"
+                emptyLabel.TextColor3 = Color3.fromRGB(168, 168, 172)
+                emptyLabel.Font = Enum.Font.GothamMedium
+                emptyLabel.TextSize = 11
+                emptyLabel.ZIndex = 33
+                emptyLabel.Parent = itemScroll
+            end
+            panelSubtitle.Text = string.format("%d extra items  •  click to equip", math.max(0, #orderedTools - 10))
+        end
+
+        local barSizeTween = nil
+        local function updateBarWidth()
+            task.defer(function()
+                if not bar.Parent or not barLayout.Parent then return end
+                local targetWidth = math.max(0, math.ceil(barLayout.AbsoluteContentSize.X + 16))
+                if barSizeTween then pcall(function() barSizeTween:Cancel() end) end
+                barSizeTween = tweenService:Create(bar, TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+                    Size = UDim2.fromOffset(targetWidth, 58),
+                })
+                barSizeTween:Play()
+            end)
+        end
+        connect(barLayout:GetPropertyChangedSignal("AbsoluteContentSize"), updateBarWidth)
+
+        refresh = function()
+            orderedTools = getAllTools()
+            for i = 1, 10 do
+                local entry = slotButtons[i]
+                local previousTool = entry.lastTool
+                local tool = orderedTools[i]
+                local equipped = tool and isEquipped(tool) or false
+                if tool ~= previousTool then
+                    for _, tweenKey in ipairs({"buttonTween", "strokeTween", "scaleTween"}) do
+                        local oldTween = entry[tweenKey]
+                        if oldTween then pcall(function() oldTween:Cancel() end); entry[tweenKey] = nil end
+                    end
+                end
+                entry.tool = tool
+                entry.name.Text = tool and tool.Name or ""
+                entry.name.TextColor3 = Color3.fromRGB(245, 245, 245)
+                local texture = ""
+                if tool then pcall(function() texture = tool.TextureId end) end
+                entry.icon.Image = texture or ""
+                entry.icon.Visible = tool ~= nil and entry.icon.Image ~= ""
+                entry.fallback.Visible = tool ~= nil and entry.icon.Image == ""
+                entry.fallback.Text = (tool and entry.fallback.Visible) and firstWord(tool.Name) or ""
+                entry.stroke.Color = equipped and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(205, 205, 208)
+                entry.stroke.Transparency = equipped and 0.20 or 0.74
+                entry.button.BackgroundColor3 = equipped and Color3.fromRGB(58, 58, 60) or Color3.fromRGB(22, 22, 23)
+                if tool then
+                    if not entry.button.Visible then
+                        entry.button.Visible = true
+                        entry.button.BackgroundTransparency = 1
+                        entry.stroke.Transparency = 1
+                        entry.scale.Scale = 0.72
+                        entry.buttonTween = tweenService:Create(entry.button, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+                            BackgroundTransparency = 0.34,
+                        })
+                        entry.buttonTween:Play()
+                        entry.strokeTween = tweenService:Create(entry.stroke, TweenInfo.new(0.22), {
+                            Transparency = equipped and 0.20 or 0.74,
+                        })
+                        entry.strokeTween:Play()
+                        entry.scaleTween = tweenService:Create(entry.scale, TweenInfo.new(0.24, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 })
+                        entry.scaleTween:Play()
+                    elseif tool ~= previousTool or equipped ~= entry.lastEquipped then
+                        if entry.button.BackgroundTransparency > 0.35 then
+                            entry.buttonTween = tweenService:Create(entry.button, TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+                                BackgroundTransparency = 0.34,
+                            })
+                            entry.buttonTween:Play()
+                        end
+                        entry.scale.Scale = 0.88
+                        entry.scaleTween = tweenService:Create(entry.scale, TweenInfo.new(0.20, Enum.EasingStyle.Back, Enum.EasingDirection.Out), { Scale = 1 })
+                        entry.scaleTween:Play()
+                    end
+                elseif entry.button.Visible then
+                    entry.icon.Visible = false
+                    entry.fallback.Visible = false
+                    entry.name.Text = ""
+                    entry.stroke.Transparency = 1
+                    entry.buttonTween = tweenService:Create(entry.button, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+                        BackgroundTransparency = 1,
+                    })
+                    entry.buttonTween:Play()
+                    entry.scaleTween = tweenService:Create(entry.scale, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Scale = 0.72 })
+                    entry.scaleTween:Play()
+                    task.delay(0.17, function()
+                        if entry.tool == nil and entry.button and entry.button.Parent then
+                            entry.button.Visible = false
+                            entry.scale.Scale = 1
+                            updateBarWidth()
+                        end
+                    end)
+                end
+                entry.lastTool = tool
+                entry.lastEquipped = equipped
+            end
+            updateBarWidth()
+            if panelOpen then refreshInventory() end
+        end
+
+        queueRefresh = function()
+            if refreshQueued then return end
+            refreshQueued = true
+            task.defer(function()
+                refreshQueued = false
+                if customGui.Parent and refresh then refresh() end
+            end)
+        end
+        local function clearContainerConnections()
+            for _, connection in ipairs(containerConns) do pcall(function() connection:Disconnect() end) end
+            table.clear(containerConns)
+        end
+        local function bindToolContainers()
+            clearContainerConnections()
+            local backpack = localPlayer:FindFirstChildOfClass("Backpack")
+            local character = localPlayer.Character
+            for _, container in ipairs({backpack, character}) do
+                if container then
+                    table.insert(containerConns, container.ChildAdded:Connect(function(child) if child:IsA("Tool") then queueRefresh() end end))
+                    table.insert(containerConns, container.ChildRemoved:Connect(function(child) if child:IsA("Tool") then queueRefresh() end end))
+                end
+            end
+            queueRefresh()
+        end
+
+        local menuPeekOpen = false
+        local hotbarPositionTween = nil
+        local hotbarBackgroundTween = nil
+        local panelPositionTween = nil
+        local function hotbarHasTools()
+            return type(orderedTools) == "table" and #orderedTools > 0
+        end
+        local function hotbarBgTransparency(open)
+            return (open and hotbarHasTools()) and 0.24 or 1
+        end
+        local function hotbarStrokeTransparency(open)
+            return (open and hotbarHasTools()) and 0.58 or 1
+        end
+        local function setHotbarMenuPeek(open)
+            open = open == true
+            if menuPeekOpen == open then return end
+            menuPeekOpen = open
+            local barY = open and -122 or -16
+            local panelY = open and -188 or -82
+            if hotbarPositionTween then pcall(function() hotbarPositionTween:Cancel() end) end
+            if hotbarBackgroundTween then pcall(function() hotbarBackgroundTween:Cancel() end) end
+            if panelPositionTween then pcall(function() panelPositionTween:Cancel() end) end
+            hotbarPositionTween = tweenService:Create(bar, TweenInfo.new(0.30, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+                Position = UDim2.new(0.5, 0, 1, barY),
+            })
+            hotbarPositionTween:Play()
+            hotbarBackgroundTween = tweenService:Create(bar, TweenInfo.new(0.24, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+                BackgroundTransparency = hotbarBgTransparency(open),
+            })
+            hotbarBackgroundTween:Play()
+            tweenService:Create(barStroke, TweenInfo.new(0.24), {
+                Transparency = hotbarStrokeTransparency(open),
+            }):Play()
+            if panelOpen then
+                panelPositionTween = tweenService:Create(inventoryPanel, TweenInfo.new(0.30, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+                    Position = UDim2.new(0.5, 0, 1, panelY),
+                })
+                panelPositionTween:Play()
+            end
+        end
+
+        local lastPeekState = App.State.shared.newDesignMenuPeekOpen == true and App.State.shared.newDesignDockOpen == true
+        local initialBarY = lastPeekState and -122 or -16
+        bar.Position = UDim2.new(0.5, 0, 1, initialBarY)
+        bar.BackgroundTransparency = hotbarBgTransparency(lastPeekState)
+        barStroke.Transparency = hotbarStrokeTransparency(lastPeekState)
+        menuPeekOpen = lastPeekState
+
+        local function togglePanel(force)
+            panelOpen = force == nil and not panelOpen or force == true
+            if panelOpen then
+                refresh()
+                inventoryPanel.Visible = true
+                inventoryPanel.Size = UDim2.fromOffset(430, 0)
+                setInventoryBlur(true)
+                tweenService:Create(inventoryPanel, TweenInfo.new(0.24, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+                    Size = UDim2.fromOffset(430, 310), Position = UDim2.new(0.5, 0, 1, menuPeekOpen and -294 or -82)
+                }):Play()
+            else
+                setInventoryBlur(false)
+                local closeTween = tweenService:Create(inventoryPanel, TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.In), {
+                    Size = UDim2.fromOffset(430, 0), Position = UDim2.new(0.5, 0, 1, menuPeekOpen and -294 or -82)
+                })
+                closeTween:Play()
+                closeTween.Completed:Once(function() if not panelOpen and inventoryPanel.Parent then inventoryPanel.Visible = false end end)
+            end
+        end
+        closeButton.MouseButton1Click:Connect(function() togglePanel(false) end)
+        searchBox:GetPropertyChangedSignal("Text"):Connect(function() if panelOpen then refreshInventory() end end)
+
+        local keyCodes = {
+            Enum.KeyCode.One, Enum.KeyCode.Two, Enum.KeyCode.Three, Enum.KeyCode.Four, Enum.KeyCode.Five,
+            Enum.KeyCode.Six, Enum.KeyCode.Seven, Enum.KeyCode.Eight, Enum.KeyCode.Nine, Enum.KeyCode.Zero,
+        }
+        connect(userInput.InputBegan, function(input, gameProcessed)
+            if not newDesignActive then return end
+            if userInput:GetFocusedTextBox() then return end
+            if input.KeyCode == Enum.KeyCode.Backquote then togglePanel(); return end
+            if gameProcessed then return end
+            for index, keyCode in ipairs(keyCodes) do
+                if input.KeyCode == keyCode then
+                    local entry = slotButtons[index]
+                    if entry and entry.tool then equipTool(entry.tool); queueRefresh() end
+                    break
+                end
+            end
+        end)
+        connect(localPlayer.CharacterAdded, function()
+            task.wait(0.3)
+            bindToolContainers()
+        end)
+        connect(localPlayer.ChildAdded, function(child)
+            if child:IsA("Backpack") then task.defer(bindToolContainers) end
+        end)
+        connect(workspace:GetPropertyChangedSignal("CurrentCamera"), function()
+            task.defer(function()
+                local camera = workspace.CurrentCamera
+                if camera then
+                    local width = camera.ViewportSize.X
+                    guiScale.Scale = math.clamp((width - 24) / 470, 0.62, 1)
+                end
+            end)
+        end)
+        if workspace.CurrentCamera then
+            guiScale.Scale = math.clamp((workspace.CurrentCamera.ViewportSize.X - 24) / 470, 0.62, 1)
+            connect(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), function()
+                local width = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize.X or 470
+                guiScale.Scale = math.clamp((width - 24) / 470, 0.62, 1)
+            end)
+        end
+
+        bindToolContainers()
+        local barTween = nil
+        local function applyNewDesignState(enabled)
+            enabled = enabled == true
+            if enabled == newDesignActive then return end
+            if enabled then
+                -- Capture the real default state before hiding the stock backpack.
+                -- If CoreGui is not ready yet, wait for the next polling pass.
+                if not captureCoreBackpackState() then return end
+                newDesignActive = true
+                setCoreBackpackEnabled(false)
+                customGui.Enabled = true
+                refresh()
+                if barTween then pcall(function() barTween:Cancel() end) end
+                local enabledBarY = menuPeekOpen and -122 or -16
+                barTween = tweenService:Create(bar, TweenInfo.new(0.32, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+                    Position = UDim2.new(0.5, 0, 1, enabledBarY),
+                    BackgroundTransparency = hotbarBgTransparency(menuPeekOpen),
+                })
+                tweenService:Create(barStroke, TweenInfo.new(0.24), {
+                    Transparency = hotbarStrokeTransparency(menuPeekOpen),
+                }):Play()
+                barTween:Play()
+            else
+                newDesignActive = false
+                panelOpen = false
+                inventoryPanel.Visible = false
+                setInventoryBlur(false)
+                if barTween then pcall(function() barTween:Cancel() end) end
+                barTween = tweenService:Create(bar, TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.In), {
+                    Position = UDim2.new(0.5, 0, 1, 84), BackgroundTransparency = 1,
+                })
+                tweenService:Create(barStroke, TweenInfo.new(0.18), { Transparency = 1 }):Play()
+                barTween:Play()
+                task.delay(0.22, function()
+                    if not newDesignActive and customGui and customGui.Parent then customGui.Enabled = false end
+                end)
+                if not restoreCoreBackpack() then
+                    setCoreBackpackEnabled(true)
+                end
+                task.delay(0.15, function()
+                    if not newDesignActive and App.State.settings.newDesign ~= true then
+                        if not restoreCoreBackpack() then
+                            setCoreBackpackEnabled(true)
+                        end
+                    end
+                end)
+            end
+        end
+        task.spawn(function()
+            local lastCoreRetry = 0
+            while App.State.isScriptActive and isCurrentGen() do
+                local enabled = App.State.settings.newDesign == true
+                applyNewDesignState(enabled)
+                local requestedPeek = App.State.shared.newDesignMenuPeekOpen == true and App.State.shared.newDesignDockOpen == true
+                if requestedPeek ~= menuPeekOpen then
+                    setHotbarMenuPeek(requestedPeek)
+                elseif newDesignActive then
+                    local wantBg = hotbarBgTransparency(menuPeekOpen)
+                    if math.abs(bar.BackgroundTransparency - wantBg) > 0.01 and not (barTween and barTween.PlaybackState == Enum.PlaybackState.Playing) then
+                        tweenService:Create(bar, TweenInfo.new(0.2), { BackgroundTransparency = wantBg }):Play()
+                        tweenService:Create(barStroke, TweenInfo.new(0.2), { Transparency = hotbarStrokeTransparency(menuPeekOpen) }):Play()
+                    end
+                end
+                if enabled and newDesignActive and os.clock() - lastCoreRetry > 1.5 then
+                    lastCoreRetry = os.clock()
+                    setCoreBackpackEnabled(false)
+                end
+                task.wait(0.25)
+            end
+            applyNewDesignState(false)
+            restoreCoreBackpack()
+            setInventoryBlur(false)
+            if inventoryBlur and inventoryBlur.Parent then inventoryBlur:Destroy() end
+            if customGui and customGui.Parent then customGui:Destroy() end
+        end)
+        table.insert(App.State.scriptConnections, {
+            Disconnect = function()
+                newDesignActive = false
+                panelOpen = false
+                setInventoryBlur(false)
+                if inventoryBlur and inventoryBlur.Parent then inventoryBlur:Destroy() end
+                restoreCoreBackpack()
+                clearContainerConnections()
+                for _, connection in ipairs(activeConns) do pcall(function() connection:Disconnect() end) end
+                table.clear(activeConns)
+                if customGui and customGui.Parent then customGui:Destroy() end
+            end
+        })
+    end
+end
 
 if App.UI and App.UI.setLoadingProgress then App.UI.setLoadingProgress(0.99) end
 -- === MODULE: core/unload.lua ===
